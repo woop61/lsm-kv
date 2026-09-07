@@ -42,6 +42,7 @@ add_executable(unit_tests
         tests/test_smoke.cpp
         tests/test_skiplist.cpp
         tests/test_memtable.cpp
+        tests/test_wal.cpp
 )
 target_link_libraries(unit_tests PRIVATE kvstore_core GTest::gtest_main)
 
