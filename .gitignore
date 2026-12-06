@@ -4,6 +4,7 @@ cmake-build-*/
 
 # CMake
 build/
+build-*/
 
 # temp sys files
 *.swp

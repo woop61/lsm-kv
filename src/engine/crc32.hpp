@@ -20,10 +20,12 @@ namespace crc32 {
         return table;
     }
 
-    inline uint32_t Checksum(const void* data, size_t length) {
+    // Extends a finished CRC value `crc` with more data, so that
+    // Extend(Checksum(a), b) == Checksum(a || b).
+    inline uint32_t Extend(uint32_t crc, const void* data, size_t length) {
         static constexpr auto kTable = GenerateTable();
         const auto* byte_data = static_cast<const uint8_t*>(data);
-        uint32_t crc = 0xFFFFFFFF;
+        crc ^= 0xFFFFFFFF;
 
         for (size_t i = 0; i < length; ++i) {
             uint8_t index = static_cast<uint8_t>(crc ^ byte_data[i]);
@@ -32,5 +34,9 @@ namespace crc32 {
 
         return crc ^ 0xFFFFFFFF;
     }
-                                                                         
+
+    inline uint32_t Checksum(const void* data, size_t length) {
+        return Extend(0, data, length);
+    }
+
 } // namespace crc32

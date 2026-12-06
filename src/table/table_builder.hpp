@@ -1,0 +1,178 @@
+#pragma once
+
+// Builds an immutable SSTable file from entries added in sorted order.
+// See table/format.hpp for the file layout.
+
+#include "table/block.hpp"
+#include "table/bloom_filter.hpp"
+#include "table/coding.hpp"
+#include "table/file.hpp"
+#include "table/format.hpp"
+#include "engine/crc32.hpp"
+
+#include <cstdint>
+#include <filesystem>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <vector>
+
+namespace sstable {
+
+class TableBuilder {
+public:
+    TableBuilder(const std::filesystem::path& path, Options options = {})
+        : options_(options),
+          file_(path),
+          data_block_(options.block_restart_interval),
+          index_block_(1),
+          filter_policy_(options.bloom_bits_per_key) {
+        if (options_.block_size == 0) {
+            throw std::invalid_argument("block_size must be positive");
+        }
+    }
+
+    // If neither Finish() nor Abandon() was called, the partial file is removed.
+    ~TableBuilder() {
+        if (!closed_) {
+            Abandon();
+        }
+    }
+
+    TableBuilder(const TableBuilder&) = delete;
+    TableBuilder& operator=(const TableBuilder&) = delete;
+
+    // Adds an entry. `internal_key` must be an encoded internal key strictly
+    // greater than every previously added key.
+    void Add(std::string_view internal_key, std::string_view value) {
+        EnsureOpen();
+        ParseInternalKey(internal_key);  // validates the encoding
+        if (num_entries_ > 0 && CompareInternalKeys(internal_key, last_key_) <= 0) {
+            throw std::invalid_argument("TableBuilder::Add: keys must be strictly increasing");
+        }
+
+        if (num_entries_ == 0) {
+            smallest_key_.assign(internal_key);
+        }
+
+        if (options_.bloom_bits_per_key > 0) {
+            const std::string_view user_key = ExtractUserKey(internal_key);
+            // Consecutive versions of one user key share a single filter entry.
+            if (filter_keys_.empty() || filter_keys_.back() != user_key) {
+                filter_keys_.emplace_back(user_key);
+            }
+        }
+
+        last_key_.assign(internal_key);
+        data_block_.Add(internal_key, value);
+        ++num_entries_;
+
+        if (data_block_.CurrentSizeEstimate() >= options_.block_size) {
+            FlushDataBlock();
+        }
+    }
+
+    void Add(const InternalKey& key, std::string_view value) {
+        Add(EncodeInternalKey(key), value);
+    }
+
+    // Writes the remaining blocks and the footer, syncs (if configured) and
+    // closes the file. Returns the final file size.
+    uint64_t Finish() {
+        EnsureOpen();
+        FlushDataBlock();
+
+        Footer footer;
+
+        // Filter block.
+        if (options_.bloom_bits_per_key > 0) {
+            std::string filter;
+            filter_policy_.CreateFilter(filter_keys_, filter);
+            footer.filter_handle = WriteRawBlock(filter);
+            filter_keys_.clear();
+            filter_keys_.shrink_to_fit();
+        }
+
+        // Index block.
+        footer.index_handle = WriteRawBlock(index_block_.Finish());
+
+        std::string footer_encoding;
+        footer.EncodeTo(footer_encoding);
+        file_.Append(footer_encoding);
+        offset_ += footer_encoding.size();
+
+        if (options_.sync) {
+            file_.Sync();
+        }
+        file_.Close();
+        closed_ = true;
+        return offset_;
+    }
+
+    // Stops building and deletes the partially written file.
+    void Abandon() noexcept {
+        file_.Close();
+        closed_ = true;
+        std::error_code ec;
+        std::filesystem::remove(file_.path(), ec);
+    }
+
+    [[nodiscard]] uint64_t NumEntries() const noexcept { return num_entries_; }
+    // Bytes written so far (the final size once Finish() has returned).
+    [[nodiscard]] uint64_t FileSize() const noexcept { return offset_; }
+    [[nodiscard]] std::string_view SmallestKey() const noexcept { return smallest_key_; }
+    [[nodiscard]] std::string_view LargestKey() const noexcept { return last_key_; }
+
+private:
+    void EnsureOpen() const {
+        if (closed_) {
+            throw std::logic_error("TableBuilder used after Finish() or Abandon()");
+        }
+    }
+
+    void FlushDataBlock() {
+        if (data_block_.empty()) {
+            return;
+        }
+        const BlockHandle handle = WriteRawBlock(data_block_.Finish());
+        data_block_.Reset();
+
+        // Index entry: last key of the block -> handle. Any key <= last key
+        // that is greater than the previous block's last key lives here.
+        std::string handle_encoding;
+        handle.EncodeTo(handle_encoding);
+        index_block_.Add(last_key_, handle_encoding);
+    }
+
+    BlockHandle WriteRawBlock(std::string_view contents) {
+        BlockHandle handle{offset_, contents.size()};
+
+        std::string trailer;
+        trailer.push_back(static_cast<char>(CompressionType::kNone));
+        uint32_t crc = crc32::Checksum(contents.data(), contents.size());
+        crc = crc32::Extend(crc, trailer.data(), 1);
+        coding::PutFixed32(trailer, crc);
+
+        file_.Append(contents);
+        file_.Append(trailer);
+        offset_ += contents.size() + trailer.size();
+        return handle;
+    }
+
+    Options options_;
+    WritableFile file_;
+    BlockBuilder data_block_;
+    BlockBuilder index_block_;
+    bloom::BloomFilterPolicy filter_policy_;
+    std::vector<std::string> filter_keys_;
+
+    std::string smallest_key_;
+    std::string last_key_;
+    uint64_t num_entries_ = 0;
+    uint64_t offset_ = 0;
+    bool closed_ = false;
+};
+
+} // namespace sstable
