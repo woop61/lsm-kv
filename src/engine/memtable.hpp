@@ -1,16 +1,22 @@
 #pragma once
 
-#include "engine/skiplist.hpp"
 #include "engine/internal_key.hpp"
+#include "engine/skiplist.hpp"
+
+#include <cstddef>
 #include <string>
 #include <string_view>
-#include <optional>
-#include <cstdint>
-#include <limits>
 
+// In-memory sorted buffer of recent writes.
+//
+// MemTable does not own a sequence counter: every entry is stamped with a
+// sequence number that the caller (DB) allocates from its global counter, so
+// ordering stays correct across memtable swaps and restarts.
+//
+// Not thread-safe; DB serializes access.
 class MemTable {
 public:
-    MemTable() : approximate_memory_usage_(0), last_seq_(0) {}
+    MemTable() = default;
     ~MemTable() = default;
 
     MemTable(const MemTable&) = delete;
@@ -18,59 +24,74 @@ public:
     MemTable(MemTable&&) noexcept = default;
     MemTable& operator=(MemTable&&) noexcept = default;
 
-    void Put(std::string_view key, std::string_view value) {
-        InternalKey internal_key(key, ++last_seq_, ValueType::kTypeValue);
-        TrackMemory(key, value);
-        table_.Put(std::move(internal_key), std::string(value));
+    void Add(SequenceNumber seq, ValueType type, std::string_view key, std::string_view value) {
+        const size_t key_heap = HeapBytes(key.size());
+        const size_t value_heap = HeapBytes(value.size());
+
+        // Sequence numbers are unique, so Put() always inserts. If a caller
+        // ever re-adds the same (key, seq, type) we still count the new value
+        // so the estimate errs on the high side.
+        table_.Put(InternalKey(key, seq, type), std::string(value));
+        payload_memory_ += key_heap + value_heap;
+
+        if (seq > max_seq_) {
+            max_seq_ = seq;
+        }
     }
 
-    void Delete(std::string_view key) {
-        InternalKey internal_key(key, ++last_seq_, ValueType::kTypeDeletion);
-        TrackMemory(key, "");
-        table_.Put(std::move(internal_key), "");
+    void Put(SequenceNumber seq, std::string_view key, std::string_view value) {
+        Add(seq, ValueType::kTypeValue, key, value);
+    }
+
+    void Delete(SequenceNumber seq, std::string_view key) {
+        Add(seq, ValueType::kTypeDeletion, key, {});
     }
 
     struct GetResult {
-        bool found{false};
-        bool is_deleted{false};
+        bool found{false};       // an entry for the key exists at or below the snapshot
+        bool is_deleted{false};  // ...and that entry is a tombstone
         std::string value{};
     };
 
-    // Read only relevant version of key
-    GetResult Get(std::string_view key) const {
-        InternalKey lookup_key(key, std::numeric_limits<SequenceNumber>::max(), ValueType::kTypeValue);
+    // Returns the newest version of `key` with sequence number <= snapshot.
+    [[nodiscard]] GetResult Get(std::string_view key,
+                                SequenceNumber snapshot = kMaxSequenceNumber) const {
+        const InternalKey lookup_key(key, snapshot, ValueType::kTypeValue);
 
         auto it = table_.lower_bound(lookup_key);
         if (it.Valid() && it.key().user_key() == key) {
             if (it.key().type() == ValueType::kTypeDeletion) {
-                return GetResult{.found = true, .is_deleted = true, .value = ""};
+                return GetResult{.found = true, .is_deleted = true, .value = {}};
             }
             return GetResult{.found = true, .is_deleted = false, .value = it.value()};
         }
-
-        return GetResult{.found = false, .is_deleted = false, .value = ""};
+        return GetResult{};
     }
 
+    // Approximate bytes held by this memtable: skip list nodes, their
+    // forward-pointer arrays, and heap buffers of keys/values that do not fit
+    // in the small-string buffer.
     [[nodiscard]] size_t ApproximateMemoryUsage() const noexcept {
-        return approximate_memory_usage_;
+        return table_.NodeMemoryUsage() + payload_memory_;
     }
 
-    [[nodiscard]] SequenceNumber GetLastSequenceNumber() const noexcept {
-        return last_seq_;
-    }
+    [[nodiscard]] size_t NumEntries() const noexcept { return table_.size(); }
+    [[nodiscard]] bool Empty() const noexcept { return table_.empty(); }
+
+    // Highest sequence number stored here (0 if empty).
+    [[nodiscard]] SequenceNumber MaxSequenceNumber() const noexcept { return max_seq_; }
 
     auto begin() const { return table_.begin(); }
     auto end() const { return table_.end(); }
 
 private:
-    void TrackMemory(std::string_view key, std::string_view value) {
-        constexpr size_t kAvgPointersPerNode = 2 * sizeof(void*);
-        constexpr size_t kNodeBaseSize = sizeof(typename SkipList<InternalKey, std::string>::Node);
-
-        approximate_memory_usage_ += key.size() + value.size() + sizeof(InternalKey) + kNodeBaseSize + kAvgPointersPerNode;
+    // Heap bytes a std::string of `len` chars allocates (0 when it fits in SSO).
+    static size_t HeapBytes(size_t len) noexcept {
+        static const size_t kSsoCapacity = std::string().capacity();
+        return len > kSsoCapacity ? len + 1 : 0;
     }
 
     SkipList<InternalKey, std::string> table_;
-    size_t approximate_memory_usage_;
-    SequenceNumber last_seq_;
+    size_t payload_memory_{0};
+    SequenceNumber max_seq_{0};
 };

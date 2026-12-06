@@ -3,6 +3,8 @@
 #include "engine/internal_key.hpp"
 #include "engine/crc32.hpp"
 
+#include <cerrno>
+#include <cstring>
 #include <string_view>
 #include <vector>
 #include <filesystem>
@@ -17,7 +19,7 @@
 class WalWriter {
 public:
     explicit WalWriter(const std::filesystem::path& path) : fd_(-1) {
-        fd_ = ::open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644);
+        fd_ = ::open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
         if (fd_ < 0) {
             throw std::system_error(errno, std::generic_category(),
                                     "Failed to open WAL file: " + path.string());

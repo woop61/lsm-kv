@@ -29,13 +29,16 @@ FetchContent_Declare(
 set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
 FetchContent_MakeAvailable(googletest)
 
-# Core's Libs (temp)
-add_library(kvstore_core INTERFACE)
+# Core library
+add_library(kvstore_core STATIC
+        src/engine/db.cpp
+)
 target_include_directories(kvstore_core
-        INTERFACE
-        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        PUBLIC
         ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
+find_package(Threads REQUIRED)
+target_link_libraries(kvstore_core PUBLIC Threads::Threads)
 
 enable_testing()
 add_executable(unit_tests
@@ -43,6 +46,8 @@ add_executable(unit_tests
         tests/test_skiplist.cpp
         tests/test_memtable.cpp
         tests/test_wal.cpp
+        tests/test_wal_reader.cpp
+        tests/test_db.cpp
 )
 target_link_libraries(unit_tests PRIVATE kvstore_core GTest::gtest_main)
 
