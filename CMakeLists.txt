@@ -53,6 +53,8 @@ add_executable(unit_tests
         tests/test_sstable.cpp
         tests/test_flush.cpp
         tests/test_db.cpp
+        tests/test_manifest.cpp
+        tests/test_db_recovery.cpp
 )
 target_link_libraries(unit_tests PRIVATE kvstore_core GTest::gtest_main)
 target_include_directories(unit_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
