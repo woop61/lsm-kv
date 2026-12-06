@@ -43,8 +43,10 @@ add_executable(unit_tests
         tests/test_skiplist.cpp
         tests/test_memtable.cpp
         tests/test_wal.cpp
+        tests/test_coding.cpp
 )
 target_link_libraries(unit_tests PRIVATE kvstore_core GTest::gtest_main)
+target_include_directories(unit_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
 
 include(GoogleTest)
 gtest_discover_tests(unit_tests)

@@ -7,6 +7,7 @@
 #include <optional>
 #include <cstdint>
 #include <limits>
+#include <algorithm>
 
 class MemTable {
 public:
@@ -28,6 +29,16 @@ public:
         InternalKey internal_key(key, ++last_seq_, ValueType::kTypeDeletion);
         TrackMemory(key, "");
         table_.Put(std::move(internal_key), "");
+    }
+
+    // Inserts an entry with an explicit sequence number. Used when replaying
+    // the WAL, where sequence numbers come from the log rather than from
+    // last_seq_. last_seq_ advances to the highest sequence seen.
+    void Add(SequenceNumber seq, ValueType type, std::string_view key, std::string_view value) {
+        const std::string_view stored_value = (type == ValueType::kTypeDeletion) ? std::string_view{} : value;
+        TrackMemory(key, stored_value);
+        table_.Put(InternalKey(key, seq, type), std::string(stored_value));
+        last_seq_ = std::max(last_seq_, seq);
     }
 
     struct GetResult {
