@@ -414,7 +414,7 @@ void DB::ThrowIfWriteFailedLocked() const {
 }
 
 void DB::SwitchMemTableLocked() {
-    if (mem_.Empty()) {
+    if (mem_->Empty()) {
         return;
     }
     // Open the new log first: if that fails, nothing has changed.
@@ -425,12 +425,10 @@ void DB::SwitchMemTableLocked() {
         wal_->Sync();
     }
 
-    auto frozen = std::make_shared<MemTable>();
     {
+        // Readers that already hold the old memtable keep reading it.
         std::unique_lock lock(mutex_);
-        *frozen = std::move(mem_);
-        mem_ = MemTable();
-        imm_.push_back(ImmutableMemTable{std::move(frozen), log_number_});
+        imm_.push_back(ImmutableMemTable{std::exchange(mem_, std::make_shared<MemTable>()), log_number_});
         log_number_ = new_number;
     }
     wal_.emplace(std::move(writer));
@@ -505,7 +503,7 @@ void DB::Write(const WriteOptions& options, ValueType type, std::string_view key
     std::lock_guard writer(writer_mutex_);
     ThrowIfWriteFailedLocked();
 
-    if (mem_.ApproximateMemoryUsage() >= options_.write_buffer_size) {
+    if (mem_->ApproximateMemoryUsage() >= options_.write_buffer_size) {
         SwitchMemTableLocked();
         // Synchronous flush. If it fails (e.g. disk full) the write is not
         // applied; the memtables stay in memory with their WALs and the
@@ -527,8 +525,10 @@ void DB::Write(const WriteOptions& options, ValueType type, std::string_view key
         throw;
     }
 
+    // Readers find the entry lock-free once it is linked in, but ignore it
+    // until last_sequence_ (read under mutex_) covers it.
     std::unique_lock lock(mutex_);
-    mem_.Add(seq, type, key, value);
+    mem_->Add(seq, type, key, value);
     last_sequence_ = seq;
 }
 
@@ -541,24 +541,21 @@ void DB::Delete(const WriteOptions& options, std::string_view key) {
 }
 
 std::optional<std::string> DB::Get(const ReadOptions& options, std::string_view key) const {
-    // Only the active memtable changes in place, so only it is read under
-    // mutex_. Immutable memtables and the Version are immutable: take
-    // references and read them (including table I/O) without the lock, so
-    // a slow disk read never holds up a writer.
+    // Take references under mutex_, then read without it: memtables are
+    // safe for lock-free readers and the Version is immutable, so a slow
+    // table read never holds up a writer.
     SequenceNumber snapshot = 0;
-    std::vector<std::shared_ptr<const MemTable>> imm;
+    std::vector<std::shared_ptr<const MemTable>> memtables;
     std::shared_ptr<const Version> version;
     {
         std::shared_lock lock(mutex_);
         snapshot = options.snapshot.value_or(last_sequence_);
-        if (auto r = Resolve(mem_.Get(key, snapshot))) {
-            return std::move(*r);
-        }
-        imm.reserve(imm_.size());
-        for (auto it = imm_.rbegin(); it != imm_.rend(); ++it) imm.push_back(it->mem);
+        memtables.reserve(1 + imm_.size());
+        memtables.push_back(mem_);
+        for (auto it = imm_.rbegin(); it != imm_.rend(); ++it) memtables.push_back(it->mem);
         version = current_;
     }
-    for (const auto& mem : imm) {
+    for (const auto& mem : memtables) {
         if (auto r = Resolve(mem->Get(key, snapshot))) {
             return std::move(*r);
         }
@@ -567,6 +564,20 @@ std::optional<std::string> DB::Get(const ReadOptions& options, std::string_view 
         return std::move(*r);
     }
     return std::nullopt;
+}
+
+std::unique_ptr<DBIterator> DB::NewIterator(const ReadOptions& options) const {
+    SequenceNumber snapshot = 0;
+    std::vector<std::shared_ptr<const MemTable>> memtables;
+    std::shared_ptr<const Version> version;
+    {
+        std::shared_lock lock(mutex_);
+        snapshot = options.snapshot.value_or(last_sequence_);
+        memtables.push_back(mem_);
+        for (auto it = imm_.rbegin(); it != imm_.rend(); ++it) memtables.push_back(it->mem);
+        version = current_;
+    }
+    return NewDBIterator(memtables, version, snapshot, options.lower_bound, options.upper_bound);
 }
 
 SequenceNumber DB::LastSequence() const {
@@ -581,7 +592,7 @@ size_t DB::NumImmutableMemTables() const {
 
 size_t DB::ActiveMemTableUsage() const {
     std::shared_lock lock(mutex_);
-    return mem_.ApproximateMemoryUsage();
+    return mem_->ApproximateMemoryUsage();
 }
 
 uint64_t DB::CurrentLogNumber() const {

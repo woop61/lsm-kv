@@ -1,0 +1,403 @@
+#pragma once
+
+// Range scans.
+//
+// A DB iterator is a stack of internal iterators (encoded internal keys, all
+// versions, tombstones included) merged into one sorted stream, with a
+// DBIterator on top that turns it into what a user expects: each live user
+// key once, with its newest value visible at the iterator's snapshot.
+//
+//   DBIterator                    user keys, snapshot filtering, bounds
+//     MergingIterator
+//       MemTableIterator          active memtable
+//       MemTableIterator ...      immutable memtables
+//       TableIterator ...         one per L0 table (they overlap)
+//       LevelIterator ...         one per non-empty level >= 1 (disjoint
+//                                 tables: opens only the one it is in)
+//
+// Every child holds a shared_ptr to what it reads (memtable or table), so
+// the iterator's view never changes: later writes have higher sequence
+// numbers and are filtered out, and tables that a compaction deletes stay
+// open until the iterator lets go of them.
+
+#include "engine/memtable.hpp"
+#include "engine/version.hpp"
+#include "table/format.hpp"
+#include "table/iterator.hpp"
+
+#include <cstddef>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+// Iterates one memtable. Lock-free: safe while the DB keeps inserting into
+// the same memtable (see MemTable).
+class MemTableIterator final : public sstable::InternalIterator {
+public:
+    explicit MemTableIterator(std::shared_ptr<const MemTable> mem)
+        : mem_(std::move(mem)), it_(mem_->end()) {}
+
+    [[nodiscard]] bool Valid() const override { return it_.Valid(); }
+    void SeekToFirst() override { Set(mem_->begin()); }
+    void SeekToLast() override { Set(mem_->Last()); }
+    void Seek(std::string_view internal_key) override {
+        const sstable::ParsedInternalKey p = sstable::ParseInternalKey(internal_key);
+        Set(mem_->Seek(InternalKey(p.user_key, p.sequence, p.type)));
+    }
+    void Next() override { Set(++it_); }
+    void Prev() override { Set(mem_->SeekLessThan(it_.key())); }
+    [[nodiscard]] std::string_view key() const override { return key_; }
+    [[nodiscard]] std::string_view value() const override { return it_.value(); }
+
+private:
+    void Set(MemTable::Table::Iterator it) {
+        it_ = it;
+        key_.clear();
+        if (it_.Valid()) {
+            const InternalKey& k = it_.key();
+            sstable::AppendInternalKey(key_, k.user_key(), k.sequence_number(), k.type());
+        }
+    }
+
+    std::shared_ptr<const MemTable> mem_;
+    MemTable::Table::Iterator it_;
+    std::string key_;  // encoded form of it_.key()
+};
+
+// Iterates the tables of one level >= 1 as if they were one table. They are
+// sorted and disjoint, so a Seek binary-searches the one table to open; the
+// other tables are not touched until the scan reaches them.
+class LevelIterator final : public sstable::InternalIterator {
+public:
+    explicit LevelIterator(std::vector<FileRef> files) : files_(std::move(files)) {
+        largest_.reserve(files_.size());
+        for (const FileRef& f : files_) largest_.push_back(sstable::EncodeInternalKey(f->info.largest));
+    }
+
+    [[nodiscard]] bool Valid() const override { return table_ && table_->Valid(); }
+
+    void SeekToFirst() override {
+        Open(0);
+        if (table_) table_->SeekToFirst();
+        SkipForward();
+    }
+
+    void SeekToLast() override {
+        Open(files_.size() - 1);
+        if (table_) table_->SeekToLast();
+        SkipBackward();
+    }
+
+    void Seek(std::string_view internal_key) override {
+        // First table whose largest key >= target.
+        size_t lo = 0;
+        size_t hi = files_.size();
+        while (lo < hi) {
+            const size_t mid = lo + (hi - lo) / 2;
+            if (sstable::CompareInternalKeys(largest_[mid], internal_key) < 0) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        Open(lo);
+        if (table_) table_->Seek(internal_key);
+        SkipForward();
+    }
+
+    void Next() override {
+        table_->Next();
+        SkipForward();
+    }
+
+    void Prev() override {
+        table_->Prev();
+        SkipBackward();
+    }
+
+    [[nodiscard]] std::string_view key() const override { return table_->key(); }
+    [[nodiscard]] std::string_view value() const override { return table_->value(); }
+
+private:
+    // Opens files_[index]; an index outside the level means "no table".
+    void Open(size_t index) {
+        if (index >= files_.size()) {
+            table_.reset();
+            index_ = files_.size();
+            return;
+        }
+        if (!table_ || index_ != index) {
+            table_ = std::make_unique<sstable::TableIterator>(files_[index]->table);
+            index_ = index;
+        }
+    }
+
+    void SkipForward() {
+        while (table_ && !table_->Valid()) {
+            Open(index_ + 1);
+            if (table_) table_->SeekToFirst();
+        }
+    }
+
+    void SkipBackward() {
+        while (table_ && !table_->Valid()) {
+            if (index_ == 0) {
+                table_.reset();
+                return;
+            }
+            Open(index_ - 1);
+            table_->SeekToLast();
+        }
+    }
+
+    std::vector<FileRef> files_;
+    std::vector<std::string> largest_;  // encoded largest key per table
+    std::unique_ptr<sstable::TableIterator> table_;
+    size_t index_ = 0;
+};
+
+// Turns the merged internal stream into user-visible entries.
+//
+// For each user key the internal stream holds its versions newest first. The
+// iterator shows the newest version with sequence <= `sequence`, and hides
+// the key entirely if that version is a tombstone.
+//
+// Moving forward, the internal iterator sits on the entry being shown.
+// Moving backward it sits just before every entry of the shown key, whose
+// key and value are then kept in saved_key_ / saved_value_ (the newest
+// visible version is the last one met when walking backward).
+//
+// Bounds: lower is inclusive, upper exclusive; keys outside are never shown
+// and scans stop at the bounds instead of walking past them.
+//
+// Not thread-safe (use one per thread); safe to use while the DB is being
+// written, flushed and compacted. Methods may throw sstable::CorruptionError
+// or std::system_error on a damaged or unreadable table.
+class DBIterator {
+public:
+    DBIterator(std::unique_ptr<sstable::InternalIterator> iter, SequenceNumber sequence,
+               std::optional<std::string> lower_bound, std::optional<std::string> upper_bound)
+        : iter_(std::move(iter)),
+          sequence_(sequence),
+          lower_(std::move(lower_bound)),
+          upper_(std::move(upper_bound)) {}
+
+    DBIterator(const DBIterator&) = delete;
+    DBIterator& operator=(const DBIterator&) = delete;
+
+    [[nodiscard]] bool Valid() const noexcept { return valid_; }
+
+    // Requires Valid(). Views stay valid until the iterator moves.
+    [[nodiscard]] std::string_view key() const {
+        return direction_ == kForward ? sstable::ExtractUserKey(iter_->key()) : std::string_view(saved_key_);
+    }
+    [[nodiscard]] std::string_view value() const {
+        return direction_ == kForward ? iter_->value() : std::string_view(saved_value_);
+    }
+
+    // The sequence number the iterator reads at.
+    [[nodiscard]] SequenceNumber sequence() const noexcept { return sequence_; }
+
+    void SeekToFirst() {
+        if (lower_) {
+            Seek(*lower_);
+            return;
+        }
+        direction_ = kForward;
+        ClearSaved();
+        iter_->SeekToFirst();
+        FindNextUserEntry(false);
+    }
+
+    void SeekToLast() {
+        direction_ = kReverse;
+        ClearSaved();
+        if (upper_) {
+            // The first internal key of `upper` sorts before every version of
+            // it; the entry before that is the last one below the bound.
+            iter_->Seek(sstable::EncodeInternalKey(*upper_, kMaxSequenceNumber, ValueType::kTypeValue));
+            if (iter_->Valid()) {
+                iter_->Prev();
+            } else {
+                iter_->SeekToLast();
+            }
+        } else {
+            iter_->SeekToLast();
+        }
+        FindPrevUserEntry();
+    }
+
+    // First key >= target (and within bounds).
+    void Seek(std::string_view target) {
+        direction_ = kForward;
+        ClearSaved();
+        if (lower_ && target < *lower_) target = *lower_;
+        // Versions newer than the snapshot sort first; skip them right away.
+        iter_->Seek(sstable::EncodeInternalKey(target, sequence_, ValueType::kTypeValue));
+        FindNextUserEntry(false);
+    }
+
+    // Last key <= target (and within bounds).
+    void SeekForPrev(std::string_view target) {
+        if (upper_ && target >= *upper_) {
+            SeekToLast();
+            return;
+        }
+        Seek(target);
+        if (!Valid()) {
+            SeekToLast();
+        } else if (key() != target) {
+            Prev();
+        }
+    }
+
+    void Next() {
+        if (!valid_) return;
+        if (direction_ == kReverse) {
+            // iter_ is just before the entries of saved_key_ (or invalid if
+            // that key is the first one).
+            direction_ = kForward;
+            if (!iter_->Valid()) {
+                iter_->SeekToFirst();
+            } else {
+                iter_->Next();
+            }
+            saved_value_.clear();
+        } else {
+            saved_key_.assign(sstable::ExtractUserKey(iter_->key()));
+            iter_->Next();
+        }
+        // Skip the remaining (older) versions of saved_key_.
+        skip_key_ = saved_key_;
+        FindNextUserEntry(true);
+    }
+
+    void Prev() {
+        if (!valid_) return;
+        if (direction_ == kForward) {
+            // iter_ is on the shown entry: walk back past every version of
+            // this key, so iter_ ends before its first entry.
+            saved_key_.assign(sstable::ExtractUserKey(iter_->key()));
+            for (;;) {
+                iter_->Prev();
+                if (!iter_->Valid()) break;
+                if (sstable::ExtractUserKey(iter_->key()) < saved_key_) break;
+            }
+            direction_ = kReverse;
+            if (!iter_->Valid()) {
+                Invalidate();
+                return;
+            }
+        }
+        FindPrevUserEntry();
+    }
+
+private:
+    enum Direction { kForward, kReverse };
+
+    void ClearSaved() {
+        saved_key_.clear();
+        saved_value_.clear();
+    }
+
+    void Invalidate() {
+        valid_ = false;
+        direction_ = kForward;
+        ClearSaved();
+    }
+
+    // Forward: from the current internal entry, find the first visible live
+    // entry. With `skipping`, entries of user keys <= skip_key_ are hidden.
+    void FindNextUserEntry(bool skipping) {
+        for (; iter_->Valid(); iter_->Next()) {
+            const sstable::ParsedInternalKey e = sstable::ParseInternalKey(iter_->key());
+            if (upper_ && e.user_key >= *upper_) break;
+            if (e.sequence > sequence_) continue;  // newer than our snapshot
+            if (skipping && e.user_key <= skip_key_) continue;  // older version of a handled key
+            if (e.type == ValueType::kTypeDeletion) {
+                // Hide this key's older versions too.
+                skip_key_.assign(e.user_key);
+                skipping = true;
+                continue;
+            }
+            valid_ = true;
+            saved_key_.clear();
+            return;
+        }
+        Invalidate();
+    }
+
+    // Backward: iter_ is at (or before) the last entry of the key to show.
+    // Walk back through that key's versions; the newest visible one is the
+    // last met. Stop at the first entry of a smaller key once a live value
+    // has been found.
+    void FindPrevUserEntry() {
+        ValueType value_type = ValueType::kTypeDeletion;
+        while (iter_->Valid()) {
+            const sstable::ParsedInternalKey e = sstable::ParseInternalKey(iter_->key());
+            if (lower_ && e.user_key < *lower_) break;
+            if (e.sequence <= sequence_) {
+                if (value_type != ValueType::kTypeDeletion && e.user_key < saved_key_) {
+                    break;  // saved_key_ holds a live value; e belongs to an earlier key
+                }
+                value_type = e.type;
+                if (e.type == ValueType::kTypeDeletion) {
+                    ClearSaved();
+                } else {
+                    saved_key_.assign(e.user_key);
+                    saved_value_.assign(iter_->value());
+                }
+            }
+            iter_->Prev();
+        }
+        if (value_type == ValueType::kTypeDeletion) {
+            Invalidate();
+        } else {
+            valid_ = true;
+            direction_ = kReverse;
+        }
+    }
+
+    std::unique_ptr<sstable::InternalIterator> iter_;
+    const SequenceNumber sequence_;
+    const std::optional<std::string> lower_;
+    const std::optional<std::string> upper_;
+
+    Direction direction_ = kForward;
+    bool valid_ = false;
+    std::string saved_key_;    // reverse: shown key; forward (in Next): key to skip
+    std::string saved_value_;  // reverse: shown value
+    std::string skip_key_;
+};
+
+// Builds the iterator stack over the given memtables (newest first) and
+// version.
+inline std::unique_ptr<DBIterator> NewDBIterator(const std::vector<std::shared_ptr<const MemTable>>& memtables,
+                                                 const std::shared_ptr<const Version>& version,
+                                                 SequenceNumber sequence, std::optional<std::string> lower_bound,
+                                                 std::optional<std::string> upper_bound) {
+    std::vector<std::unique_ptr<sstable::InternalIterator>> children;
+    for (const auto& mem : memtables) children.push_back(std::make_unique<MemTableIterator>(mem));
+
+    // Tables entirely outside [lower, upper) can't contribute.
+    auto in_bounds = [&](const FileRef& f) {
+        if (lower_bound && f->largest_user_key() < *lower_bound) return false;
+        if (upper_bound && f->smallest_user_key() >= *upper_bound) return false;
+        return true;
+    };
+    for (const FileRef& f : version->levels[0]) {
+        if (in_bounds(f)) children.push_back(std::make_unique<sstable::TableIterator>(f->table));
+    }
+    for (int level = 1; level < kNumLevels; ++level) {
+        std::vector<FileRef> files;
+        for (const FileRef& f : version->levels[static_cast<size_t>(level)]) {
+            if (in_bounds(f)) files.push_back(f);
+        }
+        if (!files.empty()) children.push_back(std::make_unique<LevelIterator>(std::move(files)));
+    }
+    return std::make_unique<DBIterator>(std::make_unique<sstable::MergingIterator>(std::move(children)), sequence,
+                                        std::move(lower_bound), std::move(upper_bound));
+}

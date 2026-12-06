@@ -1,6 +1,7 @@
 #pragma once
 
 #include "engine/compaction.hpp"
+#include "engine/db_iterator.hpp"
 #include "engine/internal_key.hpp"
 #include "engine/manifest.hpp"
 #include "engine/memtable.hpp"
@@ -63,6 +64,12 @@ struct ReadOptions {
     // that no Snapshot protects may read data that compaction has already
     // merged away (older versions dropped).
     std::optional<SequenceNumber> snapshot;
+
+    // Iterators only: key range [lower_bound, upper_bound). Keys outside are
+    // never returned, scans stop at the bounds, and tables entirely outside
+    // the range are not read.
+    std::optional<std::string> lower_bound;
+    std::optional<std::string> upper_bound;
 };
 
 // A consistent point-in-time view, see DB::GetSnapshot().
@@ -124,8 +131,12 @@ public:
 // that the manifest still needs, flush them to tables, write a fresh
 // manifest, switch CURRENT, delete files nobody references.
 //
+// Range scans: NewIterator() merges memtables and tables into one sorted
+// view, see db_iterator.hpp.
+//
 // Thread-safe: concurrent readers; writers (and flushes) are serialized and
-// do their file I/O without blocking readers.
+// do their file I/O without blocking readers. Readers hold mutex_ only to
+// take references to the memtables and the Version, then read lock-free.
 //
 // I/O failures throw std::system_error. Damaged WAL data that recovery can't
 // skip throws WalCorruptionError, a damaged manifest or a missing table
@@ -144,6 +155,15 @@ public:
 
     // Returns the value, or std::nullopt if the key does not exist or was deleted.
     [[nodiscard]] std::optional<std::string> Get(const ReadOptions& options, std::string_view key) const;
+
+    // Iterator over the whole database (or the bounds in `options`) as of
+    // options.snapshot, or the latest write if unset. The view is fixed at
+    // creation: later writes, flushes and compactions don't affect it. It
+    // pins the memtables and tables it reads, so don't keep iterators
+    // around longer than needed. May be used while other threads write; a
+    // single iterator is not thread-safe. It holds no reference to the DB
+    // object and may outlive it.
+    [[nodiscard]] std::unique_ptr<DBIterator> NewIterator(const ReadOptions& options) const;
 
     // Pins the current state: compaction keeps every version this snapshot
     // can see until the returned pointer (and all copies) are gone. Read
@@ -237,7 +257,10 @@ private:
     mutable std::shared_mutex mutex_;
 
     // Read by readers (mutex_), modified by writers (writer_mutex_ + mutex_).
-    MemTable mem_;
+    // The active memtable. Readers take a reference and read it without a
+    // lock (the skip list supports one writer + lock-free readers); the
+    // pointer itself changes only under mutex_.
+    std::shared_ptr<MemTable> mem_ = std::make_shared<MemTable>();
     std::deque<ImmutableMemTable> imm_;  // oldest first
     std::shared_ptr<const Version> current_ = std::make_shared<Version>();
     uint64_t log_number_{0};             // number of the current WAL

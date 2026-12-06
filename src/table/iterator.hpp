@@ -5,8 +5,8 @@
 //
 // Every iterator yields entries in internal-key order: user key ascending,
 // then sequence number descending, so for each user key the newest version
-// comes first. Compaction and (later) DB range scans are built on top of
-// MergingIterator.
+// comes first. Compaction and DB range scans (engine/db_iterator.hpp) are
+// built on top of MergingIterator.
 
 #include "table/format.hpp"
 #include "table/table.hpp"
@@ -27,8 +27,12 @@ public:
     virtual void SeekToFirst() = 0;
     // Positions at the first entry whose internal key >= `internal_key`.
     virtual void Seek(std::string_view internal_key) = 0;
+    // Positions at the last entry.
+    virtual void SeekToLast() = 0;
     // Requires Valid().
     virtual void Next() = 0;
+    // Requires Valid(). Becomes invalid when moving before the first entry.
+    virtual void Prev() = 0;
     // Requires Valid(). The views stay valid until the iterator moves.
     [[nodiscard]] virtual std::string_view key() const = 0;
     [[nodiscard]] virtual std::string_view value() const = 0;
@@ -45,7 +49,9 @@ public:
     [[nodiscard]] bool Valid() const override { return it_.Valid(); }
     void SeekToFirst() override { it_.SeekToFirst(); }
     void Seek(std::string_view internal_key) override { it_.Seek(internal_key); }
+    void SeekToLast() override { it_.SeekToLast(); }
     void Next() override { it_.Next(); }
+    void Prev() override { it_.Prev(); }
     [[nodiscard]] std::string_view key() const override { return it_.key(); }
     [[nodiscard]] std::string_view value() const override { return it_.value(); }
 
@@ -56,10 +62,13 @@ private:
 
 // Merges sorted children into one sorted stream.
 //
-// The current entry is the smallest key among the children; Next() advances
-// only that child. Children are scanned linearly to find the smallest key:
-// with the handful of inputs a compaction or a read has (tens at most) that
-// is as fast as a heap and much simpler.
+// Moving forward, the current entry is the smallest key among the children
+// and Next() advances only that child; moving backward, it is the largest
+// and Prev() moves only that child back. Switching direction re-positions
+// every other child relative to the current key. Children are scanned
+// linearly to find the smallest/largest key: with the handful of inputs a
+// compaction or a read has (tens at most) that is as fast as a heap and much
+// simpler.
 //
 // Two children never hold the same internal key, because every write gets a
 // unique sequence number. If they did, the child added first would win.
@@ -72,23 +81,64 @@ public:
 
     void SeekToFirst() override {
         for (auto& child : children_) child->SeekToFirst();
+        direction_ = kForward;
         FindSmallest();
+    }
+
+    void SeekToLast() override {
+        for (auto& child : children_) child->SeekToLast();
+        direction_ = kReverse;
+        FindLargest();
     }
 
     void Seek(std::string_view internal_key) override {
         for (auto& child : children_) child->Seek(internal_key);
+        direction_ = kForward;
         FindSmallest();
     }
 
     void Next() override {
+        if (direction_ != kForward) {
+            // Other children sit before the current key; move each to its
+            // first entry after it.
+            const std::string target(key());
+            for (auto& child : children_) {
+                if (child.get() == current_) continue;
+                child->Seek(target);
+                if (child->Valid() && CompareInternalKeys(child->key(), target) == 0) child->Next();
+            }
+            direction_ = kForward;
+        }
         current_->Next();
         FindSmallest();
+    }
+
+    void Prev() override {
+        if (direction_ != kReverse) {
+            // Other children sit after the current key; move each to its
+            // last entry before it.
+            const std::string target(key());
+            for (auto& child : children_) {
+                if (child.get() == current_) continue;
+                child->Seek(target);
+                if (child->Valid()) {
+                    child->Prev();
+                } else {
+                    child->SeekToLast();
+                }
+            }
+            direction_ = kReverse;
+        }
+        current_->Prev();
+        FindLargest();
     }
 
     [[nodiscard]] std::string_view key() const override { return current_->key(); }
     [[nodiscard]] std::string_view value() const override { return current_->value(); }
 
 private:
+    enum Direction { kForward, kReverse };
+
     void FindSmallest() {
         current_ = nullptr;
         for (auto& child : children_) {
@@ -98,8 +148,19 @@ private:
         }
     }
 
+    void FindLargest() {
+        current_ = nullptr;
+        for (auto it = children_.rbegin(); it != children_.rend(); ++it) {
+            auto& child = *it;
+            if (child->Valid() && (current_ == nullptr || CompareInternalKeys(child->key(), current_->key()) > 0)) {
+                current_ = child.get();
+            }
+        }
+    }
+
     std::vector<std::unique_ptr<InternalIterator>> children_;
     InternalIterator* current_ = nullptr;
+    Direction direction_ = kForward;
 };
 
 }  // namespace sstable

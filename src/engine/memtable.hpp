@@ -13,9 +13,15 @@
 // sequence number that the caller (DB) allocates from its global counter, so
 // ordering stays correct across memtable swaps and restarts.
 //
-// Not thread-safe; DB serializes access.
+// Concurrency: one writer (Add), serialized by the caller, plus any number
+// of concurrent lock-free readers (Get, iteration). Entries are never removed
+// or changed, so readers simply ignore entries newer than their snapshot.
+// The size counters (ApproximateMemoryUsage, NumEntries, Empty) belong to
+// the writer side.
 class MemTable {
 public:
+    using Table = SkipList<InternalKey, std::string>;
+
     MemTable() = default;
     ~MemTable() = default;
 
@@ -87,6 +93,13 @@ public:
     auto begin() const { return table_.begin(); }
     auto end() const { return table_.end(); }
 
+    // Positioning for iterators (lock-free, see above).
+    [[nodiscard]] Table::Iterator Seek(const InternalKey& target) const { return table_.lower_bound(target); }
+    [[nodiscard]] Table::Iterator SeekLessThan(const InternalKey& target) const {
+        return table_.FindLessThan(target);
+    }
+    [[nodiscard]] Table::Iterator Last() const { return table_.FindLast(); }
+
 private:
     // Heap bytes a std::string of `len` chars allocates (0 when it fits in SSO).
     static size_t HeapBytes(size_t len) noexcept {
@@ -94,7 +107,7 @@ private:
         return len > kSsoCapacity ? len + 1 : 0;
     }
 
-    SkipList<InternalKey, std::string> table_;
+    Table table_;
     size_t payload_memory_{0};
     SequenceNumber max_seq_{0};
 };

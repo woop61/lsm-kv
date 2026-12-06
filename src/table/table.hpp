@@ -117,6 +117,18 @@ public:
             SkipEmptyDataBlocksForward();
         }
 
+        void SeekToLast() {
+            index_iter_.SeekToLast();
+            InitDataBlock();
+            if (data_iter_) data_iter_->SeekToLast();
+            SkipEmptyDataBlocksBackward();
+        }
+
+        void Prev() {
+            data_iter_->Prev();
+            SkipEmptyDataBlocksBackward();
+        }
+
     private:
         void InitDataBlock() {
             data_iter_.reset();
@@ -136,6 +148,18 @@ public:
                 index_iter_.Next();
                 InitDataBlock();
                 if (data_iter_) data_iter_->SeekToFirst();
+            }
+        }
+
+        void SkipEmptyDataBlocksBackward() {
+            while (data_iter_ && !data_iter_->Valid()) {
+                if (!index_iter_.Valid()) {
+                    data_iter_.reset();
+                    return;
+                }
+                index_iter_.Prev();
+                InitDataBlock();
+                if (data_iter_) data_iter_->SeekToLast();
             }
         }
 

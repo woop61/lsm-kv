@@ -130,6 +130,33 @@ public:
             ParseNextEntry();
         }
 
+        void SeekToLast() {
+            SeekToRestartPoint(block_->num_restarts_ - 1);
+            // Walk to the last entry of the last restart run.
+            while (ParseNextEntry() && next_ < block_->restart_offset_) {
+            }
+        }
+
+        // Keys are prefix-compressed against the previous entry, so there is
+        // no way to decode backwards: go back to the restart point before
+        // the current entry and scan forward to the entry just before it.
+        void Prev() {
+            assert(Valid());
+            const size_t original = current_;
+            while (RestartPoint(restart_index_) >= original) {
+                if (restart_index_ == 0) {
+                    // No entries before the first one.
+                    current_ = block_->restart_offset_;
+                    restart_index_ = block_->num_restarts_;
+                    return;
+                }
+                --restart_index_;
+            }
+            SeekToRestartPoint(restart_index_);
+            while (ParseNextEntry() && next_ < original) {
+            }
+        }
+
         // Positions at the first entry with key >= target.
         void Seek(std::string_view target) {
             if (block_->restart_offset_ == 0) {  // empty block
@@ -181,6 +208,7 @@ public:
 
         void SeekToRestartPoint(uint32_t index) {
             key_.clear();
+            restart_index_ = index;
             next_ = RestartPoint(index);
             if (next_ > block_->restart_offset_) {
                 throw CorruptionError("bad restart offset in block");
@@ -208,12 +236,17 @@ public:
             value_ = in.substr(*non_shared, *value_len);
             const size_t consumed = static_cast<size_t>(in.data() - (block_->data_.data() + current_));
             next_ = current_ + consumed + *non_shared + *value_len;
+            // Keep restart_index_ = the restart run holding current_.
+            while (restart_index_ + 1 < block_->num_restarts_ && RestartPoint(restart_index_ + 1) <= current_) {
+                ++restart_index_;
+            }
             return true;
         }
 
         const Block* block_;
         size_t current_ = SIZE_MAX;  // offset of current entry; >= restart_offset_ means invalid
         size_t next_ = 0;
+        uint32_t restart_index_ = 0;  // restart run of the current entry
         std::string key_;
         std::string_view value_;
     };
