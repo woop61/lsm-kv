@@ -2,6 +2,7 @@
 
 #include "engine/internal_key.hpp"
 #include "engine/memtable.hpp"
+#include "engine/wal_recovery.hpp"
 #include "engine/wal_writer.hpp"
 
 #include <cstddef>
@@ -36,12 +37,6 @@ struct ReadOptions {
     std::optional<SequenceNumber> snapshot;
 };
 
-// Thrown when on-disk data is damaged in a way recovery cannot skip over.
-class CorruptionError : public std::runtime_error {
-public:
-    using std::runtime_error::runtime_error;
-};
-
 // Thrown when writes are rejected because an earlier WAL write failed and
 // the log may now contain a partial record.
 class DbWriteError : public std::runtime_error {
@@ -60,7 +55,8 @@ public:
 //   kept.
 // - Thread-safe: concurrent readers, writers serialized.
 //
-// I/O failures throw std::system_error; see also CorruptionError and
+// I/O failures throw std::system_error. Damaged WAL data that recovery can't
+// skip throws WalCorruptionError; writes after a failed WAL write throw
 // DbWriteError.
 class DB {
 public:

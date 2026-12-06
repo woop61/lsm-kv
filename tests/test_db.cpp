@@ -58,11 +58,11 @@ protected:
         return out;
     }
 
-    std::vector<WalReader::Record> ReadLog(uint64_t number) const {
+    std::vector<WalRecord> ReadLog(uint64_t number) const {
         WalReader reader(DB::LogFileName(dir_, number));
-        std::vector<WalReader::Record> out;
-        WalReader::Record rec;
-        while (reader.ReadRecord(rec)) out.push_back(rec);
+        std::vector<WalRecord> out;
+        WalRecord rec;
+        while (reader.ReadRecord(rec) == WalReadStatus::kOk) out.push_back(rec);
         return out;
     }
 
@@ -130,11 +130,11 @@ TEST_F(DBTest, SequenceNumberIsGlobalAndCountsEveryWrite) {
     auto second = ReadLog(logs[1]);
     ASSERT_EQ(first.size(), 3u);
     ASSERT_EQ(second.size(), 1u);
-    EXPECT_EQ(first[0].seq, 1u);
-    EXPECT_EQ(first[1].seq, 2u);
-    EXPECT_EQ(first[2].seq, 3u);
+    EXPECT_EQ(first[0].sequence, 1u);
+    EXPECT_EQ(first[1].sequence, 2u);
+    EXPECT_EQ(first[2].sequence, 3u);
     EXPECT_EQ(first[2].type, ValueType::kTypeDeletion);
-    EXPECT_EQ(second[0].seq, 4u);
+    EXPECT_EQ(second[0].sequence, 4u);
     EXPECT_EQ(second[0].key, "c");
 }
 
@@ -217,8 +217,8 @@ TEST_F(DBTest, WriteBufferSizeTriggersSwap) {
     size_t total = 0;
     for (auto n : LogNumbers()) {
         for (const auto& rec : ReadLog(n)) {
-            EXPECT_EQ(rec.seq, prev + 1);
-            prev = rec.seq;
+            EXPECT_EQ(rec.sequence, prev + 1);
+            prev = rec.sequence;
             EXPECT_EQ(expected.at(rec.key), rec.value);
             ++total;
         }
@@ -318,7 +318,47 @@ TEST_F(DBTest, CorruptionInOlderLogFailsOpen) {
         f.seekp(-1, std::ios::end);
         f.put('Z');  // damage last value byte of record "b"
     }
-    EXPECT_THROW(Open(), CorruptionError);
+    EXPECT_THROW(Open(), WalCorruptionError);
+}
+
+TEST_F(DBTest, TornTailInOlderLogFailsOpen) {
+    Open();
+    Put("a", "1");
+    Put("b", "2");
+    const auto old_log = db_->CurrentLogNumber();
+    db_->SwitchMemTable();
+    Put("c", "3");
+    db_.reset();
+
+    const auto path = DB::LogFileName(dir_, old_log);
+    const auto size = fs::file_size(path);
+    fs::resize_file(path, size - 2);
+    EXPECT_THROW(Open(), WalCorruptionError);
+    EXPECT_EQ(fs::file_size(path), size - 2);  // older log is left for inspection
+}
+
+TEST_F(DBTest, CorruptionInNewestLogFailsOpen) {
+    Open();
+    Put("a", "1");
+    Put("b", "2");
+    const auto log = db_->CurrentLogNumber();
+    db_.reset();
+    {
+        std::fstream f(DB::LogFileName(dir_, log), std::ios::in | std::ios::out | std::ios::binary);
+        f.seekp(-1, std::ios::end);
+        f.put('Z');  // complete record with a bad checksum is not a torn tail
+    }
+    EXPECT_THROW(Open(), WalCorruptionError);
+}
+
+TEST_F(DBTest, OversizedRecordIsRejectedWithoutBreakingWrites) {
+    Open();
+    const std::string huge(wal::kMaxPayloadSize, 'x');
+    EXPECT_THROW(Put("big", huge), std::invalid_argument);
+    EXPECT_EQ(db_->LastSequence(), 0u);
+    Put("small", "ok");  // DB still accepts writes
+    EXPECT_EQ(Get("small"), "ok");
+    EXPECT_EQ(Get("big"), std::nullopt);
 }
 
 TEST_F(DBTest, SyncWriteIsOnDiskBeforeReturn) {
@@ -329,7 +369,7 @@ TEST_F(DBTest, SyncWriteIsOnDiskBeforeReturn) {
     ASSERT_EQ(recs.size(), 1u);
     EXPECT_EQ(recs[0].key, "durable");
     EXPECT_EQ(recs[0].value, "yes");
-    EXPECT_EQ(recs[0].seq, 1u);
+    EXPECT_EQ(recs[0].sequence, 1u);
     EXPECT_EQ(recs[0].type, ValueType::kTypeValue);
 }
 
@@ -445,7 +485,7 @@ TEST_F(DBTest, ConcurrentWritersAndReaders) {
     // Every sequence number 1..N appears exactly once across the logs.
     std::vector<SequenceNumber> seqs;
     for (auto n : LogNumbers()) {
-        for (const auto& rec : ReadLog(n)) seqs.push_back(rec.seq);
+        for (const auto& rec : ReadLog(n)) seqs.push_back(rec.sequence);
     }
     std::sort(seqs.begin(), seqs.end());
     ASSERT_EQ(seqs.size(), static_cast<size_t>(kWriters * kPerWriter));

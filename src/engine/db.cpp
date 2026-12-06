@@ -1,12 +1,9 @@
 #include "engine/db.hpp"
 
-#include "engine/wal_reader.hpp"
-
 #include <algorithm>
 #include <cerrno>
 #include <charconv>
 #include <cstdio>
-#include <limits>
 #include <mutex>
 #include <system_error>
 #include <utility>
@@ -48,10 +45,12 @@ std::optional<uint64_t> ParseLogNumber(const std::string& name) {
     return number;
 }
 
+// Reject oversized records before touching the WAL, so a bad argument is
+// never mistaken for a WAL failure.
 void CheckSizes(std::string_view key, std::string_view value) {
-    constexpr size_t kMax = std::numeric_limits<uint32_t>::max();
-    if (key.size() > kMax || value.size() > kMax) {
-        throw std::invalid_argument("key or value larger than 4 GiB");
+    constexpr size_t kMaxData = wal::kMaxPayloadSize - wal::kMinPayloadSize;
+    if (key.size() > kMaxData || value.size() > kMaxData - key.size()) {
+        throw std::invalid_argument("key + value exceed the maximum WAL record size");
     }
 }
 
@@ -138,23 +137,21 @@ void DB::Recover() {
         const auto path = LogFileName(dir_, number);
         const bool newest = (i + 1 == logs.size());
 
-        WalReader reader(path);
-        MemTable mem;
-        WalReader::Record rec;
-        while (reader.ReadRecord(rec)) {
-            mem.Add(rec.seq, rec.type, rec.key, rec.value);
-            last_sequence_ = std::max(last_sequence_, rec.seq);
-        }
+        // Newest log: a torn tail is what a crash mid-append looks like, so
+        // it is trimmed. Older logs were complete when we moved past them, so
+        // any bad byte there (torn or corrupt) means lost data.
+        WalRecoveryOptions recovery;
+        recovery.mode = WalRecoveryMode::kTolerateTornTail;
+        recovery.truncate_invalid_tail = newest;
 
-        if (reader.end_state() != WalReader::EndState::kClean) {
-            if (!newest) {
-                throw CorruptionError("corrupted WAL record in " + path.string() + " at offset " +
-                                      std::to_string(reader.valid_bytes()));
-            }
-            // A torn tail in the newest log is what a crash mid-append looks
-            // like. Drop it so later recoveries see a clean file.
-            std::filesystem::resize_file(path, reader.valid_bytes());
+        MemTable mem;
+        const WalRecoveryResult result = RecoverMemTable(path, mem, recovery);
+        if (!newest && result.stop_status != WalReadStatus::kEof) {
+            throw WalCorruptionError("WAL " + path.string() + " ends early at offset " +
+                                         std::to_string(result.valid_bytes) + ": " + result.error,
+                                     result.valid_bytes);
         }
+        last_sequence_ = std::max(last_sequence_, result.max_sequence);
 
         if (mem.Empty()) {
             std::filesystem::remove(path);

@@ -25,6 +25,9 @@ public:
     MemTable& operator=(MemTable&&) noexcept = default;
 
     void Add(SequenceNumber seq, ValueType type, std::string_view key, std::string_view value) {
+        if (type == ValueType::kTypeDeletion) {
+            value = {};  // tombstones never carry a value
+        }
         const size_t key_heap = HeapBytes(key.size());
         const size_t value_heap = HeapBytes(value.size());
 

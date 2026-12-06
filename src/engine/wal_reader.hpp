@@ -1,152 +1,185 @@
 #pragma once
 
+#include "engine/coding.hpp"
 #include "engine/crc32.hpp"
 #include "engine/internal_key.hpp"
+#include "engine/wal_format.hpp"
 
 #include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <string>
-#include <string_view>
 #include <system_error>
-#include <vector>
+#include <utility>
 
 #include <fcntl.h>
 #include <unistd.h>
 
-// Reads records written by WalWriter.
+struct WalRecord {
+    ValueType type{ValueType::kTypeValue};
+    SequenceNumber sequence{0};
+    std::string key;
+    std::string value;
+};
+
+enum class WalReadStatus {
+    kOk,          // a record was decoded into the output argument
+    kEof,         // clean end of file, the last record ended exactly at EOF
+    kTornTail,    // the file ends in the middle of a record (crash during append)
+    kCorruption,  // a complete record failed its checksum or could not be decoded
+};
+
+// Sequentially reads records written by WalWriter.
 //
-// Record layout (little-endian, host order):
-//   [crc32 : u32][payload_len : u32][payload]
-//   payload = [type : u8][seq : u64][key_len : u32][key][val_len : u32][val]
-//
-// Reading stops at the first record that is truncated or fails its checksum.
-// A torn record at the end of the newest log is normal after a crash; the
-// caller decides whether a bad record elsewhere is fatal.
+// Once ReadRecord returns anything other than kOk the reader stays at that
+// status: a WAL has no resync markers, so nothing after a bad record can be
+// trusted. ValidBytes() is the offset just past the last good record, which
+// is the length the file can be truncated to.
 class WalReader {
 public:
-    struct Record {
-        ValueType type;
-        SequenceNumber seq;
-        std::string key;
-        std::string value;
-    };
-
-    enum class EndState {
-        kClean,      // every byte of the file was consumed by valid records
-        kTruncated,  // file ends in the middle of a record
-        kCorrupted,  // checksum mismatch or malformed payload
-    };
-
-    explicit WalReader(const std::filesystem::path& path) { data_ = ReadFile(path); }
-
-    // Returns false when there are no more valid records; see end_state().
-    bool ReadRecord(Record& out) {
-        if (offset_ == data_.size()) {
-            end_state_ = EndState::kClean;
-            return false;
+    explicit WalReader(const std::filesystem::path& path) : fd_(-1) {
+        fd_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd_ < 0) {
+            throw std::system_error(errno, std::generic_category(),
+                                    "Failed to open WAL file for reading: " + path.string());
         }
-        if (data_.size() - offset_ < kHeaderSize) {
-            end_state_ = EndState::kTruncated;
-            return false;
-        }
-
-        uint32_t crc = 0;
-        uint32_t payload_len = 0;
-        std::memcpy(&crc, data_.data() + offset_, sizeof(crc));
-        std::memcpy(&payload_len, data_.data() + offset_ + 4, sizeof(payload_len));
-
-        if (data_.size() - offset_ - kHeaderSize < payload_len) {
-            end_state_ = EndState::kTruncated;
-            return false;
-        }
-
-        const char* payload = data_.data() + offset_ + kHeaderSize;
-        if (crc32::Checksum(payload, payload_len) != crc || !ParsePayload(payload, payload_len, out)) {
-            end_state_ = EndState::kCorrupted;
-            return false;
-        }
-
-        offset_ += kHeaderSize + payload_len;
-        return true;
     }
 
-    [[nodiscard]] EndState end_state() const noexcept { return end_state_; }
-    // Bytes consumed by valid records so far.
-    [[nodiscard]] size_t valid_bytes() const noexcept { return offset_; }
+    ~WalReader() {
+        if (fd_ >= 0) {
+            ::close(fd_);
+        }
+    }
+
+    WalReader(const WalReader&) = delete;
+    WalReader& operator=(const WalReader&) = delete;
+
+    WalReader(WalReader&& other) noexcept
+        : fd_(std::exchange(other.fd_, -1)),
+          valid_bytes_(other.valid_bytes_),
+          final_status_(other.final_status_),
+          error_(std::move(other.error_)),
+          scratch_(std::move(other.scratch_)) {}
+
+    WalReader& operator=(WalReader&&) = delete;
+
+    WalReadStatus ReadRecord(WalRecord& record) {
+        if (final_status_ != WalReadStatus::kOk) {
+            return final_status_;
+        }
+
+        char header[wal::kHeaderSize];
+        const size_t header_read = ReadFull(header, sizeof(header));
+        if (header_read == 0) {
+            return Finish(WalReadStatus::kEof, {});
+        }
+        if (header_read < sizeof(header)) {
+            return Finish(WalReadStatus::kTornTail, "truncated record header");
+        }
+
+        const uint32_t expected_crc = coding::DecodeFixed32(header);
+        const uint32_t payload_len = coding::DecodeFixed32(header + wal::kChecksumSize);
+
+        if (payload_len < wal::kMinPayloadSize || payload_len > wal::kMaxPayloadSize) {
+            // The length field is covered by the CRC, but we can't check the
+            // CRC without the payload, and an absurd length would make us read
+            // (or allocate) garbage. Reject it up front.
+            return Finish(WalReadStatus::kCorruption, "invalid record length " + std::to_string(payload_len));
+        }
+
+        // scratch_ = length bytes + payload, exactly the range the CRC covers.
+        scratch_.resize(wal::kLengthSize + payload_len);
+        std::memcpy(scratch_.data(), header + wal::kChecksumSize, wal::kLengthSize);
+        const size_t payload_read = ReadFull(scratch_.data() + wal::kLengthSize, payload_len);
+        if (payload_read < payload_len) {
+            return Finish(WalReadStatus::kTornTail, "truncated record payload");
+        }
+
+        const uint32_t actual_crc = crc32::Checksum(scratch_.data(), scratch_.size());
+        if (actual_crc != expected_crc) {
+            return Finish(WalReadStatus::kCorruption, "checksum mismatch");
+        }
+
+        if (!DecodePayload(scratch_.data() + wal::kLengthSize, payload_len, record)) {
+            return Finish(WalReadStatus::kCorruption, "malformed record payload");
+        }
+
+        valid_bytes_ += wal::kHeaderSize + payload_len;
+        return WalReadStatus::kOk;
+    }
+
+    // Offset just past the last record that was read successfully.
+    [[nodiscard]] uint64_t ValidBytes() const noexcept { return valid_bytes_; }
+
+    // Human-readable reason for kTornTail / kCorruption, empty otherwise.
+    [[nodiscard]] const std::string& Error() const noexcept { return error_; }
 
 private:
-    static constexpr size_t kHeaderSize = 8;
+    WalReadStatus Finish(WalReadStatus status, std::string error) {
+        final_status_ = status;
+        error_ = std::move(error);
+        return status;
+    }
 
-    static bool ParsePayload(const char* p, size_t len, Record& out) {
-        constexpr size_t kFixed = 1 + sizeof(SequenceNumber) + 4 + 4;
-        if (len < kFixed) {
-            return false;
+    // Reads up to n bytes, retrying on EINTR and short reads. Returns fewer
+    // than n only at EOF.
+    size_t ReadFull(char* dst, size_t n) {
+        size_t total = 0;
+        while (total < n) {
+            const ssize_t r = ::read(fd_, dst + total, n - total);
+            if (r < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                throw std::system_error(errno, std::generic_category(), "System read failed on WAL file");
+            }
+            if (r == 0) {
+                break;
+            }
+            total += static_cast<size_t>(r);
         }
-        const uint8_t raw_type = static_cast<uint8_t>(p[0]);
+        return total;
+    }
+
+    static bool DecodePayload(const char* data, size_t size, WalRecord& record) {
+        const char* const end = data + size;
+        const char* p = data;
+
+        const auto raw_type = static_cast<uint8_t>(*p++);
         if (raw_type != static_cast<uint8_t>(ValueType::kTypeValue) &&
             raw_type != static_cast<uint8_t>(ValueType::kTypeDeletion)) {
             return false;
         }
-        size_t pos = 1;
-        SequenceNumber seq = 0;
-        std::memcpy(&seq, p + pos, sizeof(seq));
-        pos += sizeof(seq);
 
-        uint32_t key_len = 0;
-        std::memcpy(&key_len, p + pos, sizeof(key_len));
-        pos += sizeof(key_len);
-        if (len - pos < static_cast<size_t>(key_len) + 4) {
+        const SequenceNumber seq = coding::DecodeFixed64(p);
+        p += 8;
+
+        const uint32_t key_len = coding::DecodeFixed32(p);
+        p += 4;
+        if (static_cast<size_t>(end - p) < static_cast<size_t>(key_len) + 4) {
             return false;
         }
-        std::string_view key(p + pos, key_len);
-        pos += key_len;
+        const char* key_ptr = p;
+        p += key_len;
 
-        uint32_t val_len = 0;
-        std::memcpy(&val_len, p + pos, sizeof(val_len));
-        pos += sizeof(val_len);
-        if (len - pos != val_len) {
-            return false;
+        const uint32_t val_len = coding::DecodeFixed32(p);
+        p += 4;
+        if (static_cast<size_t>(end - p) != val_len) {
+            return false;  // must consume the payload exactly
         }
-        std::string_view value(p + pos, val_len);
 
-        out.type = static_cast<ValueType>(raw_type);
-        out.seq = seq;
-        out.key.assign(key);
-        out.value.assign(value);
+        record.type = static_cast<ValueType>(raw_type);
+        record.sequence = seq;
+        record.key.assign(key_ptr, key_len);
+        record.value.assign(p, val_len);
         return true;
     }
 
-    static std::vector<char> ReadFile(const std::filesystem::path& path) {
-        const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
-        if (fd < 0) {
-            throw std::system_error(errno, std::generic_category(),
-                                    "Failed to open WAL file for reading: " + path.string());
-        }
-        std::vector<char> buf;
-        char chunk[64 * 1024];
-        while (true) {
-            const ssize_t n = ::read(fd, chunk, sizeof(chunk));
-            if (n < 0) {
-                if (errno == EINTR) {
-                    continue;
-                }
-                const int err = errno;
-                ::close(fd);
-                throw std::system_error(err, std::generic_category(),
-                                        "Failed to read WAL file: " + path.string());
-            }
-            if (n == 0) {
-                break;
-            }
-            buf.insert(buf.end(), chunk, chunk + n);
-        }
-        ::close(fd);
-        return buf;
-    }
-
-    std::vector<char> data_;
-    size_t offset_{0};
-    EndState end_state_{EndState::kClean};
+    int fd_;
+    uint64_t valid_bytes_{0};
+    WalReadStatus final_status_{WalReadStatus::kOk};
+    std::string error_;
+    std::string scratch_;
 };
