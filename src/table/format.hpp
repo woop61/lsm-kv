@@ -21,7 +21,7 @@
 // matches InternalKey::operator< used by the memtable.
 
 #include "engine/internal_key.hpp"
-#include "table/coding.hpp"
+#include "engine/coding.hpp"
 
 #include <cstdint>
 #include <stdexcept>

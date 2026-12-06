@@ -9,7 +9,7 @@
 // Every `restart_interval` entries the full key is stored (shared == 0) and
 // its offset recorded as a restart point, which allows binary search.
 
-#include "table/coding.hpp"
+#include "engine/coding.hpp"
 #include "table/format.hpp"
 
 #include <algorithm>

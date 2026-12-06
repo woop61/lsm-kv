@@ -1,35 +1,34 @@
 #include <gtest/gtest.h>
-#include "table/coding.hpp"
+
+#include "engine/coding.hpp"
 #include "engine/crc32.hpp"
 
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
-TEST(CodingTest, Fixed32RoundTrip) {
-    std::string s;
-    for (uint32_t v : {0u, 1u, 0xFFu, 0x12345678u, 0xFFFFFFFFu}) {
-        coding::PutFixed32(s, v);
-    }
-    ASSERT_EQ(s.size(), 20u);
-    EXPECT_EQ(coding::DecodeFixed32(s.data()), 0u);
-    EXPECT_EQ(coding::DecodeFixed32(s.data() + 12), 0x12345678u);
-    EXPECT_EQ(coding::DecodeFixed32(s.data() + 16), 0xFFFFFFFFu);
-}
-
 TEST(CodingTest, Fixed32IsLittleEndian) {
-    std::string s;
-    coding::PutFixed32(s, 0x04030201u);
-    EXPECT_EQ(s, std::string("\x01\x02\x03\x04", 4));
+    std::string buf;
+    coding::PutFixed32(buf, 0x11223344u);
+    ASSERT_EQ(buf.size(), 4u);
+    EXPECT_EQ(static_cast<unsigned char>(buf[0]), 0x44);
+    EXPECT_EQ(static_cast<unsigned char>(buf[3]), 0x11);
+    EXPECT_EQ(coding::DecodeFixed32(buf.data()), 0x11223344u);
 }
 
 TEST(CodingTest, Fixed64RoundTrip) {
-    std::string s;
-    const std::vector<uint64_t> values = {0, 1, 0xFFFFFFFFULL, 0x0102030405060708ULL, UINT64_MAX};
-    for (auto v : values) coding::PutFixed64(s, v);
-    for (size_t i = 0; i < values.size(); ++i) {
-        EXPECT_EQ(coding::DecodeFixed64(s.data() + 8 * i), values[i]);
+    for (uint64_t v : {uint64_t{0}, uint64_t{1}, uint64_t{0xFF}, uint64_t{0x8000000000000000ULL},
+                       UINT64_MAX, uint64_t{0x0123456789ABCDEFULL}}) {
+        std::string buf;
+        coding::PutFixed64(buf, v);
+        ASSERT_EQ(buf.size(), 8u);
+        EXPECT_EQ(coding::DecodeFixed64(buf.data()), v);
     }
+    std::string buf;
+    coding::PutFixed64(buf, 0x0123456789ABCDEFULL);
+    EXPECT_EQ(static_cast<unsigned char>(buf[0]), 0xEF);
+    EXPECT_EQ(static_cast<unsigned char>(buf[7]), 0x01);
 }
 
 TEST(CodingTest, Varint64RoundTrip) {

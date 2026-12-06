@@ -1,23 +1,29 @@
 #pragma once
 
-#include "engine/internal_key.hpp"
+#include "engine/coding.hpp"
 #include "engine/crc32.hpp"
+#include "engine/internal_key.hpp"
+#include "engine/wal_format.hpp"
 
-#include <string_view>
-#include <vector>
-#include <filesystem>
-#include <system_error>
+#include <cerrno>
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <system_error>
 #include <utility>
 
 #include <fcntl.h>
-#include <unistd.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 class WalWriter {
 public:
     explicit WalWriter(const std::filesystem::path& path) : fd_(-1) {
-        fd_ = ::open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644);
+        fd_ = ::open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
         if (fd_ < 0) {
             throw std::system_error(errno, std::generic_category(),
                                     "Failed to open WAL file: " + path.string());
@@ -31,47 +37,44 @@ public:
     WalWriter(const WalWriter&) = delete;
     WalWriter& operator=(const WalWriter&) = delete;
 
-    WalWriter(WalWriter&& other) noexcept : fd_(other.fd_) {
-            other.fd_ = -1;
-    }
+    WalWriter(WalWriter&& other) noexcept : fd_(std::exchange(other.fd_, -1)) {}
 
     WalWriter& operator=(WalWriter&& other) noexcept {
         if (this != &other) {
             Close();
-            fd_ = other.fd_;
-            other.fd_ = -1;
+            fd_ = std::exchange(other.fd_, -1);
         }
         return *this;
     }
 
+    // Serializes one record into a single buffer and appends it with one
+    // write loop. See wal_format.hpp for the layout.
     void AddRecord(SequenceNumber seq, ValueType type, std::string_view key, std::string_view value) {
-        const uint32_t key_len = static_cast<uint32_t>(key.size());
-        const uint32_t val_len = static_cast<uint32_t>(value.size());
-        const uint32_t payload_len = static_cast<uint32_t>(
-                1 + sizeof(SequenceNumber) + sizeof(key_len) + key_len + sizeof(val_len) + val_len
-        );
-        std::vector<char> buffer;
-        buffer.reserve(8 + payload_len); // 8 byte Header (CRC + Len) + Payload
-        buffer.resize(8);
+        if (fd_ < 0) {
+            throw std::logic_error("WalWriter::AddRecord on a closed WAL");
+        }
+        const size_t payload_size = wal::kMinPayloadSize + key.size() + value.size();
+        if (payload_size > wal::kMaxPayloadSize) {
+            throw std::length_error("WAL record exceeds maximum payload size");
+        }
+        const auto payload_len = static_cast<uint32_t>(payload_size);
 
-        // 1. Payload
-        const auto raw_type = static_cast<uint8_t>(type);
-        buffer.push_back(static_cast<char>(raw_type));
+        std::string buffer;
+        buffer.reserve(wal::kHeaderSize + payload_size);
+        buffer.resize(wal::kChecksumSize);           // CRC placeholder
+        coding::PutFixed32(buffer, payload_len);     // length
 
-        AppendBytes(buffer, &seq, sizeof(seq));
-        AppendBytes(buffer, &key_len, sizeof(key_len));
-        buffer.insert(buffer.end(), key.begin(), key.end());
+        buffer.push_back(static_cast<char>(static_cast<uint8_t>(type)));
+        coding::PutFixed64(buffer, seq);
+        coding::PutFixed32(buffer, static_cast<uint32_t>(key.size()));
+        buffer.append(key);
+        coding::PutFixed32(buffer, static_cast<uint32_t>(value.size()));
+        buffer.append(value);
 
-        AppendBytes(buffer, &val_len, sizeof(val_len));
-        buffer.insert(buffer.end(), value.begin(), value.end());
-
-        // 2. Calculating CRC
-        const void* payload_ptr = buffer.data() + 8;
-        const uint32_t checksum = crc32::Checksum(payload_ptr, payload_len);
-
-        // 3. Header
-        std::memcpy(buffer.data(), &checksum, sizeof(checksum));
-        std::memcpy(buffer.data() + 4, &payload_len, sizeof(payload_len));
+        // CRC covers length + payload.
+        const uint32_t checksum = crc32::Checksum(buffer.data() + wal::kChecksumSize,
+                                                  wal::kLengthSize + payload_size);
+        coding::EncodeFixed32(buffer.data(), checksum);
 
         WriteAll(buffer.data(), buffer.size());
     }
@@ -92,17 +95,11 @@ public:
     }
 
 private:
-    static void AppendBytes(std::vector<char>& dest, const void* src, size_t size) {
-        const auto* byte_src = static_cast<const char*>(src);
-        dest.insert(dest.end(), byte_src, byte_src + size);
-    }
-
-    void WriteAll(const void* data, size_t total_bytes) {
-        const auto* ptr = static_cast<const char*>(data);
+    void WriteAll(const char* data, size_t total_bytes) {
         size_t bytes_written = 0;
 
         while (bytes_written < total_bytes) {
-            ssize_t result = ::write(fd_, ptr + bytes_written, total_bytes - bytes_written);
+            ssize_t result = ::write(fd_, data + bytes_written, total_bytes - bytes_written);
             if (result < 0) {
                 if (errno == EINTR) {
                     continue;

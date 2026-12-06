@@ -9,7 +9,7 @@
 
 #include "table/block.hpp"
 #include "table/bloom_filter.hpp"
-#include "table/coding.hpp"
+#include "engine/coding.hpp"
 #include "table/file.hpp"
 #include "table/format.hpp"
 #include "engine/crc32.hpp"

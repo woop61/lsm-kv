@@ -6,7 +6,7 @@
 // Probing uses double hashing (Kirsch-Mitzenmacher) from a single 32-bit hash,
 // the same scheme LevelDB uses.
 
-#include "table/coding.hpp"
+#include "engine/coding.hpp"
 
 #include <algorithm>
 #include <cmath>
