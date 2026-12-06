@@ -1,0 +1,169 @@
+#pragma once
+
+// Version: an immutable snapshot of which SSTables make up the database,
+// arranged in levels.
+//
+//   Level 0   tables written by memtable flushes. Their key ranges may
+//             overlap, so a lookup checks every L0 table that covers the key,
+//             newest first (higher file number = newer).
+//   Level 1+  tables written by compaction. Within a level the key ranges are
+//             disjoint and sorted, so a lookup checks at most one table per
+//             level (binary search on the largest key).
+//
+// For any user key, data in a lower level is always newer than data in a
+// higher level, which is what lets a lookup stop at the first hit.
+//
+// The DB never modifies a Version: a flush or compaction builds a new one and
+// swaps a shared_ptr. Readers that copied the old pointer keep a consistent
+// view, and the tables it references stay open until the last reader drops it.
+
+#include "engine/internal_key.hpp"
+#include "engine/version_edit.hpp"
+#include "table/table.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <set>
+#include <string>
+#include <string_view>
+#include <vector>
+
+inline constexpr int kNumLevels = VersionEdit::kNumLevels;
+
+// A live table: what the manifest knows about it plus the open file.
+struct FileMeta {
+    TableFileInfo info;
+    std::shared_ptr<const sstable::Table> table;
+
+    [[nodiscard]] std::string_view smallest_user_key() const { return info.smallest.user_key(); }
+    [[nodiscard]] std::string_view largest_user_key() const { return info.largest.user_key(); }
+};
+using FileRef = std::shared_ptr<const FileMeta>;
+
+// An optional user-key bound: nullopt means unbounded on that side.
+using KeyBound = std::optional<std::string_view>;
+
+// Does [smallest, largest] intersect [begin, end] (all inclusive)?
+inline bool RangeOverlaps(std::string_view smallest, std::string_view largest, KeyBound begin, KeyBound end) {
+    if (begin && largest < *begin) return false;
+    if (end && smallest > *end) return false;
+    return true;
+}
+
+class Version {
+public:
+    // levels[0] newest first; levels[1..] sorted by key, disjoint.
+    std::array<std::vector<FileRef>, kNumLevels> levels;
+
+    // Result of a point lookup: nullopt = no entry for the key at or below
+    // the snapshot; otherwise the value (nullopt inside = deleted).
+    using LookupResult = std::optional<std::optional<std::string>>;
+
+    [[nodiscard]] LookupResult Get(std::string_view key, SequenceNumber snapshot) const {
+        for (const FileRef& f : levels[0]) {
+            if (key < f->smallest_user_key() || key > f->largest_user_key()) continue;
+            if (auto r = Probe(*f, key, snapshot)) return r;
+        }
+        for (int level = 1; level < kNumLevels; ++level) {
+            const FileRef* f = FindFile(level, key);
+            if (f == nullptr) continue;
+            if (auto r = Probe(**f, key, snapshot)) return r;
+        }
+        return std::nullopt;
+    }
+
+    // Level >= 1 only: the file whose range contains `key`, or nullptr.
+    [[nodiscard]] const FileRef* FindFile(int level, std::string_view key) const {
+        const auto& files = levels[static_cast<size_t>(level)];
+        auto it = std::lower_bound(files.begin(), files.end(), key,
+                                   [](const FileRef& f, std::string_view k) { return f->largest_user_key() < k; });
+        if (it == files.end() || key < (*it)->smallest_user_key()) return nullptr;
+        return &*it;
+    }
+
+    // Files in `level` whose range intersects [begin, end].
+    [[nodiscard]] std::vector<FileRef> Overlapping(int level, KeyBound begin, KeyBound end) const {
+        std::vector<FileRef> out;
+        for (const FileRef& f : levels[static_cast<size_t>(level)]) {
+            if (RangeOverlaps(f->smallest_user_key(), f->largest_user_key(), begin, end)) out.push_back(f);
+        }
+        return out;
+    }
+
+    // True if some file in a level deeper than `level` may hold `key`.
+    [[nodiscard]] bool KeyMayExistBelow(int level, std::string_view key) const {
+        for (int l = level + 1; l < kNumLevels; ++l) {
+            if (FindFile(l, key) != nullptr) return true;
+        }
+        return false;
+    }
+
+    [[nodiscard]] size_t NumFiles(int level) const { return levels[static_cast<size_t>(level)].size(); }
+
+    [[nodiscard]] size_t TotalFiles() const {
+        size_t n = 0;
+        for (const auto& l : levels) n += l.size();
+        return n;
+    }
+
+    [[nodiscard]] uint64_t LevelBytes(int level) const {
+        uint64_t bytes = 0;
+        for (const FileRef& f : levels[static_cast<size_t>(level)]) bytes += f->info.file_size;
+        return bytes;
+    }
+
+    // Deepest level that holds a file, or -1 if there are no files.
+    [[nodiscard]] int MaxLevelWithFiles() const {
+        for (int level = kNumLevels - 1; level >= 0; --level) {
+            if (!levels[static_cast<size_t>(level)].empty()) return level;
+        }
+        return -1;
+    }
+
+    // A new version: this one minus `deleted`, plus `added` (each FileMeta
+    // knows its level). Throws ManifestCorruptionError if the result breaks
+    // the level invariants (overlapping files in a level >= 1).
+    [[nodiscard]] std::shared_ptr<const Version> Apply(const std::set<uint64_t>& deleted,
+                                                       const std::vector<FileRef>& added) const {
+        auto next = std::make_shared<Version>();
+        for (int level = 0; level < kNumLevels; ++level) {
+            for (const FileRef& f : levels[static_cast<size_t>(level)]) {
+                if (!deleted.contains(f->info.number)) next->levels[static_cast<size_t>(level)].push_back(f);
+            }
+        }
+        for (const FileRef& f : added) {
+            next->levels[static_cast<size_t>(f->info.level)].push_back(f);
+        }
+        next->SortAndCheck();
+        return next;
+    }
+
+    void SortAndCheck() {
+        std::sort(levels[0].begin(), levels[0].end(),
+                  [](const FileRef& a, const FileRef& b) { return a->info.number > b->info.number; });
+        for (int level = 1; level < kNumLevels; ++level) {
+            auto& files = levels[static_cast<size_t>(level)];
+            std::sort(files.begin(), files.end(), [](const FileRef& a, const FileRef& b) {
+                return a->smallest_user_key() < b->smallest_user_key();
+            });
+            for (size_t i = 1; i < files.size(); ++i) {
+                if (files[i - 1]->largest_user_key() >= files[i]->smallest_user_key()) {
+                    throw ManifestCorruptionError("tables " + std::to_string(files[i - 1]->info.number) + " and " +
+                                                  std::to_string(files[i]->info.number) + " overlap in level " +
+                                                  std::to_string(level));
+                }
+            }
+        }
+    }
+
+private:
+    static LookupResult Probe(const FileMeta& f, std::string_view key, SequenceNumber snapshot) {
+        auto r = f.table->Get(key, snapshot);
+        if (!r.found) return std::nullopt;
+        if (r.is_deleted) return std::optional<std::string>{};
+        return std::optional<std::string>{std::move(r.value)};
+    }
+};

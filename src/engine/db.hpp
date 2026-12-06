@@ -1,5 +1,6 @@
 #pragma once
 
+#include "engine/compaction.hpp"
 #include "engine/internal_key.hpp"
 #include "engine/manifest.hpp"
 #include "engine/memtable.hpp"
@@ -16,6 +17,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <shared_mutex>
 #include <stdexcept>
 #include <string>
@@ -35,6 +37,10 @@ struct Options {
     uint64_t max_manifest_file_size = 64 * 1024 * 1024;
     // Block size, bloom filter, checksum and fsync settings for SSTables.
     sstable::Options table_options{};
+    // Level sizes, L0 trigger and output file size for compaction.
+    CompactionOptions compaction{};
+    // Don't compact after flushes / on Open(). CompactRange() still works.
+    bool disable_auto_compactions = false;
 
     // Testing only. Called with the name of each step of the flush and
     // recovery protocols (see db.cpp, "FaultPoint"). Throwing from it
@@ -51,7 +57,32 @@ struct WriteOptions {
 
 struct ReadOptions {
     // Read the state as of this sequence number. Defaults to the latest.
+    //
+    // Use the sequence() of a Snapshot from DB::GetSnapshot(): compaction
+    // keeps every version a live Snapshot can see. A bare sequence number
+    // that no Snapshot protects may read data that compaction has already
+    // merged away (older versions dropped).
     std::optional<SequenceNumber> snapshot;
+};
+
+// A consistent point-in-time view, see DB::GetSnapshot().
+class Snapshot {
+public:
+    explicit Snapshot(SequenceNumber sequence) : sequence_(sequence) {}
+    [[nodiscard]] SequenceNumber sequence() const noexcept { return sequence_; }
+
+private:
+    SequenceNumber sequence_;
+};
+
+// Counters since Open(), for tests and metrics.
+struct CompactionStats {
+    uint64_t compactions = 0;       // merge compactions (files rewritten)
+    uint64_t trivial_moves = 0;     // tables moved to the next level as-is
+    uint64_t failed = 0;            // automatic compactions that threw (retried later)
+    uint64_t bytes_read = 0;
+    uint64_t bytes_written = 0;
+    uint64_t entries_dropped = 0;   // shadowed versions + obsolete tombstones
 };
 
 // Thrown when writes are rejected because an earlier WAL write failed and
@@ -66,7 +97,7 @@ public:
 // Files in the database directory (one counter numbers WALs, tables and
 // manifests):
 //   NNNNNN.log      write-ahead log of one memtable
-//   NNNNNN.sst      immutable sorted table (level 0, newest = highest number)
+//   NNNNNN.sst      immutable sorted table; its level is in the manifest
 //   MANIFEST-NNNNNN log of VersionEdits: live tables, oldest live WAL,
 //                   next file number, last sequence
 //   CURRENT         name of the live manifest
@@ -77,9 +108,17 @@ public:
 // adding it and advancing the log number is synced to the manifest, then
 // the table becomes readable and the WAL is deleted.
 //
-// Read path: active memtable, immutable memtables newest first, then
-// SSTables newest first. The first entry found wins; a tombstone ends the
-// search.
+// Read path: active memtable, immutable memtables newest first, then the
+// current Version: L0 tables newest first, then one table per deeper level.
+// The first entry found wins; a tombstone ends the search.
+//
+// Compaction (see compaction.hpp): after a flush, while a level is over
+// budget (L0: too many tables; L1+: too many bytes), its tables are merged
+// with the overlapping tables of the next level into new tables there.
+// Versions nobody can see are dropped, respecting live Snapshots. Commit
+// protocol: write + sync outputs, append {delete inputs, add outputs} to the
+// manifest, install the new Version, delete the input files. Runs in the
+// writing thread for now, with only writer_mutex_ held for its I/O.
 //
 // Open(): read CURRENT and the manifest, open the live tables, replay WALs
 // that the manifest still needs, flush them to tables, write a fresh
@@ -106,6 +145,23 @@ public:
     // Returns the value, or std::nullopt if the key does not exist or was deleted.
     [[nodiscard]] std::optional<std::string> Get(const ReadOptions& options, std::string_view key) const;
 
+    // Pins the current state: compaction keeps every version this snapshot
+    // can see until the returned pointer (and all copies) are gone. Read
+    // with ReadOptions{.snapshot = s->sequence()}.
+    [[nodiscard]] std::shared_ptr<const Snapshot> GetSnapshot();
+
+    // Flushes the memtables, then compacts every table that overlaps the
+    // user-key range [begin, end] (nullopt = unbounded) down level by level
+    // until the range lives in the deepest non-empty level, and rewrites the
+    // older tables of that level in place. With no live snapshots this
+    // removes every overwritten version and tombstone in the range.
+    void CompactRange(std::optional<std::string_view> begin, std::optional<std::string_view> end);
+
+    // Merges every table of `level` (0 .. kNumLevels - 2) with the
+    // overlapping tables of `level + 1`, as one compaction, regardless of
+    // level budgets. Memtables are not flushed. For tests and tools.
+    void CompactLevel(int level);
+
     // Sequence number of the most recent write (0 for an empty database).
     [[nodiscard]] SequenceNumber LastSequence() const;
 
@@ -123,8 +179,17 @@ public:
     [[nodiscard]] size_t ActiveMemTableUsage() const;
     [[nodiscard]] uint64_t CurrentLogNumber() const;
     [[nodiscard]] size_t NumTableFiles() const;
-    // Live table numbers, newest first.
+    // Live table numbers: level 0 newest first, then each deeper level in
+    // key order.
     [[nodiscard]] std::vector<uint64_t> TableFileNumbers() const;
+    [[nodiscard]] size_t NumFilesAtLevel(int level) const;
+    [[nodiscard]] uint64_t BytesAtLevel(int level) const;
+    // Live table infos (with levels), same order as TableFileNumbers().
+    [[nodiscard]] std::vector<TableFileInfo> LiveTableInfos() const;
+    // Files per level, e.g. "1 0 3" (trailing empty levels omitted).
+    [[nodiscard]] std::string LevelSummary() const;
+    [[nodiscard]] CompactionStats GetCompactionStats() const;
+    [[nodiscard]] size_t NumLiveSnapshots() const;
     [[nodiscard]] uint64_t ManifestFileNumber() const;
 
     static std::filesystem::path LogFileName(const std::filesystem::path& dir, uint64_t number);
@@ -133,10 +198,6 @@ private:
     struct ImmutableMemTable {
         std::shared_ptr<const MemTable> mem;
         uint64_t log_number;
-    };
-    struct LiveTable {
-        TableFileInfo info;
-        std::shared_ptr<const sstable::Table> table;
     };
 
     DB(Options options, std::filesystem::path dir);
@@ -151,7 +212,13 @@ private:
     void LogAndApplyLocked(const VersionEdit& edit);
     void WriteNewManifestLocked(const manifest::VersionState& state);
     void DeleteObsoleteFiles();
-    std::shared_ptr<const sstable::Table> OpenTable(const TableFileInfo& info) const;
+    FileRef OpenTable(const TableFileInfo& info) const;
+    // Runs compactions until every level is within budget. Failures other
+    // than a failed manifest write are counted and swallowed: compaction is
+    // maintenance, a failed one is retried after the next flush.
+    void MaybeCompactLocked();
+    void CompactLocked(const Compaction& c);
+    std::vector<SequenceNumber> LiveSnapshotSequences() const;
     void FaultPoint(std::string_view point) const;
     void LockDirectory();
 
@@ -172,7 +239,7 @@ private:
     // Read by readers (mutex_), modified by writers (writer_mutex_ + mutex_).
     MemTable mem_;
     std::deque<ImmutableMemTable> imm_;  // oldest first
-    std::vector<LiveTable> tables_;      // newest first
+    std::shared_ptr<const Version> current_ = std::make_shared<Version>();
     uint64_t log_number_{0};             // number of the current WAL
     SequenceNumber last_sequence_{0};
     uint64_t manifest_number_{0};
@@ -183,4 +250,15 @@ private:
     manifest::VersionState version_;     // what the manifest says right now
     uint64_t next_file_number_{1};
     bool write_failed_{false};
+    mutable bool simulated_crash_{false};  // a fault_injection_hook threw
+    CompactPointers compact_pointers_{};
+    CompactionStats stats_{};  // written under writer_mutex_ + mutex_
+
+    // Sequence numbers of live snapshots (with repeats). Shared with the
+    // Snapshot handles, so releasing one after the DB is gone is harmless.
+    struct SnapshotRegistry {
+        std::mutex mutex;
+        std::multiset<SequenceNumber> sequences;
+    };
+    std::shared_ptr<SnapshotRegistry> snapshots_ = std::make_shared<SnapshotRegistry>();
 };
