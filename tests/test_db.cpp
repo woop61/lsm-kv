@@ -1,6 +1,8 @@
 #include <gtest/gtest.h>
 #include "engine/db.hpp"
 #include "engine/wal_reader.hpp"
+#include "table/flush.hpp"
+#include "table/table.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -63,6 +65,18 @@ protected:
         std::vector<WalRecord> out;
         WalRecord rec;
         while (reader.ReadRecord(rec) == WalReadStatus::kOk) out.push_back(rec);
+        return out;
+    }
+
+    // Every entry of a table, in order.
+    std::vector<std::pair<InternalKey, std::string>> ReadTable(uint64_t number) const {
+        auto table = sstable::Table::Open(sstable::TableFileName(dir_, number));
+        std::vector<std::pair<InternalKey, std::string>> out;
+        auto it = table->NewIterator();
+        for (it.SeekToFirst(); it.Valid(); it.Next()) {
+            const auto parsed = sstable::ParseInternalKey(it.key());
+            out.emplace_back(InternalKey(parsed.user_key, parsed.sequence, parsed.type), std::string(it.value()));
+        }
         return out;
     }
 
@@ -191,7 +205,7 @@ TEST_F(DBTest, SwitchOnEmptyMemTableIsNoop) {
     EXPECT_EQ(db_->CurrentLogNumber(), log);
 }
 
-TEST_F(DBTest, WriteBufferSizeTriggersSwap) {
+TEST_F(DBTest, WriteBufferSizeTriggersFlush) {
     Options opts;
     opts.write_buffer_size = 4 * 1024;
     Open(opts);
@@ -203,27 +217,32 @@ TEST_F(DBTest, WriteBufferSizeTriggersSwap) {
         Put(key, value);
         expected[key] = value;
         EXPECT_LE(db_->ActiveMemTableUsage(), opts.write_buffer_size + 1024);
+        // Flush is synchronous: a frozen memtable never outlives the write
+        // that froze it, and only the current WAL is left on disk.
+        ASSERT_EQ(db_->NumImmutableMemTables(), 0u);
+        ASSERT_EQ(LogNumbers().size(), 1u);
     }
-    EXPECT_GT(db_->NumImmutableMemTables(), 1u);
-    EXPECT_EQ(LogNumbers().size(), db_->NumImmutableMemTables() + 1);
+    EXPECT_GT(db_->NumTableFiles(), 1u);
     EXPECT_EQ(db_->LastSequence(), 500u);
 
     for (const auto& [k, v] : expected) {
         EXPECT_EQ(Get(k), v) << k;
     }
 
-    // WAL files hold every write exactly once, with increasing sequences.
-    SequenceNumber prev = 0;
-    size_t total = 0;
-    for (auto n : LogNumbers()) {
-        for (const auto& rec : ReadLog(n)) {
-            EXPECT_EQ(rec.sequence, prev + 1);
-            prev = rec.sequence;
-            EXPECT_EQ(expected.at(rec.key), rec.value);
-            ++total;
+    // Tables + the current WAL hold every write exactly once.
+    db_->Flush();
+    std::vector<SequenceNumber> seqs;
+    for (auto n : db_->TableFileNumbers()) {
+        for (const auto& [ikey, value] : ReadTable(n)) {
+            seqs.push_back(ikey.sequence_number());
+            EXPECT_EQ(expected.at(std::string(ikey.user_key())), value);
         }
     }
-    EXPECT_EQ(total, 500u);
+    std::sort(seqs.begin(), seqs.end());
+    ASSERT_EQ(seqs.size(), 500u);
+    for (size_t i = 0; i < seqs.size(); ++i) {
+        EXPECT_EQ(seqs[i], i + 1);
+    }
 }
 
 TEST_F(DBTest, ReopenRecoversDataAndSequence) {
@@ -248,15 +267,16 @@ TEST_F(DBTest, ReopenRecoversDataAndSequence) {
 
 TEST_F(DBTest, ReopenRecoversMultipleLogsInOrder) {
     Options opts;
-    opts.write_buffer_size = 2 * 1024;
     Open(opts);
     for (int round = 0; round < 3; ++round) {
         for (int i = 0; i < 100; ++i) {
             Put("key" + std::to_string(i), "round" + std::to_string(round));
         }
+        db_->SwitchMemTable();  // freeze without flushing: one WAL per round
     }
     Del("key7");
-    ASSERT_GT(LogNumbers().size(), 2u);
+    ASSERT_EQ(LogNumbers().size(), 4u);
+    ASSERT_EQ(db_->NumTableFiles(), 0u);
     const SequenceNumber last = db_->LastSequence();
     Reopen(opts);
 
@@ -294,7 +314,10 @@ TEST_F(DBTest, TornTailInNewestLogIsDropped) {
     EXPECT_EQ(Get("a"), "1");
     EXPECT_EQ(Get("b"), std::nullopt);
     EXPECT_EQ(db_->LastSequence(), 1u);
-    ASSERT_EQ(ReadLog(log).size(), 1u);  // tail was trimmed on disk
+    // The good prefix was flushed to a table and the log deleted.
+    EXPECT_FALSE(fs::exists(DB::LogFileName(dir_, log)));
+    ASSERT_EQ(db_->NumTableFiles(), 1u);
+    ASSERT_EQ(ReadTable(db_->TableFileNumbers()[0]).size(), 1u);
 
     Put("c", "3");
     EXPECT_EQ(db_->LastSequence(), 2u);
@@ -482,10 +505,11 @@ TEST_F(DBTest, ConcurrentWritersAndReaders) {
         }
     }
 
-    // Every sequence number 1..N appears exactly once across the logs.
+    // Every sequence number 1..N appears exactly once across the tables.
+    db_->Flush();
     std::vector<SequenceNumber> seqs;
-    for (auto n : LogNumbers()) {
-        for (const auto& rec : ReadLog(n)) seqs.push_back(rec.sequence);
+    for (auto n : db_->TableFileNumbers()) {
+        for (const auto& [ikey, value] : ReadTable(n)) seqs.push_back(ikey.sequence_number());
     }
     std::sort(seqs.begin(), seqs.end());
     ASSERT_EQ(seqs.size(), static_cast<size_t>(kWriters * kPerWriter));
