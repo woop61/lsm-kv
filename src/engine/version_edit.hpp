@@ -17,7 +17,12 @@
 //                    varint64 num_entries, varint64 max_sequence,
 //                    length-prefixed smallest internal key,
 //                    length-prefixed largest internal key
-//   kDeletedFile     varint64 number            (used by compaction later)
+//   kDeletedFile     varint64 number            (removed by a compaction)
+//   kNewFileAtLevel  varint32 level, then the kNewFile fields
+//
+// Level-0 files are written with kNewFile, so a database that never
+// compacted stays readable by binaries that predate levels; files in deeper
+// levels use kNewFileAtLevel. kNewFile decodes as level 0.
 //
 // An unknown tag is corruption: an older binary must not silently ignore a
 // field written by a newer one and drop data.
@@ -49,10 +54,11 @@ struct TableFileInfo {
     SequenceNumber max_sequence = 0;
     InternalKey smallest;
     InternalKey largest;
+    int level = 0;  // LSM level, 0 .. kNumLevels - 1
 
-    static TableFileInfo FromMeta(const sstable::FileMetaData& meta) {
+    static TableFileInfo FromMeta(const sstable::FileMetaData& meta, int level = 0) {
         return TableFileInfo{meta.number, meta.file_size, meta.num_entries,
-                             meta.max_sequence, meta.smallest, meta.largest};
+                             meta.max_sequence, meta.smallest, meta.largest, level};
     }
 
     bool operator==(const TableFileInfo&) const = default;
@@ -66,7 +72,11 @@ public:
         kLastSequence = 3,
         kNewFile = 4,
         kDeletedFile = 5,
+        kNewFileAtLevel = 6,
     };
+
+    // Levels a table may live in. Kept here because the manifest validates it.
+    static constexpr int kNumLevels = 7;
 
     std::optional<uint64_t> log_number;
     std::optional<uint64_t> next_file_number;
@@ -96,7 +106,12 @@ public:
             coding::PutVarint64(out, number);
         }
         for (const auto& f : new_files) {
-            coding::PutVarint32(out, kNewFile);
+            if (f.level == 0) {
+                coding::PutVarint32(out, kNewFile);
+            } else {
+                coding::PutVarint32(out, kNewFileAtLevel);
+                coding::PutVarint32(out, static_cast<uint32_t>(f.level));
+            }
             coding::PutVarint64(out, f.number);
             coding::PutVarint64(out, f.file_size);
             coding::PutVarint64(out, f.num_entries);
@@ -143,8 +158,16 @@ public:
                 case kLastSequence:
                     edit.last_sequence = varint("last sequence");
                     break;
-                case kNewFile: {
+                case kNewFile:
+                case kNewFileAtLevel: {
                     TableFileInfo f;
+                    if (*tag == kNewFileAtLevel) {
+                        auto level = coding::GetVarint32(input);
+                        if (!level || *level == 0 || *level >= static_cast<uint32_t>(kNumLevels)) {
+                            fail("level");
+                        }
+                        f.level = static_cast<int>(*level);
+                    }
                     f.number = varint("file number");
                     f.file_size = varint("file size");
                     f.num_entries = varint("entry count");

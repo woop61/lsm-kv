@@ -175,11 +175,17 @@ void DB::LockDirectory() {
 
 void DB::FaultPoint(std::string_view point) const {
     if (options_.fault_injection_hook) {
-        options_.fault_injection_hook(point);
+        try {
+            options_.fault_injection_hook(point);
+        } catch (...) {
+            // The "process" is dead from here on: nothing may swallow this.
+            simulated_crash_ = true;
+            throw;
+        }
     }
 }
 
-std::shared_ptr<const sstable::Table> DB::OpenTable(const TableFileInfo& info) const {
+FileRef DB::OpenTable(const TableFileInfo& info) const {
     const auto path = sstable::TableFileName(dir_, info.number);
     std::error_code ec;
     const auto size = std::filesystem::file_size(path, ec);
@@ -190,7 +196,7 @@ std::shared_ptr<const sstable::Table> DB::OpenTable(const TableFileInfo& info) c
         throw ManifestCorruptionError("live table " + path.string() + " has size " + std::to_string(size) +
                                       ", manifest says " + std::to_string(info.file_size));
     }
-    return sstable::Table::Open(path, options_.table_options);
+    return std::make_shared<const FileMeta>(FileMeta{info, sstable::Table::Open(path, options_.table_options)});
 }
 
 // Recovery, in order:
@@ -250,9 +256,9 @@ void DB::Recover() {
     SequenceNumber last_sequence = version_.last_sequence;
 
     // Step 2.
-    std::vector<LiveTable> tables;
+    std::vector<FileRef> tables;
     for (const auto& [number, info] : version_.files) {
-        tables.push_back(LiveTable{info, OpenTable(info)});
+        tables.push_back(OpenTable(info));
         last_sequence = std::max(last_sequence, info.max_sequence);
     }
 
@@ -287,13 +293,18 @@ void DB::Recover() {
 
         if (auto meta = sstable::FlushMemTable(mem, dir_, next_file_number_++, options_.table_options)) {
             const TableFileInfo info = TableFileInfo::FromMeta(*meta);
-            tables.push_back(LiveTable{info, OpenTable(info)});
+            tables.push_back(OpenTable(info));
             VersionEdit add;
             add.AddFile(info);
             next.Apply(add);
         }
         FaultPoint("recover:after_log_flushed");
     }
+
+    // Check the level invariants before committing anything.
+    auto version = std::make_shared<Version>();
+    for (FileRef& f : tables) version->levels[static_cast<size_t>(f->info.level)].push_back(std::move(f));
+    version->SortAndCheck();
 
     // Step 4.
     const uint64_t new_log = next_file_number_++;
@@ -306,9 +317,7 @@ void DB::Recover() {
 
     {
         std::unique_lock lock(mutex_);
-        std::sort(tables.begin(), tables.end(),
-                  [](const LiveTable& a, const LiveTable& b) { return a.info.number > b.info.number; });
-        tables_ = std::move(tables);
+        current_ = std::move(version);
         log_number_ = new_log;
         last_sequence_ = last_sequence;
     }
@@ -316,6 +325,9 @@ void DB::Recover() {
     // Step 5.
     FaultPoint("recover:before_delete_obsolete");
     DeleteObsoleteFiles();
+
+    // Recovery may have added several L0 tables.
+    MaybeCompactLocked();
 }
 
 // Writes `state` as the first record of a brand-new manifest and makes it
@@ -442,11 +454,10 @@ void DB::FlushImmutableMemTablesLocked() {
         const auto meta = sstable::FlushMemTable(*imm.mem, dir_, number, options_.table_options);
         FaultPoint("flush:after_table_written");
 
-        std::optional<LiveTable> table;
+        FileRef table;
         VersionEdit edit;
         if (meta) {
-            table.emplace(LiveTable{TableFileInfo::FromMeta(*meta), nullptr});
-            table->table = OpenTable(table->info);
+            table = OpenTable(TableFileInfo::FromMeta(*meta, 0));
             edit.AddFile(table->info);
         }
         edit.log_number = imm_.size() > 1 ? imm_[1].log_number : log_number_;
@@ -462,7 +473,7 @@ void DB::FlushImmutableMemTablesLocked() {
         {
             std::unique_lock lock(mutex_);
             if (table) {
-                tables_.insert(tables_.begin(), std::move(*table));
+                current_ = current_->Apply({}, {table});
             }
             imm_.pop_front();
         }
@@ -485,6 +496,7 @@ void DB::Flush() {
     ThrowIfWriteFailedLocked();
     SwitchMemTableLocked();
     FlushImmutableMemTablesLocked();
+    MaybeCompactLocked();
 }
 
 void DB::Write(const WriteOptions& options, ValueType type, std::string_view key, std::string_view value) {
@@ -499,6 +511,7 @@ void DB::Write(const WriteOptions& options, ValueType type, std::string_view key
         // applied; the memtables stay in memory with their WALs and the
         // flush is retried on the next switch.
         FlushImmutableMemTablesLocked();
+        MaybeCompactLocked();
     }
 
     const SequenceNumber seq = last_sequence_ + 1;
@@ -528,26 +541,30 @@ void DB::Delete(const WriteOptions& options, std::string_view key) {
 }
 
 std::optional<std::string> DB::Get(const ReadOptions& options, std::string_view key) const {
-    std::shared_lock lock(mutex_);
-    const SequenceNumber snapshot = options.snapshot.value_or(last_sequence_);
-
-    if (auto r = Resolve(mem_.Get(key, snapshot))) {
+    // Only the active memtable changes in place, so only it is read under
+    // mutex_. Immutable memtables and the Version are immutable: take
+    // references and read them (including table I/O) without the lock, so
+    // a slow disk read never holds up a writer.
+    SequenceNumber snapshot = 0;
+    std::vector<std::shared_ptr<const MemTable>> imm;
+    std::shared_ptr<const Version> version;
+    {
+        std::shared_lock lock(mutex_);
+        snapshot = options.snapshot.value_or(last_sequence_);
+        if (auto r = Resolve(mem_.Get(key, snapshot))) {
+            return std::move(*r);
+        }
+        imm.reserve(imm_.size());
+        for (auto it = imm_.rbegin(); it != imm_.rend(); ++it) imm.push_back(it->mem);
+        version = current_;
+    }
+    for (const auto& mem : imm) {
+        if (auto r = Resolve(mem->Get(key, snapshot))) {
+            return std::move(*r);
+        }
+    }
+    if (auto r = version->Get(key, snapshot)) {
         return std::move(*r);
-    }
-    for (auto it = imm_.rbegin(); it != imm_.rend(); ++it) {
-        if (auto r = Resolve(it->mem->Get(key, snapshot))) {
-            return std::move(*r);
-        }
-    }
-    // Level-0 tables may overlap, so every table whose key range covers
-    // `key` is a candidate, newest first.
-    for (const LiveTable& t : tables_) {
-        if (key < t.info.smallest.user_key() || key > t.info.largest.user_key()) {
-            continue;
-        }
-        if (auto r = Resolve(t.table->Get(key, snapshot))) {
-            return std::move(*r);
-        }
     }
     return std::nullopt;
 }
@@ -574,15 +591,228 @@ uint64_t DB::CurrentLogNumber() const {
 
 size_t DB::NumTableFiles() const {
     std::shared_lock lock(mutex_);
-    return tables_.size();
+    return current_->TotalFiles();
 }
 
 std::vector<uint64_t> DB::TableFileNumbers() const {
-    std::shared_lock lock(mutex_);
     std::vector<uint64_t> out;
-    out.reserve(tables_.size());
-    for (const auto& t : tables_) out.push_back(t.info.number);
+    for (const auto& info : LiveTableInfos()) out.push_back(info.number);
     return out;
+}
+
+std::vector<TableFileInfo> DB::LiveTableInfos() const {
+    std::shared_lock lock(mutex_);
+    std::vector<TableFileInfo> out;
+    for (const auto& level : current_->levels) {
+        for (const FileRef& f : level) out.push_back(f->info);
+    }
+    return out;
+}
+
+size_t DB::NumFilesAtLevel(int level) const {
+    if (level < 0 || level >= kNumLevels) throw std::out_of_range("level");
+    std::shared_lock lock(mutex_);
+    return current_->NumFiles(level);
+}
+
+uint64_t DB::BytesAtLevel(int level) const {
+    if (level < 0 || level >= kNumLevels) throw std::out_of_range("level");
+    std::shared_lock lock(mutex_);
+    return current_->LevelBytes(level);
+}
+
+std::string DB::LevelSummary() const {
+    std::shared_lock lock(mutex_);
+    const int max_level = std::max(0, current_->MaxLevelWithFiles());
+    std::string out;
+    for (int level = 0; level <= max_level; ++level) {
+        if (level > 0) out += ' ';
+        out += std::to_string(current_->NumFiles(level));
+    }
+    return out;
+}
+
+CompactionStats DB::GetCompactionStats() const {
+    std::shared_lock lock(mutex_);
+    return stats_;
+}
+
+size_t DB::NumLiveSnapshots() const {
+    std::lock_guard lock(snapshots_->mutex);
+    return snapshots_->sequences.size();
+}
+
+std::shared_ptr<const Snapshot> DB::GetSnapshot() {
+    // Reading last_sequence_ and registering happen under mutex_, so no
+    // compaction can start in between: compaction reads the registry while
+    // holding writer_mutex_, which every write (and so every change of
+    // last_sequence_) also holds.
+    std::shared_lock lock(mutex_);
+    const SequenceNumber seq = last_sequence_;
+    std::shared_ptr<SnapshotRegistry> registry = snapshots_;
+    {
+        std::lock_guard guard(registry->mutex);
+        registry->sequences.insert(seq);
+    }
+    return std::shared_ptr<const Snapshot>(new Snapshot(seq), [registry](const Snapshot* s) {
+        {
+            std::lock_guard guard(registry->mutex);
+            registry->sequences.erase(registry->sequences.find(s->sequence()));
+        }
+        delete s;
+    });
+}
+
+std::vector<SequenceNumber> DB::LiveSnapshotSequences() const {
+    std::lock_guard lock(snapshots_->mutex);
+    // Distinct values are enough: the drop rules only care where the
+    // boundaries are.
+    std::vector<SequenceNumber> out;
+    for (SequenceNumber s : snapshots_->sequences) {
+        if (out.empty() || out.back() != s) out.push_back(s);
+    }
+    return out;
+}
+
+void DB::MaybeCompactLocked() {
+    if (options_.disable_auto_compactions) {
+        return;
+    }
+    // Each compaction moves data down and out of an over-budget level, so
+    // this terminates; the cap only guards against a bug spinning forever.
+    for (int i = 0; i < 1000; ++i) {
+        std::optional<Compaction> c = PickCompaction(*current_, options_.compaction, compact_pointers_);
+        if (!c) {
+            return;
+        }
+        try {
+            CompactLocked(*c);
+        } catch (...) {
+            if (write_failed_ || simulated_crash_) {
+                throw;  // manifest is unusable: the caller must hear about it
+            }
+            std::unique_lock lock(mutex_);
+            ++stats_.failed;
+            return;
+        }
+    }
+}
+
+// One compaction:
+//   1. merge the inputs into new tables (each written atomically)
+//   2. append {delete inputs, add outputs} to the manifest  <- commit point
+//   3. install the new Version for readers
+//   4. delete the input files
+// A crash before 2 leaves orphan outputs (deleted on Open) and the inputs
+// still live; after 2, leftover inputs are deleted on Open. Readers that
+// still use the old Version keep the input tables open, which on POSIX keeps
+// their data readable after the unlink.
+void DB::CompactLocked(const Compaction& c) {
+    VersionEdit edit;
+    std::vector<FileRef> added;
+    CompactionResult result;
+
+    if (c.IsTrivialMove()) {
+        TableFileInfo moved = c.inputs[0][0]->info;
+        edit.DeleteFile(moved.number);
+        moved.level = c.output_level;
+        edit.AddFile(moved);
+        added.push_back(std::make_shared<const FileMeta>(FileMeta{moved, c.inputs[0][0]->table}));
+    } else {
+        // Step 1.
+        result = RunCompaction(c, *current_, LiveSnapshotSequences(), dir_, options_.table_options,
+                               options_.compaction.target_file_size, [this] { return next_file_number_++; });
+        FaultPoint("compaction:after_tables_written");
+        try {
+            for (const auto& which : c.inputs) {
+                for (const FileRef& f : which) edit.DeleteFile(f->info.number);
+            }
+            for (const auto& meta : result.outputs) {
+                added.push_back(OpenTable(TableFileInfo::FromMeta(meta, c.output_level)));
+                edit.AddFile(added.back()->info);
+            }
+            // Validate before committing: the new version must keep the
+            // level invariants.
+            (void)current_->Apply(edit.deleted_files, added);
+        } catch (...) {
+            for (const auto& meta : result.outputs) {
+                std::error_code ec;
+                std::filesystem::remove(meta.path, ec);
+            }
+            throw;
+        }
+    }
+    edit.next_file_number = next_file_number_;
+
+    // Step 2. (On failure the outputs become orphans, removed on Open.)
+    LogAndApplyLocked(edit);
+
+    // Step 3.
+    {
+        std::unique_lock lock(mutex_);
+        current_ = current_->Apply(edit.deleted_files, added);
+        if (c.IsTrivialMove()) {
+            ++stats_.trivial_moves;
+        } else {
+            ++stats_.compactions;
+            stats_.bytes_read += c.InputBytes();
+            stats_.bytes_written += result.bytes_written;
+            stats_.entries_dropped += result.entries_dropped;
+        }
+    }
+
+    // Step 4.
+    if (!c.IsTrivialMove()) {
+        FaultPoint("compaction:before_delete_inputs");
+        for (uint64_t number : edit.deleted_files) {
+            std::error_code ec;
+            std::filesystem::remove(sstable::TableFileName(dir_, number), ec);
+        }
+    }
+}
+
+void DB::CompactLevel(int level) {
+    if (level < 0 || level >= kNumLevels - 1) throw std::out_of_range("level");
+    std::lock_guard writer(writer_mutex_);
+    ThrowIfWriteFailedLocked();
+    const auto& files = current_->levels[static_cast<size_t>(level)];
+    if (files.empty()) {
+        return;
+    }
+    CompactLocked(SetupCompaction(*current_, level, files));
+}
+
+void DB::CompactRange(std::optional<std::string_view> begin, std::optional<std::string_view> end) {
+    std::lock_guard writer(writer_mutex_);
+    ThrowIfWriteFailedLocked();
+    SwitchMemTableLocked();
+    FlushImmutableMemTablesLocked();
+
+    // Push the range down one level at a time. Levels below the deepest
+    // non-empty one have nothing to merge with, so the range stops there.
+    // Level 0 always goes at least to level 1 (L0 tables overlap each other,
+    // L1 tables don't).
+    const uint64_t first_new_file = next_file_number_;
+    const int max_level = std::max(1, current_->MaxLevelWithFiles());
+    for (int level = 0; level < max_level; ++level) {
+        std::vector<FileRef> inputs = current_->Overlapping(level, begin, end);
+        if (inputs.empty()) {
+            continue;
+        }
+        const Compaction c = SetupCompaction(*current_, level, std::move(inputs));
+        CompactLocked(c);
+    }
+
+    // The deepest level has nothing below to merge into, so the loop above
+    // never rewrites tables that were already there. Rewrite them in place
+    // to drop what live snapshots no longer need. Tables this call just
+    // wrote are already clean.
+    std::vector<FileRef> bottom = current_->Overlapping(max_level, begin, end);
+    const bool has_old = std::any_of(bottom.begin(), bottom.end(),
+                                     [&](const FileRef& f) { return f->info.number < first_new_file; });
+    if (has_old) {
+        CompactLocked(SetupInPlaceCompaction(max_level, std::move(bottom)));
+    }
 }
 
 uint64_t DB::ManifestFileNumber() const {

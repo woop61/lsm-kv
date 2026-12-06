@@ -42,6 +42,80 @@ inline std::filesystem::path TableFileName(const std::filesystem::path& dir, uin
     return dir / name;
 }
 
+// Writes one table under its final name, crash-safely: entries go to
+// "<name>.tmp", and Finish() fsyncs it, renames it into place and fsyncs the
+// directory. Destroying an unfinished writer removes the temporary file, so
+// a failure never leaves a partial table under a real table name.
+//
+// Tracks the metadata (key range, entry count, max sequence) a manifest
+// needs. Used by memtable flushes and by compaction.
+class TableFileWriter {
+public:
+    TableFileWriter(const std::filesystem::path& dir, uint64_t file_number, const Options& options)
+        : dir_(dir),
+          final_path_(TableFileName(dir, file_number)),
+          tmp_path_(final_path_.string() + ".tmp"),
+          options_(options),
+          builder_(tmp_path_, options) {
+        meta_.number = file_number;
+        meta_.path = final_path_;
+    }
+
+    TableFileWriter(const TableFileWriter&) = delete;
+    TableFileWriter& operator=(const TableFileWriter&) = delete;
+
+    ~TableFileWriter() {
+        if (!finished_) {
+            builder_.Abandon();  // removes the .tmp file
+        }
+    }
+
+    // `internal_key` must be an encoded internal key greater than every key
+    // added before.
+    void Add(std::string_view internal_key, std::string_view value) {
+        builder_.Add(internal_key, value);
+        const ParsedInternalKey parsed = ParseInternalKey(internal_key);
+        const InternalKey key(parsed.user_key, parsed.sequence, parsed.type);
+        if (builder_.NumEntries() == 1) {
+            meta_.smallest = key;
+        }
+        meta_.largest = key;
+        meta_.max_sequence = std::max(meta_.max_sequence, parsed.sequence);
+    }
+
+    [[nodiscard]] uint64_t NumEntries() const noexcept { return builder_.NumEntries(); }
+    // Bytes written so far: an estimate of the final size, used to cut
+    // compaction output into files of a target size.
+    [[nodiscard]] uint64_t FileSize() const noexcept { return builder_.FileSize(); }
+
+    FileMetaData Finish() {
+        meta_.num_entries = builder_.NumEntries();
+        meta_.file_size = builder_.Finish();
+        finished_ = true;
+        try {
+            std::filesystem::rename(tmp_path_, final_path_);
+            if (options_.sync) {
+                SyncDirectory(dir_);
+            }
+        } catch (...) {
+            std::error_code ec;
+            std::filesystem::remove(tmp_path_, ec);
+            std::filesystem::remove(final_path_, ec);
+            throw;
+        }
+        return meta_;
+    }
+
+private:
+    std::filesystem::path dir_;
+    std::filesystem::path final_path_;
+    std::filesystem::path tmp_path_;
+    Options options_;
+    TableBuilder builder_;
+    FileMetaData meta_;
+    bool finished_ = false;
+};
+
 // Writes every entry of `mem` (including tombstones and all versions) into a
 // new table `TableFileName(dir, file_number)`.
 //
@@ -55,42 +129,12 @@ inline std::optional<FileMetaData> FlushMemTable(const MemTable& mem,
     if (mem.Empty()) {
         return std::nullopt;
     }
-
     std::filesystem::create_directories(dir);
-    const std::filesystem::path final_path = TableFileName(dir, file_number);
-    std::filesystem::path tmp_path = final_path;
-    tmp_path += ".tmp";
-
-    FileMetaData meta;
-    meta.number = file_number;
-    meta.path = final_path;
-
-    try {
-        TableBuilder builder(tmp_path, options);
-        bool first = true;
-        for (auto it = mem.begin(); it != mem.end(); ++it) {
-            const InternalKey& key = it.key();
-            builder.Add(key, it.value());
-            if (first) {
-                meta.smallest = key;
-                first = false;
-            }
-            meta.largest = key;
-            meta.max_sequence = std::max(meta.max_sequence, key.sequence_number());
-        }
-        meta.num_entries = builder.NumEntries();
-        meta.file_size = builder.Finish();
-
-        std::filesystem::rename(tmp_path, final_path);
-        if (options.sync) {
-            SyncDirectory(dir);
-        }
-    } catch (...) {
-        std::error_code ec;
-        std::filesystem::remove(tmp_path, ec);
-        throw;
+    TableFileWriter writer(dir, file_number, options);
+    for (auto it = mem.begin(); it != mem.end(); ++it) {
+        writer.Add(EncodeInternalKey(it.key()), it.value());
     }
-    return meta;
+    return writer.Finish();
 }
 
 } // namespace sstable
