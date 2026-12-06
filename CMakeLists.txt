@@ -47,6 +47,11 @@ add_executable(unit_tests
         tests/test_memtable.cpp
         tests/test_wal.cpp
         tests/test_coding.cpp
+        tests/test_bloom_filter.cpp
+        tests/test_internal_key_format.cpp
+        tests/test_block.cpp
+        tests/test_sstable.cpp
+        tests/test_flush.cpp
         tests/test_db.cpp
 )
 target_link_libraries(unit_tests PRIVATE kvstore_core GTest::gtest_main)
