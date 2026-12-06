@@ -53,7 +53,7 @@ struct Options {
 // Internal key encoding
 // ---------------------------------------------------------------------------
 
-inline constexpr SequenceNumber kMaxSequenceNumber = (uint64_t{1} << 56) - 1;
+// kMaxSequenceNumber (2^56 - 1) comes from engine/internal_key.hpp.
 inline constexpr size_t kInternalKeyTrailerSize = 8;
 
 inline uint64_t PackSequenceAndType(SequenceNumber seq, ValueType type) {

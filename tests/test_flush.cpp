@@ -43,14 +43,15 @@ TEST_F(FlushTest, FlushedTableAnswersLikeMemTable) {
     MemTable mem;
     std::mt19937 rng(42);
     std::map<std::string, std::optional<std::string>> model;  // nullopt = deleted
+    SequenceNumber seq = 0;
     for (int i = 0; i < 5000; ++i) {
         const std::string key = "user:" + std::to_string(rng() % 1500);
         if (rng() % 5 == 0) {
-            mem.Delete(key);
+            mem.Delete(++seq, key);
             model[key] = std::nullopt;
         } else {
             const std::string value = "value-" + std::to_string(i);
-            mem.Put(key, value);
+            mem.Put(++seq, key, value);
             model[key] = value;
         }
     }
@@ -63,7 +64,7 @@ TEST_F(FlushTest, FlushedTableAnswersLikeMemTable) {
     EXPECT_EQ(meta->path, TableFileName(dir_, 3));
     EXPECT_EQ(meta->num_entries, 5000u);  // every version is kept
     EXPECT_EQ(meta->file_size, std::filesystem::file_size(meta->path));
-    EXPECT_EQ(meta->max_sequence, mem.GetLastSequenceNumber());
+    EXPECT_EQ(meta->max_sequence, mem.MaxSequenceNumber());
 
     auto table = Table::Open(meta->path, options);
     for (const auto& [key, expected] : model) {
@@ -82,11 +83,11 @@ TEST_F(FlushTest, FlushedTableAnswersLikeMemTable) {
 
 TEST_F(FlushTest, PreservesIterationOrderAndAllVersions) {
     MemTable mem;
-    mem.Put("b", "b1");  // seq 1
-    mem.Put("a", "a2");  // seq 2
-    mem.Put("b", "b3");  // seq 3
-    mem.Delete("a");     // seq 4
-    mem.Put("c", "c5");  // seq 5
+    mem.Put(1, "b", "b1");
+    mem.Put(2, "a", "a2");
+    mem.Put(3, "b", "b3");
+    mem.Delete(4, "a");
+    mem.Put(5, "c", "c5");
 
     auto meta = FlushMemTable(mem, dir_, 1);
     ASSERT_TRUE(meta.has_value());
@@ -120,7 +121,7 @@ TEST_F(FlushTest, PreservesIterationOrderAndAllVersions) {
 
 TEST_F(FlushTest, LeavesNoTemporaryFiles) {
     MemTable mem;
-    for (int i = 0; i < 100; ++i) mem.Put("k" + std::to_string(i), "v");
+    for (int i = 0; i < 100; ++i) mem.Put(static_cast<SequenceNumber>(i + 1), "k" + std::to_string(i), "v");
     ASSERT_TRUE(FlushMemTable(mem, dir_, 9).has_value());
 
     int files = 0;
@@ -134,9 +135,9 @@ TEST_F(FlushTest, LeavesNoTemporaryFiles) {
 TEST_F(FlushTest, CreatesDirectoryAndMultipleTables) {
     const auto nested = dir_ / "a" / "b";
     MemTable m1;
-    m1.Put("x", "1");
+    m1.Put(1, "x", "1");
     MemTable m2;
-    m2.Put("x", "2");
+    m2.Put(2, "x", "2");
 
     auto meta1 = FlushMemTable(m1, nested, 1);
     auto meta2 = FlushMemTable(m2, nested, 2);
@@ -150,7 +151,7 @@ TEST_F(FlushTest, FailureRemovesTemporaryFile) {
     std::filesystem::create_directories(TableFileName(dir_, 5));
     std::filesystem::create_directories(TableFileName(dir_, 5) / "occupied");
     MemTable mem;
-    mem.Put("k", "v");
+    mem.Put(1, "k", "v");
     EXPECT_THROW(FlushMemTable(mem, dir_, 5), std::filesystem::filesystem_error);
 
     auto tmp = TableFileName(dir_, 5);
@@ -160,7 +161,7 @@ TEST_F(FlushTest, FailureRemovesTemporaryFile) {
 
 TEST_F(FlushTest, FlushWithoutSync) {
     MemTable mem;
-    mem.Put("k", "v");
+    mem.Put(1, "k", "v");
     Options options;
     options.sync = false;
     auto meta = FlushMemTable(mem, dir_, 1, options);

@@ -356,7 +356,7 @@ TEST_F(WalTest, RecoverMissingFileIsEmpty) {
     const auto result = RecoverMemTable(dir_.path() / "absent.wal", mem);
     EXPECT_EQ(result.records_applied, 0u);
     EXPECT_EQ(result.stop_status, WalReadStatus::kEof);
-    EXPECT_EQ(mem.GetLastSequenceNumber(), 0u);
+    EXPECT_EQ(mem.MaxSequenceNumber(), 0u);
 }
 
 TEST_F(WalTest, RecoverRebuildsMemTableState) {
@@ -387,10 +387,11 @@ TEST_F(WalTest, RecoverRebuildsMemTableState) {
 
     EXPECT_FALSE(mem.Get("user:3").found);
 
-    // New writes continue after the recovered sequence.
-    EXPECT_EQ(mem.GetLastSequenceNumber(), 4u);
-    mem.Put("user:3", "carol");
-    EXPECT_EQ(mem.GetLastSequenceNumber(), 5u);
+    // The DB continues its global sequence after the recovered maximum.
+    EXPECT_EQ(mem.MaxSequenceNumber(), 4u);
+    mem.Put(result.max_sequence + 1, "user:3", "carol");
+    EXPECT_EQ(mem.MaxSequenceNumber(), 5u);
+    EXPECT_EQ(mem.Get("user:3").value, "carol");
 }
 
 TEST_F(WalTest, RecoverOrdersBySequenceNotFileOrder) {
@@ -402,7 +403,7 @@ TEST_F(WalTest, RecoverOrdersBySequenceNotFileOrder) {
     MemTable mem;
     RecoverMemTable(wal_path_, mem);
     EXPECT_EQ(mem.Get("k").value, "newer");
-    EXPECT_EQ(mem.GetLastSequenceNumber(), 10u);
+    EXPECT_EQ(mem.MaxSequenceNumber(), 10u);
 }
 
 TEST_F(WalTest, RecoverDropsTornTailAndTruncatesFile) {
@@ -440,7 +441,7 @@ TEST_F(WalTest, AppendAfterTornTailRecoveryIsReadable) {
         MemTable mem;
         RecoverMemTable(wal_path_, mem);
         WalWriter writer(wal_path_);
-        writer.AddRecord(mem.GetLastSequenceNumber() + 1, ValueType::kTypeValue, "c", "3");
+        writer.AddRecord(mem.MaxSequenceNumber() + 1, ValueType::kTypeValue, "c", "3");
     }
 
     MemTable mem;
@@ -448,7 +449,7 @@ TEST_F(WalTest, AppendAfterTornTailRecoveryIsReadable) {
     EXPECT_EQ(result.stop_status, WalReadStatus::kEof);
     EXPECT_EQ(result.records_applied, 2u);
     EXPECT_EQ(mem.Get("c").value, "3");
-    EXPECT_EQ(mem.GetLastSequenceNumber(), 2u);
+    EXPECT_EQ(mem.MaxSequenceNumber(), 2u);
 }
 
 TEST_F(WalTest, RecoverWithoutTruncationLeavesFileAlone) {

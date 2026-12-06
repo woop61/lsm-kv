@@ -52,7 +52,7 @@ inline std::optional<FileMetaData> FlushMemTable(const MemTable& mem,
                                                  const std::filesystem::path& dir,
                                                  uint64_t file_number,
                                                  const Options& options = {}) {
-    if (mem.begin() == mem.end()) {
+    if (mem.Empty()) {
         return std::nullopt;
     }
 
