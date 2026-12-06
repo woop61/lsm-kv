@@ -10,7 +10,12 @@
 #include "table/format.hpp"
 #include "table/table.hpp"
 
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstddef>
+#include <exception>
+#include <thread>
 #include <cstdint>
 #include <deque>
 #include <filesystem>
@@ -41,12 +46,28 @@ struct Options {
     // Level sizes, L0 trigger and output file size for compaction.
     CompactionOptions compaction{};
     // Don't compact after flushes / on Open(). CompactRange() still works.
+    // Also disables the L0 write stall triggers below.
     bool disable_auto_compactions = false;
+
+    // Flush and compact in a background thread. Writes then only append to
+    // the WAL and the memtable, and wait only when the background thread
+    // falls behind (see the stall triggers). When false, a write that fills
+    // the memtable flushes and compacts in the writing thread.
+    bool use_background_thread = true;
+    // Writes stop while this many memtables are waiting to be flushed.
+    size_t max_immutable_memtables = 2;
+    // Each write is delayed by 1 ms once level 0 has this many tables...
+    int level0_slowdown_writes_trigger = 8;
+    // ...and writes stop until compaction brings it below this many.
+    int level0_stop_writes_trigger = 12;
 
     // Testing only. Called with the name of each step of the flush and
     // recovery protocols (see db.cpp, "FaultPoint"). Throwing from it
     // simulates a crash right before that step: the step and everything
-    // after it does not happen. Leave empty in production.
+    // after it does not happen, and the DB accepts no more writes once the
+    // crash hit background work. Throwing std::system_error instead injects
+    // an I/O error at that step, handled exactly like a real one. May be
+    // called from the background thread. Leave empty in production.
     std::function<void(std::string_view point)> fault_injection_hook;
 };
 
@@ -80,6 +101,14 @@ public:
 
 private:
     SequenceNumber sequence_;
+};
+
+// Write stalls since Open() (background-thread mode only).
+struct WriteStallStats {
+    uint64_t slowdowns = 0;          // writes delayed 1 ms (L0 slowdown trigger)
+    uint64_t stops = 0;              // waits for a flush or compaction
+    uint64_t stall_micros = 0;       // total time spent in both
+    uint64_t background_errors = 0;  // background rounds that failed
 };
 
 // Counters since Open(), for tests and metrics.
@@ -125,7 +154,7 @@ public:
 // Versions nobody can see are dropped, respecting live Snapshots. Commit
 // protocol: write + sync outputs, append {delete inputs, add outputs} to the
 // manifest, install the new Version, delete the input files. Runs in the
-// writing thread for now, with only writer_mutex_ held for its I/O.
+// background thread (see below), holding only work_mutex_ for its I/O.
 //
 // Open(): read CURRENT and the manifest, open the live tables, replay WALs
 // that the manifest still needs, flush them to tables, write a fresh
@@ -134,8 +163,13 @@ public:
 // Range scans: NewIterator() merges memtables and tables into one sorted
 // view, see db_iterator.hpp.
 //
-// Thread-safe: concurrent readers; writers (and flushes) are serialized and
-// do their file I/O without blocking readers. Readers hold mutex_ only to
+// Background work: with Options::use_background_thread (default), a full
+// memtable is frozen and handed to a background thread that flushes it and
+// then runs compactions. Writers stall only when it falls behind: too many
+// memtables waiting, or too many L0 tables (slowdown, then stop).
+//
+// Thread-safe: concurrent readers and writers; writers are serialized,
+// background work runs in parallel with them. Readers hold mutex_ only to
 // take references to the memtables and the Version, then read lock-free.
 //
 // I/O failures throw std::system_error. Damaged WAL data that recovery can't
@@ -186,13 +220,20 @@ public:
     [[nodiscard]] SequenceNumber LastSequence() const;
 
     // Freeze the active memtable (no-op if it is empty) without flushing it.
-    // It stays readable and its WAL is kept until the next flush.
+    // It stays readable and its WAL is kept until the next flush (which, with
+    // a background thread, may come at any time).
     void SwitchMemTable();
 
     // Freeze the active memtable and flush every immutable memtable to an
-    // SSTable. When it returns, all data written so far is in tables and
-    // only the (empty) current WAL remains.
+    // SSTable, in the calling thread. When it returns, all data written
+    // before the call is in tables. Compactions the new tables need run in
+    // the background (or, without a background thread, before returning).
     void Flush();
+
+    // Blocks until the background thread has nothing left to do (all
+    // memtables flushed, every level within budget). Rethrows the error of a
+    // failed background round. No-op without a background thread.
+    void WaitForBackgroundWork();
 
     // Introspection, mainly for tests and metrics.
     [[nodiscard]] size_t NumImmutableMemTables() const;
@@ -209,6 +250,7 @@ public:
     // Files per level, e.g. "1 0 3" (trailing empty levels omitted).
     [[nodiscard]] std::string LevelSummary() const;
     [[nodiscard]] CompactionStats GetCompactionStats() const;
+    [[nodiscard]] WriteStallStats GetWriteStallStats() const;
     [[nodiscard]] size_t NumLiveSnapshots() const;
     [[nodiscard]] uint64_t ManifestFileNumber() const;
 
@@ -227,6 +269,15 @@ private:
 
     // The *Locked helpers require writer_mutex_.
     void ThrowIfWriteFailedLocked() const;
+    void MakeRoomForWrite();
+    void RecordStall(uint64_t WriteStallStats::*counter, std::chrono::steady_clock::time_point start);
+    void StartBackgroundThread();
+    void StopBackgroundThread();
+    void ScheduleBackgroundWork();
+    void BackgroundLoop();
+    void BackgroundWork();
+    bool ShuttingDown() const;
+    bool CompactOrCount(const Compaction& c);
     void SwitchMemTableLocked();
     void FlushImmutableMemTablesLocked();
     void LogAndApplyLocked(const VersionEdit& edit);
@@ -246,20 +297,27 @@ private:
     const std::filesystem::path dir_;
     int lock_fd_{-1};
 
-    // Lock order: writer_mutex_, then mutex_.
+    // Lock order: writer_mutex_, then work_mutex_, then mutex_.
     //
-    // writer_mutex_ serializes everything that changes the database: writes,
-    // memtable switches, flushes. Those do their file I/O holding only this
-    // mutex, so readers are not blocked by a flush.
+    // writer_mutex_ serializes writers: WAL appends, memtable inserts,
+    // memtable switches. Held by user threads only.
     std::mutex writer_mutex_;
-    // Guards the state readers see. Writers hold it exclusively only for the
-    // short in-memory updates (memtable insert, swaps, installing a table).
+    // work_mutex_ serializes flushes, compactions and manifest writes: the
+    // background thread, Flush(), CompactRange(), and (without a background
+    // thread) writes that fill the memtable. Their file I/O holds only this
+    // mutex, so writers and readers keep going.
+    std::mutex work_mutex_;
+    // mutex_ guards the state readers see, plus the background-thread flags.
+    // Held exclusively only for short in-memory updates.
     mutable std::shared_mutex mutex_;
+    // Signalled (with mutex_) whenever background work makes progress or
+    // its state changes: stalled writers, the background thread and
+    // WaitForBackgroundWork() wait on it.
+    std::condition_variable_any state_changed_;
 
-    // Read by readers (mutex_), modified by writers (writer_mutex_ + mutex_).
-    // The active memtable. Readers take a reference and read it without a
-    // lock (the skip list supports one writer + lock-free readers); the
-    // pointer itself changes only under mutex_.
+    // Read by readers (mutex_). mem_, imm_ (push), log_number_ and
+    // last_sequence_ change under writer_mutex_ + mutex_; current_ and
+    // imm_ (pop) under work_mutex_ + mutex_.
     std::shared_ptr<MemTable> mem_ = std::make_shared<MemTable>();
     std::deque<ImmutableMemTable> imm_;  // oldest first
     std::shared_ptr<const Version> current_ = std::make_shared<Version>();
@@ -269,13 +327,26 @@ private:
 
     // Writer-only state (writer_mutex_).
     std::optional<WalWriter> wal_;
+
+    // Work state (work_mutex_).
     std::optional<manifest::Writer> manifest_;
     manifest::VersionState version_;     // what the manifest says right now
-    uint64_t next_file_number_{1};
-    bool write_failed_{false};
-    mutable bool simulated_crash_{false};  // a fault_injection_hook threw
     CompactPointers compact_pointers_{};
-    CompactionStats stats_{};  // written under writer_mutex_ + mutex_
+
+    // Shared by writers (WAL numbers) and work (table/manifest numbers).
+    std::atomic<uint64_t> next_file_number_{1};
+    // Set by a failed WAL or manifest write: the DB becomes read-only.
+    std::atomic<bool> write_failed_{false};
+    mutable std::atomic<bool> simulated_crash_{false};  // a fault_injection_hook threw
+
+    // Background thread state (mutex_).
+    std::thread bg_thread_;
+    bool bg_work_requested_{false};
+    bool bg_running_{false};
+    bool shutting_down_{false};
+    std::exception_ptr bg_error_;       // last failed background round
+    CompactionStats stats_{};
+    WriteStallStats stall_stats_{};
 
     // Sequence numbers of live snapshots (with repeats). Shared with the
     // Snapshot handles, so releasing one after the DB is gone is harmless.

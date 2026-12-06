@@ -34,7 +34,14 @@ protected:
         fs::remove_all(dir_);
     }
 
-    void Open(Options options = {}) { db_ = DB::Open(options, dir_); }
+    // These tests check the exact file-level effects of each call, so they
+    // run without the background thread unless a test opts in (background
+    // behaviour has its own tests in test_db_background.cpp).
+    void Open(Options options = {}) {
+        if (!background_) options.use_background_thread = false;
+        db_ = DB::Open(options, dir_);
+    }
+    bool background_ = false;
     void Reopen(Options options = {}) {
         db_.reset();
         Open(options);
@@ -208,6 +215,7 @@ TEST_F(DBTest, SwitchOnEmptyMemTableIsNoop) {
 TEST_F(DBTest, WriteBufferSizeTriggersFlush) {
     Options opts;
     opts.write_buffer_size = 4 * 1024;
+    opts.use_background_thread = false;  // checks the synchronous flush path
     Open(opts);
 
     std::map<std::string, std::string> expected;
@@ -468,6 +476,7 @@ TEST_F(DBTest, RandomOpsMatchReferenceModel) {
 }
 
 TEST_F(DBTest, ConcurrentWritersAndReaders) {
+    background_ = true;
     Options opts;
     opts.write_buffer_size = 16 * 1024;
     Open(opts);

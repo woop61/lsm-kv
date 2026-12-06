@@ -44,6 +44,10 @@ Options SmallOptions() {
     o.compaction.max_bytes_for_level_base = 64 * 1024;
     o.compaction.level_size_multiplier = 4;
     o.compaction.target_file_size = 16 * 1024;
+    // Deterministic: compactions finish before Flush()/Put() return. The
+    // background-thread variants live in test_db_background.cpp, plus the
+    // model tests below that switch it back on.
+    o.use_background_thread = false;
     return o;
 }
 
@@ -169,6 +173,7 @@ TEST_F(DBCompactionTest, DisableAutoCompactionsKeepsLevelZero) {
 
 TEST_F(DBCompactionTest, SustainedWritesSpreadAcrossLevelsAndStayCorrect) {
     Options o = SmallOptions();
+    o.use_background_thread = true;
     Open(o);
     std::mt19937 rng(1234);
     std::map<std::string, std::string> model;
@@ -183,6 +188,7 @@ TEST_F(DBCompactionTest, SustainedWritesSpreadAcrossLevelsAndStayCorrect) {
             model[key] = std::move(value);
         }
     }
+    db_->WaitForBackgroundWork();
     const auto stats = db_->GetCompactionStats();
     EXPECT_GT(stats.compactions, 3u);
     EXPECT_GT(stats.entries_dropped, 0u);
@@ -198,6 +204,7 @@ TEST_F(DBCompactionTest, SustainedWritesSpreadAcrossLevelsAndStayCorrect) {
     // Levels are persisted in the manifest. (Flush first: on reopen the
     // WAL would otherwise become a new L0 table.)
     db_->Flush();
+    db_->WaitForBackgroundWork();
     const std::string summary = db_->LevelSummary();
     const auto infos = db_->LiveTableInfos();
     Reopen(o);
@@ -209,6 +216,7 @@ TEST_F(DBCompactionTest, SustainedWritesSpreadAcrossLevelsAndStayCorrect) {
 TEST_F(DBCompactionTest, RandomOpsWithReopensMatchModel) {
     Options o = SmallOptions();
     o.compaction.max_bytes_for_level_base = 32 * 1024;
+    o.use_background_thread = true;
     Open(o);
     std::mt19937 rng(99);
     std::map<std::string, std::string> model;
@@ -604,6 +612,7 @@ TEST_F(DBCompactionTest, OverlappingTablesInALevelAreCorruption) {
 
 TEST_F(DBCompactionTest, ReadersAndSnapshotsDuringCompactions) {
     Options o = SmallOptions();
+    o.use_background_thread = true;
     Open(o);
     for (int i = 0; i < 200; ++i) Put("stable" + std::to_string(i), "v" + std::to_string(i));
     auto snap = db_->GetSnapshot();
