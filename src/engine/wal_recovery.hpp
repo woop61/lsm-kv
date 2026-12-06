@@ -69,9 +69,8 @@ inline void TruncateAndSync(const std::filesystem::path& path, uint64_t size) {
 } // namespace wal_detail
 
 // Replays a WAL into `memtable`. A missing file is a fresh database and
-// yields an empty result. After recovery memtable.GetLastSequenceNumber()
-// is at least the highest sequence in the log, so new writes continue from
-// there.
+// yields an empty result. result.max_sequence is the highest sequence in the
+// log; the DB continues its global sequence counter from there.
 inline WalRecoveryResult RecoverMemTable(const std::filesystem::path& path,
                                          MemTable& memtable,
                                          const WalRecoveryOptions& options = {}) {
