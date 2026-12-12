@@ -1,6 +1,8 @@
 #include <gtest/gtest.h>
 #include "engine/skiplist.hpp"
+#include <atomic>
 #include <string>
+#include <thread>
 #include <vector>
 
 // 1. Put & Get test
@@ -107,4 +109,48 @@ EXPECT_EQ(it3.key(), 10);
 auto it4 = list.FindGreaterOrEqual(60);
 EXPECT_FALSE(it4.Valid());
 EXPECT_EQ(it4, list.end());
+}
+namespace {
+
+// (user, seq) ordered like internal keys: user ascending, seq descending.
+struct VersionedKey {
+    int user = 0;
+    int seq = 0;
+    bool operator<(const VersionedKey& o) const { return user != o.user ? user < o.user : seq > o.seq; }
+    bool operator==(const VersionedKey& o) const { return user == o.user && seq == o.seq; }
+};
+
+}  // namespace
+
+// Regression test: lower_bound used to re-read the level-0 link after the
+// search loop, so a node inserted right then (smaller than the target) could
+// be returned. In the memtable that showed up as a snapshot read returning a
+// newer version: a lookup for (key, snapshot) got (key, newer seq) when the
+// key's first version was being inserted at that very moment.
+TEST(SkipListTest, LowerBoundNeverReturnsASmallerKeyWhileAWriterInserts) {
+    SkipList<VersionedKey, int> list;
+    constexpr int kKeys = 200000;
+    std::atomic<int> progress{0};
+    std::atomic<bool> done{false};
+    std::atomic<int> violations{0};
+    std::vector<std::thread> readers;
+    for (int r = 0; r < 3; ++r) {
+        readers.emplace_back([&] {
+            while (!done.load(std::memory_order_relaxed)) {
+                // The key the writer is about to add: (u, 1) lands right
+                // after the current last node, where our search ends.
+                const int u = progress.load(std::memory_order_relaxed) + 1;
+                const VersionedKey target{u, 0};  // after every (u, seq > 0)
+                auto it = list.lower_bound(target);
+                if (it.Valid() && it.key() < target) violations.fetch_add(1);
+            }
+        });
+    }
+    for (int u = 1; u <= kKeys; ++u) {
+        list.Put(VersionedKey{u, 1}, u);
+        progress.store(u, std::memory_order_relaxed);
+    }
+    done = true;
+    for (auto& t : readers) t.join();
+    EXPECT_EQ(violations.load(), 0);
 }

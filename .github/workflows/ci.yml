@@ -6,7 +6,8 @@ on:
   pull_request:
 
 jobs:
-  test:
+  sanitizers:
+    name: test (${{ matrix.sanitizer }}, snappy + zstd)
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
@@ -14,9 +15,33 @@ jobs:
         sanitizer: [ASAN, TSAN]
     steps:
       - uses: actions/checkout@v4
+      - name: Install compression libraries
+        run: sudo apt-get update && sudo apt-get install -y libsnappy-dev libzstd-dev
       - name: Configure
-        run: cmake -S . -B build -DENABLE_${{ matrix.sanitizer }}=ON -DCMAKE_BUILD_TYPE=Debug
+        # ON: fail the build if a codec is missing, so these jobs always test compression.
+        run: >
+          cmake -S . -B build -DENABLE_${{ matrix.sanitizer }}=ON -DCMAKE_BUILD_TYPE=Debug
+          -DKVSTORE_WITH_SNAPPY=ON -DKVSTORE_WITH_ZSTD=ON
       - name: Build
         run: cmake --build build -j"$(nproc)"
       - name: Test
         run: ctest --test-dir build --output-on-failure -j"$(nproc)"
+
+  release:
+    # Built without codecs (forced OFF, since runner images may ship some):
+    # the optional dependencies really are optional, and the codec tests
+    # take their "not built in" paths.
+    name: test (Release, no codecs) + benchmark
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DKVSTORE_WITH_SNAPPY=OFF -DKVSTORE_WITH_ZSTD=OFF
+      - name: Build
+        run: cmake --build build -j"$(nproc)"
+      - name: Test
+        run: ctest --test-dir build --output-on-failure -j"$(nproc)"
+      - name: Longer stress run
+        run: ./build/db_stress --seconds=30 --rounds=6 --threads=8 --keys=20000
+      - name: Benchmark
+        run: ./build/db_bench --num=300000

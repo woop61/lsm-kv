@@ -535,6 +535,14 @@ TEST_F(RunCompactionTest, EverythingDroppedProducesNoOutput) {
     EXPECT_EQ(r.entries_dropped, 4u);
 }
 
+// Output splitting is by file size; the test values compress ~20x, so
+// size-based tests write uncompressed tables.
+static sstable::Options Uncompressed() {
+    sstable::Options o;
+    o.compression = sstable::CompressionType::kNone;
+    return o;
+}
+
 TEST_F(RunCompactionTest, SplitsOutputButNeverSplitsAUserKey) {
     std::vector<Entry> entries;
     SequenceNumber seq = 1;
@@ -550,7 +558,7 @@ TEST_F(RunCompactionTest, SplitsOutputButNeverSplitsAUserKey) {
     std::vector<SequenceNumber> snaps;
     for (SequenceNumber s = 1; s < seq; ++s) snaps.push_back(s);
     uint64_t next = 100;
-    const auto r = RunCompaction(SetupCompaction(v, 0, v.levels[0]), v, snaps, dir(), {}, 8 * 1024,
+    const auto r = RunCompaction(SetupCompaction(v, 0, v.levels[0]), v, snaps, dir(), Uncompressed(), 8 * 1024,
                                  [&] { return next++; });
     ASSERT_GT(r.outputs.size(), 5u);
     EXPECT_EQ(r.entries_dropped, 0u);
@@ -575,7 +583,7 @@ TEST_F(RunCompactionTest, FailureRemovesPartialOutputs) {
     // The second output's temp path is a directory, so opening it fails.
     fs::create_directories(dir() / "000101.sst.tmp" / "x");
     uint64_t next = 100;
-    EXPECT_ANY_THROW(RunCompaction(SetupCompaction(v, 0, v.levels[0]), v, {}, dir(), {}, 8 * 1024,
+    EXPECT_ANY_THROW(RunCompaction(SetupCompaction(v, 0, v.levels[0]), v, {}, dir(), Uncompressed(), 8 * 1024,
                                    [&] { return next++; }));
     EXPECT_FALSE(fs::exists(sstable::TableFileName(dir(), 100)));
     EXPECT_FALSE(fs::exists(dir() / "000100.sst.tmp"));

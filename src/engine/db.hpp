@@ -41,8 +41,14 @@ struct Options {
     // Once the MANIFEST grows past this size, the next edit is written to a
     // fresh manifest that starts with a snapshot of the current state.
     uint64_t max_manifest_file_size = 64 * 1024 * 1024;
-    // Block size, bloom filter, checksum and fsync settings for SSTables.
+    // Block size, bloom filter, compression, checksum and fsync settings for
+    // SSTables. table_options.block_cache, when set, is used as is (several
+    // DBs may share one cache); otherwise Open() creates a cache of
+    // block_cache_size bytes.
     sstable::Options table_options{};
+    // Size of the cache of uncompressed data blocks Open() creates when
+    // table_options.block_cache is null. 0 disables the cache.
+    size_t block_cache_size = 8 * 1024 * 1024;
     // Level sizes, L0 trigger and output file size for compaction.
     CompactionOptions compaction{};
     // Don't compact after flushes / on Open(). CompactRange() still works.
@@ -91,6 +97,11 @@ struct ReadOptions {
     // the range are not read.
     std::optional<std::string> lower_bound;
     std::optional<std::string> upper_bound;
+
+    // Keep the data blocks this read loads in the block cache. Turn off for
+    // one-off bulk scans so they don't evict the blocks that hot reads use.
+    // Blocks already cached are used either way.
+    bool fill_cache = true;
 };
 
 // A consistent point-in-time view, see DB::GetSnapshot().
@@ -251,6 +262,9 @@ public:
     [[nodiscard]] std::string LevelSummary() const;
     [[nodiscard]] CompactionStats GetCompactionStats() const;
     [[nodiscard]] WriteStallStats GetWriteStallStats() const;
+    // Block cache counters (all zero without a cache). A cache shared by
+    // several DBs reports their combined use.
+    [[nodiscard]] sstable::BlockCacheStats GetBlockCacheStats() const;
     [[nodiscard]] size_t NumLiveSnapshots() const;
     [[nodiscard]] uint64_t ManifestFileNumber() const;
 

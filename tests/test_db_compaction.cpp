@@ -40,6 +40,9 @@ Options SmallOptions() {
     o.write_buffer_size = 16 * 1024;
     o.table_options.block_size = 1024;
     o.table_options.sync = false;
+    // Level shapes depend on file sizes; the test values are very
+    // compressible, so keep sizes predictable.
+    o.table_options.compression = sstable::CompressionType::kNone;
     o.compaction.level0_file_num_compaction_trigger = 4;
     o.compaction.max_bytes_for_level_base = 64 * 1024;
     o.compaction.level_size_multiplier = 4;

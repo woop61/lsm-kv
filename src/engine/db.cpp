@@ -1,4 +1,5 @@
 #include "engine/db.hpp"
+#include "table/compression.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -114,8 +115,19 @@ std::filesystem::path DB::LogFileName(const std::filesystem::path& dir, uint64_t
     return dir / buf;
 }
 
+namespace {
+// Options with the block cache filled in, so every table this DB opens
+// (on Open, after flushes and compactions) shares one cache.
+Options WithBlockCache(Options options) {
+    if (!options.table_options.block_cache && options.block_cache_size > 0) {
+        options.table_options.block_cache = std::make_shared<sstable::BlockCache>(options.block_cache_size);
+    }
+    return options;
+}
+}  // namespace
+
 DB::DB(Options options, std::filesystem::path dir)
-        : options_(options), dir_(std::move(dir)) {}
+        : options_(WithBlockCache(std::move(options))), dir_(std::move(dir)) {}
 
 DB::~DB() {
     StopBackgroundThread();
@@ -139,6 +151,11 @@ DB::~DB() {
 std::unique_ptr<DB> DB::Open(const Options& options, const std::filesystem::path& dir) {
     if (options.write_buffer_size == 0) {
         throw std::invalid_argument("write_buffer_size must be > 0");
+    }
+    if (!sstable::CompressionSupported(options.table_options.compression)) {
+        throw std::invalid_argument(std::string("compression '") +
+                                    sstable::CompressionName(options.table_options.compression) +
+                                    "' is not available in this build");
     }
 
     const bool existed = std::filesystem::exists(dir / kLockFileName) ||
@@ -815,7 +832,7 @@ std::optional<std::string> DB::Get(const ReadOptions& options, std::string_view 
             return std::move(*r);
         }
     }
-    if (auto r = version->Get(key, snapshot)) {
+    if (auto r = version->Get(key, snapshot, options.fill_cache)) {
         return std::move(*r);
     }
     return std::nullopt;
@@ -832,7 +849,7 @@ std::unique_ptr<DBIterator> DB::NewIterator(const ReadOptions& options) const {
         for (auto it = imm_.rbegin(); it != imm_.rend(); ++it) memtables.push_back(it->mem);
         version = current_;
     }
-    return NewDBIterator(memtables, version, snapshot, options.lower_bound, options.upper_bound);
+    return NewDBIterator(memtables, version, snapshot, options.lower_bound, options.upper_bound, options.fill_cache);
 }
 
 SequenceNumber DB::LastSequence() const {
@@ -896,6 +913,12 @@ std::string DB::LevelSummary() const {
         out += std::to_string(current_->NumFiles(level));
     }
     return out;
+}
+
+sstable::BlockCacheStats DB::GetBlockCacheStats() const {
+    // options_ is fixed after construction, and the cache locks itself.
+    if (!options_.table_options.block_cache) return {};
+    return options_.table_options.block_cache->Stats();
 }
 
 WriteStallStats DB::GetWriteStallStats() const {

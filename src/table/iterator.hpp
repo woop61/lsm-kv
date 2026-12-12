@@ -40,11 +40,12 @@ public:
 
 // Iterates one table. Holds a reference to the table, so the table (and its
 // open file) stays alive while the iterator does, even if the table has been
-// removed from the database in the meantime.
+// removed from the database in the meantime. `fill_cache` = false reads
+// through the block cache without adding to it (compactions, bulk scans).
 class TableIterator final : public InternalIterator {
 public:
-    explicit TableIterator(std::shared_ptr<const Table> table)
-        : table_(std::move(table)), it_(table_->NewIterator()) {}
+    explicit TableIterator(std::shared_ptr<const Table> table, bool fill_cache = true)
+        : table_(std::move(table)), it_(table_->NewIterator(fill_cache)) {}
 
     [[nodiscard]] bool Valid() const override { return it_.Valid(); }
     void SeekToFirst() override { it_.SeekToFirst(); }
