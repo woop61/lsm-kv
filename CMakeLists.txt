@@ -100,6 +100,7 @@ add_executable(unit_tests
         tests/test_compression.cpp
         tests/test_crash.cpp
         tests/test_table_cache.cpp
+        tests/test_write_batch.cpp
 )
 target_link_libraries(unit_tests PRIVATE kvstore_core GTest::gtest_main)
 target_include_directories(unit_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests ${CMAKE_CURRENT_SOURCE_DIR}/tools)

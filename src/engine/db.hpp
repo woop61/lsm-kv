@@ -8,6 +8,7 @@
 #include "engine/table_cache.hpp"
 #include "engine/wal_recovery.hpp"
 #include "engine/wal_writer.hpp"
+#include "engine/write_batch.hpp"
 #include "table/format.hpp"
 #include "table/table.hpp"
 
@@ -129,6 +130,15 @@ struct WriteStallStats {
     uint64_t background_errors = 0;  // background rounds that failed
 };
 
+// Write path counters since Open().
+struct WriteStats {
+    uint64_t writes = 0;        // Put / Delete / Write calls that succeeded
+    uint64_t updates = 0;       // keys written (a batch counts each update)
+    uint64_t groups = 0;        // WAL records written: one per commit group
+    uint64_t wal_syncs = 0;     // fdatasync calls on the WAL by writers
+    uint64_t wal_bytes = 0;     // payload bytes of updates appended to the WAL
+};
+
 // Counters since Open(), for tests and metrics.
 struct CompactionStats {
     uint64_t compactions = 0;       // merge compactions (files rewritten)
@@ -186,8 +196,12 @@ public:
 // then runs compactions. Writers stall only when it falls behind: too many
 // memtables waiting, or too many L0 tables (slowdown, then stop).
 //
-// Thread-safe: concurrent readers and writers; writers are serialized,
-// background work runs in parallel with them. Readers hold mutex_ only to
+// Thread-safe: concurrent readers and writers; background work runs in
+// parallel with them. Writers queue up; the one at the head of the queue
+// (the leader) commits its own batch together with the batches queued
+// behind it (group commit): one WAL record, at most one fdatasync, one
+// memtable update for the whole group. Each write still gets its own
+// consecutive sequence numbers and is atomic on its own. Readers hold mutex_ only to
 // take references to the memtables and the Version, then read lock-free.
 //
 // I/O failures throw std::system_error. Damaged WAL data that recovery can't
@@ -204,6 +218,12 @@ public:
 
     void Put(const WriteOptions& options, std::string_view key, std::string_view value);
     void Delete(const WriteOptions& options, std::string_view key);
+
+    // Applies every update in `batch` atomically: readers see all of them or
+    // none, and after a crash recovery replays all of them or none. An empty
+    // batch is a no-op. Throws std::invalid_argument for a batch too large
+    // for one WAL record (256 MiB).
+    void Write(const WriteOptions& options, const WriteBatch& batch);
 
     // Returns the value, or std::nullopt if the key does not exist or was deleted.
     [[nodiscard]] std::optional<std::string> Get(const ReadOptions& options, std::string_view key) const;
@@ -273,6 +293,7 @@ public:
     // several DBs reports their combined use.
     [[nodiscard]] sstable::BlockCacheStats GetBlockCacheStats() const;
     [[nodiscard]] TableCacheStats GetTableCacheStats() const;
+    [[nodiscard]] WriteStats GetWriteStats() const;
     [[nodiscard]] size_t NumLiveSnapshots() const;
     [[nodiscard]] uint64_t ManifestFileNumber() const;
 
@@ -286,8 +307,20 @@ private:
 
     DB(Options options, std::filesystem::path dir);
 
+    // A writer waiting in writers_ (lives on the writer's stack).
+    struct PendingWrite {
+        PendingWrite(const WriteBatch* b, bool s) : batch(b), sync(s) {}
+        const WriteBatch* batch;
+        bool sync;
+        bool done = false;
+        std::exception_ptr error;
+        std::condition_variable cv;
+    };
+
     void Recover();
-    void Write(const WriteOptions& options, ValueType type, std::string_view key, std::string_view value);
+    // Leader side of group commit: requires writer_mutex_; `self` is at the
+    // head of writers_. Returns the writers committed with it (self first).
+    std::vector<PendingWrite*> CommitGroupLocked(PendingWrite* self);
 
     // The *Locked helpers require writer_mutex_.
     void ThrowIfWriteFailedLocked() const;
@@ -351,6 +384,13 @@ private:
 
     // Writer-only state (writer_mutex_).
     std::optional<WalWriter> wal_;
+    WriteStats write_stats_{};  // also read under mutex_ (written with both held)
+
+    // Queue of writers for group commit. queue_mutex_ is a leaf lock: it is
+    // taken after writer_mutex_ (never before) and nothing is acquired while
+    // holding it.
+    std::mutex queue_mutex_;
+    std::deque<PendingWrite*> writers_;
 
     // Work state (work_mutex_).
     std::optional<manifest::Writer> manifest_;

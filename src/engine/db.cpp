@@ -2,6 +2,7 @@
 #include "table/compression.hpp"
 
 #include <algorithm>
+#include <cassert>
 #include <cerrno>
 #include <charconv>
 #include <cstdio>
@@ -104,6 +105,13 @@ void CheckSizes(std::string_view key, std::string_view value) {
     constexpr size_t kMaxData = wal::kMaxPayloadSize - wal::kMinPayloadSize;
     if (key.size() > kMaxData || value.size() > kMaxData - key.size()) {
         throw std::invalid_argument("key + value exceed the maximum WAL record size");
+    }
+}
+
+// A batch must fit in one WAL record (with room for the batch header).
+void CheckBatchSize(size_t encoded_size) {
+    if (encoded_size > wal::kMaxPayloadSize - wal::kBatchHeaderSize) {
+        throw std::invalid_argument("write batch exceeds the maximum WAL record size");
     }
 }
 
@@ -673,20 +681,91 @@ void DB::RecordStall(uint64_t WriteStallStats::*counter, std::chrono::steady_clo
     stall_stats_.stall_micros += static_cast<uint64_t>(micros.count());
 }
 
-void DB::Write(const WriteOptions& options, ValueType type, std::string_view key, std::string_view value) {
-    CheckSizes(key, value);
+void DB::Write(const WriteOptions& options, const WriteBatch& batch) {
+    if (batch.Empty()) {
+        return;
+    }
+    CheckBatchSize(batch.ApproximateSize());
 
-    std::lock_guard writer(writer_mutex_);
-    MakeRoomForWrite();
+    PendingWrite self(&batch, options.sync);
+    std::unique_lock queue(queue_mutex_);
+    writers_.push_back(&self);
+    self.cv.wait(queue, [&] { return self.done || writers_.front() == &self; });
+    if (self.done) {
+        // A leader committed this write as part of its group.
+        if (self.error) std::rethrow_exception(self.error);
+        return;
+    }
+    queue.unlock();
 
-    SequenceNumber seq = 0;
+    // This writer leads: it commits its batch and those queued behind it.
+    std::vector<PendingWrite*> group{&self};
+    std::exception_ptr error;
+    {
+        std::lock_guard writer(writer_mutex_);
+        try {
+            group = CommitGroupLocked(&self);
+        } catch (...) {
+            error = std::current_exception();
+        }
+    }
+
+    queue.lock();
+    for (PendingWrite* w : group) {
+        assert(writers_.front() == w);
+        writers_.pop_front();
+        if (w != &self) {
+            w->error = error;
+            w->done = true;
+            w->cv.notify_one();
+        }
+    }
+    if (!writers_.empty()) {
+        writers_.front()->cv.notify_one();  // the next leader
+    }
+    queue.unlock();
+    if (error) std::rethrow_exception(error);
+}
+
+std::vector<DB::PendingWrite*> DB::CommitGroupLocked(PendingWrite* self) {
+    MakeRoomForWrite();  // may throw: then only `self` fails
+
+    // Take the writers queued behind this one, up to a size limit so one
+    // small write never waits for a huge group. A sync write can't ride on
+    // a non-sync leader: the leader would not fsync for it.
+    std::vector<PendingWrite*> group{self};
+    size_t group_bytes = self->batch->ApproximateSize();
+    const size_t max_bytes = group_bytes <= (128 << 10) ? group_bytes + (128 << 10) : (1 << 20);
+    {
+        std::lock_guard queue(queue_mutex_);
+        for (size_t i = 1; i < writers_.size(); ++i) {
+            PendingWrite* w = writers_[i];
+            if (w->sync && !self->sync) break;
+            group_bytes += w->batch->ApproximateSize();
+            if (group_bytes > max_bytes) break;
+            group.push_back(w);
+        }
+    }
+
+    const WriteBatch* combined = self->batch;
+    WriteBatch merged;
+    if (group.size() > 1) {
+        for (PendingWrite* w : group) merged.Append(*w->batch);
+        combined = &merged;
+    }
+
+    SequenceNumber first = 0;
     {
         std::shared_lock lock(mutex_);
-        seq = last_sequence_ + 1;
+        first = last_sequence_ + 1;
+    }
+    if (combined->Count() - 1 > kMaxSequenceNumber - first) {
+        throw std::overflow_error("sequence numbers exhausted");
     }
     try {
-        wal_->AddRecord(seq, type, key, value);
-        if (options.sync) {
+        FaultPoint("write:wal_append");  // an injected error here is a failed WAL append
+        wal_->AddBatch(first, *combined);
+        if (self->sync) {
             wal_->Sync();
         }
     } catch (...) {
@@ -697,11 +776,26 @@ void DB::Write(const WriteOptions& options, ValueType type, std::string_view key
         throw;
     }
 
-    // Readers find the entry lock-free once it is linked in, but ignore it
-    // until last_sequence_ (read under mutex_) covers it.
+    // Readers find the entries lock-free once they are linked in, but ignore
+    // them until last_sequence_ (read under mutex_) covers them, so the whole
+    // group becomes visible at once.
     std::unique_lock lock(mutex_);
-    mem_->Add(seq, type, key, value);
-    last_sequence_ = seq;
+    SequenceNumber seq = first;
+    combined->ForEach([&](ValueType type, std::string_view key, std::string_view value) {
+        mem_->Add(seq++, type, key, value);
+    });
+    last_sequence_ = seq - 1;
+    write_stats_.writes += group.size();
+    write_stats_.updates += combined->Count();
+    write_stats_.groups += 1;
+    write_stats_.wal_syncs += self->sync ? 1 : 0;
+    write_stats_.wal_bytes += combined->ApproximateSize();
+    return group;
+}
+
+WriteStats DB::GetWriteStats() const {
+    std::shared_lock lock(mutex_);
+    return write_stats_;
 }
 
 // ---------------------------------------------------------------------------
@@ -823,11 +917,17 @@ void DB::BackgroundWork() {
 }
 
 void DB::Put(const WriteOptions& options, std::string_view key, std::string_view value) {
-    Write(options, ValueType::kTypeValue, key, value);
+    CheckSizes(key, value);
+    WriteBatch batch;
+    batch.Put(key, value);
+    Write(options, batch);
 }
 
 void DB::Delete(const WriteOptions& options, std::string_view key) {
-    Write(options, ValueType::kTypeDeletion, key, {});
+    CheckSizes(key, {});
+    WriteBatch batch;
+    batch.Delete(key);
+    Write(options, batch);
 }
 
 std::optional<std::string> DB::Get(const ReadOptions& options, std::string_view key) const {

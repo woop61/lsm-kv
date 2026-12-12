@@ -4,6 +4,7 @@
 #include "engine/crc32.hpp"
 #include "engine/internal_key.hpp"
 #include "engine/wal_format.hpp"
+#include "engine/write_batch.hpp"
 
 #include <cerrno>
 #include <cstddef>
@@ -76,6 +77,40 @@ public:
                                                   wal::kLengthSize + payload_size);
         coding::EncodeFixed32(buffer.data(), checksum);
 
+        WriteAll(buffer.data(), buffer.size());
+    }
+
+    // Appends every update of `batch` as one batch record; update i gets
+    // sequence first_sequence + i. A batch of one update is written as a
+    // plain record (same meaning, older format).
+    void AddBatch(SequenceNumber first_sequence, const WriteBatch& batch) {
+        if (fd_ < 0) {
+            throw std::logic_error("WalWriter::AddBatch on a closed WAL");
+        }
+        if (batch.Empty()) {
+            throw std::invalid_argument("WalWriter::AddBatch with an empty batch");
+        }
+        if (batch.Count() == 1) {
+            batch.ForEach([&](ValueType type, std::string_view key, std::string_view value) {
+                AddRecord(first_sequence, type, key, value);
+            });
+            return;
+        }
+        const size_t payload_size = wal::kBatchHeaderSize + batch.ApproximateSize();
+        if (payload_size > wal::kMaxPayloadSize || batch.Count() > UINT32_MAX) {
+            throw std::length_error("WAL batch record exceeds maximum payload size");
+        }
+        std::string buffer;
+        buffer.reserve(wal::kHeaderSize + payload_size);
+        buffer.resize(wal::kChecksumSize);
+        coding::PutFixed32(buffer, static_cast<uint32_t>(payload_size));
+        buffer.push_back(static_cast<char>(wal::kBatchRecordType));
+        coding::PutFixed64(buffer, first_sequence);
+        coding::PutFixed32(buffer, static_cast<uint32_t>(batch.Count()));
+        buffer.append(batch.Rep());
+        const uint32_t checksum = crc32::Checksum(buffer.data() + wal::kChecksumSize,
+                                                  wal::kLengthSize + payload_size);
+        coding::EncodeFixed32(buffer.data(), checksum);
         WriteAll(buffer.data(), buffer.size());
     }
 
