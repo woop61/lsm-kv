@@ -18,6 +18,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -215,6 +216,12 @@ private:
     size_t last_stripe_ = 0;
 };
 
+// Thrown by RunCompaction when asked to stop (DB shutting down).
+class CompactionAborted : public std::runtime_error {
+public:
+    CompactionAborted() : std::runtime_error("compaction aborted") {}
+};
+
 struct CompactionResult {
     std::vector<sstable::FileMetaData> outputs;
     uint64_t entries_read = 0;
@@ -229,13 +236,17 @@ struct CompactionResult {
 // in a level never share a user key and FindFile() needs to look at one
 // table only.
 //
+// `should_stop` is polled every few thousand entries; when it returns true
+// the compaction throws CompactionAborted.
+//
 // On failure every output written so far is removed and the exception is
 // rethrown; the database itself is not touched.
 inline CompactionResult RunCompaction(const Compaction& c, const Version& version,
                                       std::vector<SequenceNumber> snapshots,
                                       const std::filesystem::path& dir, const sstable::Options& table_options,
                                       uint64_t target_file_size,
-                                      const std::function<uint64_t()>& new_file_number) {
+                                      const std::function<uint64_t()>& new_file_number,
+                                      const std::function<bool()>& should_stop = {}) {
     std::vector<std::unique_ptr<sstable::InternalIterator>> children;
     for (const auto& which : c.inputs) {
         for (const FileRef& f : which) children.push_back(std::make_unique<sstable::TableIterator>(f->table));
@@ -249,6 +260,9 @@ inline CompactionResult RunCompaction(const Compaction& c, const Version& versio
     try {
         for (input.SeekToFirst(); input.Valid(); input.Next()) {
             ++result.entries_read;
+            if (should_stop && result.entries_read % 4096 == 0 && should_stop()) {
+                throw CompactionAborted();
+            }
             const sstable::ParsedInternalKey entry = sstable::ParseInternalKey(input.key());
             const bool drop = dropper.ShouldDrop(entry, [&] {
                 return version.KeyMayExistBelow(c.output_level, entry.user_key);

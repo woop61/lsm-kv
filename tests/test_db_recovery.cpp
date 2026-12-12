@@ -46,7 +46,14 @@ class DBRecoveryTest : public ::testing::Test {
 protected:
     const fs::path& dir() const { return tmp_.path(); }
 
-    void Open(Options options = {}) { db_ = DB::Open(options, dir()); }
+    // These tests check the exact file-level effects of each step, so they
+    // run without the background thread unless a test opts in (background
+    // behaviour has its own tests in test_db_background.cpp).
+    void Open(Options options = {}) {
+        if (!background_) options.use_background_thread = false;
+        db_ = DB::Open(options, dir());
+    }
+    bool background_ = false;
     void Close() { db_.reset(); }
     void Reopen(Options options = {}) {
         Close();
@@ -96,6 +103,7 @@ protected:
     }
     // Files on disk are exactly what the open DB references.
     void ExpectNoGarbage() const {
+        db_->WaitForBackgroundWork();
         EXPECT_EQ(Tables(), LiveTables());
         EXPECT_EQ(Logs(), std::set<uint64_t>{db_->CurrentLogNumber()});
         EXPECT_EQ(Manifests(), std::vector<std::string>{manifest::ManifestBaseName(db_->ManifestFileNumber())});
@@ -562,6 +570,7 @@ TEST_F(DBRecoveryTest, ManifestWriteFailureMakesDbReadOnly) {
 TEST_F(DBRecoveryTest, FlushFailureInsidePutDoesNotApplyTheWrite) {
     Options opts;
     opts.write_buffer_size = 1;  // every write after the first switches + flushes
+    opts.use_background_thread = false;  // the flush runs inside Put()
     opts.fault_injection_hook = CrashAt("flush:after_table_written");
     Open(opts);
     Put("a", "1");
@@ -633,6 +642,9 @@ TEST_F(DBRecoveryTest, RandomCrashesPreserveAcknowledgedWrites) {
 
     Options base;
     base.write_buffer_size = 2 * 1024;
+    // Crashes must surface in the writing thread (background-thread crashes
+    // are covered in test_db_background.cpp).
+    base.use_background_thread = false;
     Open(base);
     for (int round = 0; round < 30; ++round) {
         Options crashing = base;
@@ -674,6 +686,7 @@ TEST_F(DBRecoveryTest, RandomCrashesPreserveAcknowledgedWrites) {
 // ---------------------------------------------------------------------------
 
 TEST_F(DBRecoveryTest, RandomOpsWithFlushesAndReopensMatchModel) {
+    background_ = true;
     Options opts;
     opts.write_buffer_size = 4 * 1024;
     Open(opts);
@@ -720,6 +733,7 @@ TEST_F(DBRecoveryTest, RandomOpsWithFlushesAndReopensMatchModel) {
 }
 
 TEST_F(DBRecoveryTest, ReadersRunConcurrentlyWithFlushes) {
+    background_ = true;
     Options opts;
     opts.write_buffer_size = 8 * 1024;
     Open(opts);
