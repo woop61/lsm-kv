@@ -124,10 +124,21 @@ Options WithBlockCache(Options options) {
     }
     return options;
 }
+
+// Tables the cache may keep open: max_open_files minus the files that are
+// not tables (see Options::max_open_files).
+size_t TableCacheCapacity(int max_open_files) {
+    constexpr int kNonTableFiles = 10;
+    return static_cast<size_t>(std::max(max_open_files - kNonTableFiles, 1));
+}
 }  // namespace
 
 DB::DB(Options options, std::filesystem::path dir)
-        : options_(WithBlockCache(std::move(options))), dir_(std::move(dir)) {}
+        : options_(WithBlockCache(std::move(options))),
+          dir_(std::move(dir)),
+          table_cache_(std::make_shared<TableCache>(dir_, options_.table_options,
+                                                    TableCacheCapacity(options_.max_open_files))) {}
+
 
 DB::~DB() {
     StopBackgroundThread();
@@ -151,6 +162,9 @@ DB::~DB() {
 std::unique_ptr<DB> DB::Open(const Options& options, const std::filesystem::path& dir) {
     if (options.write_buffer_size == 0) {
         throw std::invalid_argument("write_buffer_size must be > 0");
+    }
+    if (options.max_open_files <= 0) {
+        throw std::invalid_argument("max_open_files must be > 0");
     }
     if (!sstable::CompressionSupported(options.table_options.compression)) {
         throw std::invalid_argument(std::string("compression '") +
@@ -220,7 +234,11 @@ FileRef DB::OpenTable(const TableFileInfo& info) const {
         throw ManifestCorruptionError("live table " + path.string() + " has size " + std::to_string(size) +
                                       ", manifest says " + std::to_string(info.file_size));
     }
-    return std::make_shared<const FileMeta>(FileMeta{info, sstable::Table::Open(path, options_.table_options)});
+    // Open it now (through the cache): a table that can't be read must fail
+    // here, before anything refers to it, not on some later read.
+    (void)table_cache_->Get(info.number);
+    return std::make_shared<const FileMeta>(
+            FileMeta{info, nullptr, table_cache_, std::make_shared<TableFileLifetime>(path, info.number, table_cache_)});
 }
 
 // Recovery, in order:
@@ -915,6 +933,10 @@ std::string DB::LevelSummary() const {
     return out;
 }
 
+TableCacheStats DB::GetTableCacheStats() const {
+    return table_cache_->Stats();
+}
+
 sstable::BlockCacheStats DB::GetBlockCacheStats() const {
     // options_ is fixed after construction, and the cache locks itself.
     if (!options_.table_options.block_cache) return {};
@@ -1020,7 +1042,9 @@ void DB::CompactLocked(const Compaction& c) {
         edit.DeleteFile(moved.number);
         moved.level = c.output_level;
         edit.AddFile(moved);
-        added.push_back(std::make_shared<const FileMeta>(FileMeta{moved, c.inputs[0][0]->table}));
+        const FileMeta& source = *c.inputs[0][0];
+        added.push_back(std::make_shared<const FileMeta>(
+                FileMeta{moved, source.pinned_table, source.table_cache, source.lifetime}));
     } else {
         // Step 1.
         result = RunCompaction(c, *current_, LiveSnapshotSequences(), dir_, options_.table_options,
@@ -1066,12 +1090,14 @@ void DB::CompactLocked(const Compaction& c) {
     }
     state_changed_.notify_all();  // writers stalled on L0 may continue
 
-    // Step 4.
+    // Step 4. Readers of older Versions may still need the inputs, so each
+    // file is unlinked when the last of them lets go (see TableFileLifetime).
     if (!c.IsTrivialMove()) {
         FaultPoint("compaction:before_delete_inputs");
-        for (uint64_t number : edit.deleted_files) {
-            std::error_code ec;
-            std::filesystem::remove(sstable::TableFileName(dir_, number), ec);
+        for (const auto& which : c.inputs) {
+            for (const FileRef& f : which) {
+                if (f->lifetime) f->lifetime->MarkObsolete();
+            }
         }
     }
 }

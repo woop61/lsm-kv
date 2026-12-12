@@ -5,6 +5,7 @@
 #include "engine/internal_key.hpp"
 #include "engine/manifest.hpp"
 #include "engine/memtable.hpp"
+#include "engine/table_cache.hpp"
 #include "engine/wal_recovery.hpp"
 #include "engine/wal_writer.hpp"
 #include "table/format.hpp"
@@ -49,6 +50,12 @@ struct Options {
     // Size of the cache of uncompressed data blocks Open() creates when
     // table_options.block_cache is null. 0 disables the cache.
     size_t block_cache_size = 8 * 1024 * 1024;
+    // Upper bound on the files the DB keeps open. Tables are opened on
+    // demand and the least recently used one is closed once more than
+    // max_open_files - 10 are open (the 10 cover the WAL, the manifest, the
+    // LOG and files being written). At least 1 table always stays open.
+    // Keep it below the process limit (ulimit -n).
+    int max_open_files = 1000;
     // Level sizes, L0 trigger and output file size for compaction.
     CompactionOptions compaction{};
     // Don't compact after flushes / on Open(). CompactRange() still works.
@@ -265,6 +272,7 @@ public:
     // Block cache counters (all zero without a cache). A cache shared by
     // several DBs reports their combined use.
     [[nodiscard]] sstable::BlockCacheStats GetBlockCacheStats() const;
+    [[nodiscard]] TableCacheStats GetTableCacheStats() const;
     [[nodiscard]] size_t NumLiveSnapshots() const;
     [[nodiscard]] uint64_t ManifestFileNumber() const;
 
@@ -309,6 +317,8 @@ private:
 
     const Options options_;
     const std::filesystem::path dir_;
+    // Open tables, at most max_open_files - 10 (see Options).
+    const std::shared_ptr<TableCache> table_cache_;
     int lock_fd_{-1};
 
     // Lock order: writer_mutex_, then work_mutex_, then mutex_.
