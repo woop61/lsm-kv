@@ -3,6 +3,7 @@
 #include "engine/coding.hpp"
 #include "engine/crc32.hpp"
 #include "engine/internal_key.hpp"
+#include "engine/posix_io.hpp"
 #include "engine/wal_format.hpp"
 
 #include <cerrno>
@@ -44,8 +45,8 @@ enum class WalReadStatus {
 // once its first update has been returned.
 class WalReader {
 public:
-    explicit WalReader(const std::filesystem::path& path) : fd_(-1) {
-        fd_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    explicit WalReader(const std::filesystem::path& path) : path_(path), fd_(-1) {
+        fd_ = io::Open(path, O_RDONLY | O_CLOEXEC);
         if (fd_ < 0) {
             throw std::system_error(errno, std::generic_category(),
                                     "Failed to open WAL file for reading: " + path.string());
@@ -62,7 +63,8 @@ public:
     WalReader& operator=(const WalReader&) = delete;
 
     WalReader(WalReader&& other) noexcept
-        : fd_(std::exchange(other.fd_, -1)),
+        : path_(std::move(other.path_)),
+          fd_(std::exchange(other.fd_, -1)),
           valid_bytes_(other.valid_bytes_),
           final_status_(other.final_status_),
           error_(std::move(other.error_)),
@@ -147,7 +149,7 @@ private:
     size_t ReadFull(char* dst, size_t n) {
         size_t total = 0;
         while (total < n) {
-            const ssize_t r = ::read(fd_, dst + total, n - total);
+            const ssize_t r = io::Read(fd_, dst + total, n - total, path_);
             if (r < 0) {
                 if (errno == EINTR) {
                     continue;
@@ -240,6 +242,7 @@ private:
         return true;
     }
 
+    std::filesystem::path path_;
     int fd_;
     uint64_t valid_bytes_{0};
     WalReadStatus final_status_{WalReadStatus::kOk};

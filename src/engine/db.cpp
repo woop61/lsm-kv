@@ -1,4 +1,5 @@
 #include "engine/db.hpp"
+#include "engine/posix_io.hpp"
 #include "table/compression.hpp"
 
 #include <algorithm>
@@ -22,11 +23,11 @@ constexpr std::string_view kLockFileName = "LOCK";
 constexpr std::string_view kLogSuffix = ".log";
 
 void SyncDirectory(const std::filesystem::path& dir) {
-    const int fd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    const int fd = io::Open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (fd < 0) {
         throw std::system_error(errno, std::generic_category(), "Failed to open directory: " + dir.string());
     }
-    const int rc = ::fsync(fd);
+    const int rc = io::Fsync(fd, dir);
     const int err = errno;
     ::close(fd);
     if (rc < 0) {
@@ -105,6 +106,17 @@ void CheckSizes(std::string_view key, std::string_view value) {
     constexpr size_t kMaxData = wal::kMaxPayloadSize - wal::kMinPayloadSize;
     if (key.size() > kMaxData || value.size() > kMaxData - key.size()) {
         throw std::invalid_argument("key + value exceed the maximum WAL record size");
+    }
+}
+
+// what() of the exception being handled, for messages.
+std::string DescribeCurrentException() {
+    try {
+        throw;
+    } catch (const std::exception& e) {
+        return e.what();
+    } catch (...) {
+        return "unknown error";
     }
 }
 
@@ -423,8 +435,7 @@ void DB::LogAndApplyLocked(const VersionEdit& edit) {
     } catch (...) {
         // The manifest may end in a partial record; appending after it
         // would hide every later edit from recovery. Stop writing.
-        write_failed_ = true;
-        state_changed_.notify_all();
+        MarkReadOnly("manifest write failed: " + DescribeCurrentException());
         throw;
     }
     version_ = std::move(next);
@@ -463,8 +474,26 @@ void DB::DeleteObsoleteFiles() {
 
 void DB::ThrowIfWriteFailedLocked() const {
     if (write_failed_.load()) {
-        throw DbWriteError("database is read-only after an earlier WAL or manifest write failure");
+        throw DbWriteError("database is read-only: " + ReadOnlyReason());
     }
+}
+
+void DB::MarkReadOnly(const std::string& why) {
+    {
+        std::lock_guard lock(read_only_mutex_);
+        if (read_only_reason_.empty()) read_only_reason_ = why;  // keep the first cause
+    }
+    write_failed_ = true;
+    state_changed_.notify_all();
+}
+
+bool DB::IsReadOnly() const {
+    return write_failed_.load();
+}
+
+std::string DB::ReadOnlyReason() const {
+    std::lock_guard lock(read_only_mutex_);
+    return read_only_reason_;
 }
 
 // Requires writer_mutex_.
@@ -477,7 +506,16 @@ void DB::SwitchMemTableLocked() {
     WalWriter writer(LogFileName(dir_, new_number));
     SyncDirectory(dir_);  // make the new file's directory entry durable
     if (wal_) {
-        wal_->Sync();
+        try {
+            wal_->Sync();
+        } catch (...) {
+            // A failed fdatasync may have dropped the WAL's dirty pages, and
+            // a retry would report success without them: the WAL can no
+            // longer be trusted to hold acknowledged writes. The memtable
+            // still has them; stop writing so nothing depends on that WAL.
+            MarkReadOnly("WAL sync failed: " + DescribeCurrentException());
+            throw;
+        }
     }
 
     {
@@ -769,10 +807,11 @@ std::vector<DB::PendingWrite*> DB::CommitGroupLocked(PendingWrite* self) {
             wal_->Sync();
         }
     } catch (...) {
-        // The log may now end in a partial record; appending after it would
+        // The log may now end in a partial record (or, after a failed
+        // fdatasync, the kernel may have dropped the dirty pages: retrying
+        // the sync would falsely report success). Appending after it would
         // make later records unrecoverable. Stop accepting writes.
-        write_failed_ = true;
-        state_changed_.notify_all();
+        MarkReadOnly("WAL write failed: " + DescribeCurrentException());
         throw;
     }
 
@@ -910,7 +949,7 @@ void DB::BackgroundWork() {
         }
     } catch (...) {
         if (simulated_crash_) {
-            write_failed_ = true;  // the "process" died: no more writes
+            MarkReadOnly("simulated crash in background work");  // the "process" died
         }
         throw;
     }

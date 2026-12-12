@@ -292,6 +292,15 @@ public:
     // Block cache counters (all zero without a cache). A cache shared by
     // several DBs reports their combined use.
     [[nodiscard]] sstable::BlockCacheStats GetBlockCacheStats() const;
+    // True once a failed WAL or manifest write (or WAL sync) made the DB
+    // read-only. Reads keep working; every write, Flush() and compaction
+    // throws DbWriteError. Close the DB, fix the cause (e.g. free disk
+    // space), and reopen: recovery replays the WAL up to the last complete
+    // record, so every write that returned successfully is kept.
+    [[nodiscard]] bool IsReadOnly() const;
+    // Why the DB became read-only (empty while it is writable).
+    [[nodiscard]] std::string ReadOnlyReason() const;
+
     [[nodiscard]] TableCacheStats GetTableCacheStats() const;
     [[nodiscard]] WriteStats GetWriteStats() const;
     [[nodiscard]] size_t NumLiveSnapshots() const;
@@ -324,6 +333,8 @@ private:
 
     // The *Locked helpers require writer_mutex_.
     void ThrowIfWriteFailedLocked() const;
+    // Makes the DB read-only (first reason wins) and wakes stalled writers.
+    void MarkReadOnly(const std::string& why);
     void MakeRoomForWrite();
     void RecordStall(uint64_t WriteStallStats::*counter, std::chrono::steady_clock::time_point start);
     void StartBackgroundThread();
@@ -401,6 +412,8 @@ private:
     std::atomic<uint64_t> next_file_number_{1};
     // Set by a failed WAL or manifest write: the DB becomes read-only.
     std::atomic<bool> write_failed_{false};
+    mutable std::mutex read_only_mutex_;  // leaf lock
+    std::string read_only_reason_;
     mutable std::atomic<bool> simulated_crash_{false};  // a fault_injection_hook threw
 
     // Background thread state (mutex_).
