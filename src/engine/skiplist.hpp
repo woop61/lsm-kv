@@ -190,15 +190,21 @@ private:
 
     // First node >= target; fills prev[level] with the last node < target
     // on each level when `prev` is not null.
+    //
+    // Returns the level-0 successor the search itself compared against
+    // target. Loading current->Next(0) again here would race with the
+    // writer: a node smaller than target inserted right after `current` in
+    // between would be returned.
     Node* FindGreaterOrEqualNode(const Key& target, Node** prev) const {
         Node* current = head_;
+        Node* next = nullptr;
         for (size_t i = GetMaxHeight(); i-- > 0;) {
-            for (Node* next = current->Next(i); next != nullptr && next->key < target; next = current->Next(i)) {
+            for (next = current->Next(i); next != nullptr && next->key < target; next = current->Next(i)) {
                 current = next;
             }
             if (prev != nullptr) prev[i] = current;
         }
-        return current->Next(0);
+        return next;  // from the level-0 pass: the first node >= target
     }
 
     void Destroy() noexcept {
