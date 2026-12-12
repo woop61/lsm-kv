@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cstdarg>
 #include <cerrno>
 #include <charconv>
 #include <cstdio>
@@ -162,6 +163,7 @@ DB::DB(Options options, std::filesystem::path dir)
 
 DB::~DB() {
     StopBackgroundThread();
+    Logf(log(), "Closing database");
     std::lock_guard writer(writer_mutex_);
     if (wal_ && !write_failed_) {
         try {
@@ -208,7 +210,19 @@ std::unique_ptr<DB> DB::Open(const Options& options, const std::filesystem::path
 
     std::unique_ptr<DB> db(new DB(options, dir));
     db->LockDirectory();
-    db->Recover();
+    db->OpenInfoLog();
+    Logf(db->log(),
+         "Opening %s: write_buffer_size=%zu max_open_files=%d block_cache_size=%zu compression=%s "
+         "background_thread=%d paranoid_checks=%d",
+         dir.c_str(), options.write_buffer_size, options.max_open_files, options.block_cache_size,
+         sstable::CompressionName(options.table_options.compression), options.use_background_thread ? 1 : 0,
+         options.paranoid_checks ? 1 : 0);
+    try {
+        db->Recover();
+    } catch (const std::exception& e) {
+        Logf(db->log(), "Open failed: %s", e.what());
+        throw;
+    }
     db->StartBackgroundThread();
     return db;
 }
@@ -225,6 +239,24 @@ void DB::LockDirectory() {
         lock_fd_ = -1;
         throw std::system_error(err, std::generic_category(),
                                 "Database is already open by another process or DB instance: " + dir_.string());
+    }
+}
+
+// Only once the directory is locked: two processes must not clobber one LOG.
+void DB::OpenInfoLog() {
+    if (options_.info_log) {
+        logger_ = options_.info_log;
+        return;
+    }
+    std::error_code ec;
+    const auto path = dir_ / "LOG";
+    if (std::filesystem::exists(path, ec)) {
+        std::filesystem::rename(path, dir_ / "LOG.old", ec);  // best effort
+    }
+    try {
+        logger_ = std::make_shared<FileLogger>(path);
+    } catch (const std::exception&) {
+        logger_ = std::make_shared<NullLogger>();  // logging must never stop the DB
     }
 }
 
@@ -321,8 +353,15 @@ void DB::Recover() {
     std::vector<FileRef> tables;
     for (const auto& [number, info] : version_.files) {
         tables.push_back(OpenTable(info));
+        if (options_.paranoid_checks) {
+            tables.back()->table()->VerifyChecksums();
+        }
         last_sequence = std::max(last_sequence, info.max_sequence);
     }
+    Logf(log(), "Recovery: manifest %s lists %zu tables, log number %llu, last sequence %llu%s", current->c_str(),
+         tables.size(), static_cast<unsigned long long>(version_.log_number),
+         static_cast<unsigned long long>(version_.last_sequence),
+         options_.paranoid_checks ? " (all tables verified)" : "");
 
     // Step 3.
     manifest::VersionState next = version_;
@@ -346,6 +385,10 @@ void DB::Recover() {
 
         MemTable mem;
         const WalRecoveryResult result = RecoverMemTable(path, mem, recovery);
+        Logf(log(), "Recovery: replayed WAL #%llu: %llu records, %llu bytes dropped%s",
+             static_cast<unsigned long long>(number), static_cast<unsigned long long>(result.records_applied),
+             static_cast<unsigned long long>(result.dropped_bytes),
+             result.stop_status == WalReadStatus::kEof ? "" : (" (" + result.error + ")").c_str());
         if (!newest && result.stop_status != WalReadStatus::kEof) {
             throw WalCorruptionError("WAL " + path.string() + " ends early at offset " +
                                          std::to_string(result.valid_bytes) + ": " + result.error,
@@ -383,6 +426,10 @@ void DB::Recover() {
         log_number_ = new_log;
         last_sequence_ = last_sequence;
     }
+
+    Logf(log(), "Recovery done: %zu tables (%s), new WAL #%llu, last sequence %llu", current_->TotalFiles(),
+         LevelSummary().c_str(), static_cast<unsigned long long>(new_log),
+         static_cast<unsigned long long>(last_sequence));
 
     // Step 5.
     FaultPoint("recover:before_delete_obsolete");
@@ -481,7 +528,10 @@ void DB::ThrowIfWriteFailedLocked() const {
 void DB::MarkReadOnly(const std::string& why) {
     {
         std::lock_guard lock(read_only_mutex_);
-        if (read_only_reason_.empty()) read_only_reason_ = why;  // keep the first cause
+        if (read_only_reason_.empty()) {
+            read_only_reason_ = why;  // keep the first cause
+            Logf(log(), "Database is now read-only: %s", why.c_str());
+        }
     }
     write_failed_ = true;
     state_changed_.notify_all();
@@ -518,13 +568,19 @@ void DB::SwitchMemTableLocked() {
         }
     }
 
+    size_t frozen_bytes = 0;
+    size_t waiting = 0;
     {
         // Readers that already hold the old memtable keep reading it.
         std::unique_lock lock(mutex_);
+        frozen_bytes = mem_->ApproximateMemoryUsage();
         imm_.push_back(ImmutableMemTable{std::exchange(mem_, std::make_shared<MemTable>()), log_number_});
         log_number_ = new_number;
+        waiting = imm_.size();
     }
     wal_.emplace(std::move(writer));
+    Logf(log(), "Memtable frozen (%zu bytes, %zu waiting to flush), new WAL #%llu", frozen_bytes, waiting,
+         static_cast<unsigned long long>(new_number));
 }
 
 // Flushes immutable memtables oldest first. Requires work_mutex_; writers
@@ -555,15 +611,29 @@ void DB::FlushImmutableMemTablesLocked() {
 
         // Step 1. Readers keep using the memtable concurrently; it is
         // immutable, so iterating it here without mutex_ is safe.
+        const auto start = std::chrono::steady_clock::now();
         const uint64_t number = next_file_number_++;
-        const auto meta = sstable::FlushMemTable(*imm.mem, dir_, number, options_.table_options);
-        FaultPoint("flush:after_table_written");
-
         FileRef table;
         VersionEdit edit;
-        if (meta) {
-            table = OpenTable(TableFileInfo::FromMeta(*meta, 0));
-            edit.AddFile(table->info);
+        std::optional<sstable::FileMetaData> meta;
+        try {
+            meta = sstable::FlushMemTable(*imm.mem, dir_, number, options_.table_options);
+            FaultPoint("flush:after_table_written");
+            if (meta) {
+                table = OpenTable(TableFileInfo::FromMeta(*meta, 0));
+                if (options_.paranoid_checks) {
+                    table->table()->VerifyChecksums();
+                }
+                edit.AddFile(table->info);
+            }
+        } catch (...) {
+            Logf(log(), "Flush of WAL #%llu failed: %s", static_cast<unsigned long long>(imm.log_number),
+                 DescribeCurrentException().c_str());
+            if (meta && !simulated_crash_) {  // a simulated crash leaves its files behind, like a real one
+                std::error_code ec;
+                std::filesystem::remove(meta->path, ec);  // never committed
+            }
+            throw;
         }
         edit.log_number = next_log;
         edit.next_file_number = next_file_number_.load();
@@ -582,6 +652,14 @@ void DB::FlushImmutableMemTablesLocked() {
             imm_.pop_front();
         }
         state_changed_.notify_all();  // stalled writers may continue
+
+        Logf(log(), "Flushed WAL #%llu to table #%llu: %llu entries, %llu bytes, %lld ms",
+             static_cast<unsigned long long>(imm.log_number), static_cast<unsigned long long>(number),
+             static_cast<unsigned long long>(meta ? meta->num_entries : 0),
+             static_cast<unsigned long long>(meta ? meta->file_size : 0),
+             static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                            std::chrono::steady_clock::now() - start)
+                                            .count()));
 
         // Step 4.
         FaultPoint("flush:before_log_delete");
@@ -675,6 +753,10 @@ void DB::MakeRoomForWrite() {
         }
 
         // Stop: wait for the background thread to flush or compact.
+        if (!retried) {
+            Logf(log(), "Stalling writes: %s (%zu memtables waiting, %zu L0 tables)",
+                 too_many_imm ? "too many memtables waiting to flush" : "too many L0 tables", num_imm, num_l0);
+        }
         std::unique_lock lock(mutex_);
         if (bg_error_ || (!bg_work_requested_ && !bg_running_)) {
             // Nothing in progress will unblock this write: background work
@@ -903,6 +985,13 @@ void DB::BackgroundLoop() {
             // Shutting down.
         } catch (...) {
             error = std::current_exception();
+        }
+        if (error) {
+            try {
+                std::rethrow_exception(error);
+            } catch (...) {
+                Logf(log(), "Background work failed: %s", DescribeCurrentException().c_str());
+            }
         }
         {
             std::unique_lock lock(mutex_);
@@ -1156,6 +1245,8 @@ bool DB::CompactOrCount(const Compaction& c) {
         if (write_failed_.load() || simulated_crash_) {
             throw;  // manifest is unusable: the caller must hear about it
         }
+        Logf(log(), "Compaction L%d -> L%d failed (will retry): %s", c.level, c.output_level,
+             DescribeCurrentException().c_str());
         std::unique_lock lock(mutex_);
         ++stats_.failed;
         return false;
@@ -1196,6 +1287,9 @@ void DB::CompactLocked(const Compaction& c) {
             }
             for (const auto& meta : result.outputs) {
                 added.push_back(OpenTable(TableFileInfo::FromMeta(meta, c.output_level)));
+                if (options_.paranoid_checks) {
+                    added.back()->table()->VerifyChecksums();
+                }
                 edit.AddFile(added.back()->info);
             }
             // Validate before committing: the new version must keep the
@@ -1228,6 +1322,17 @@ void DB::CompactLocked(const Compaction& c) {
         }
     }
     state_changed_.notify_all();  // writers stalled on L0 may continue
+
+    if (c.IsTrivialMove()) {
+        Logf(log(), "Moved table #%llu (%llu bytes) from L%d to L%d",
+             static_cast<unsigned long long>(c.inputs[0][0]->info.number),
+             static_cast<unsigned long long>(c.inputs[0][0]->info.file_size), c.level, c.output_level);
+    } else {
+        Logf(log(), "Compacted %zu@L%d + %zu@L%d -> %zu@L%d: %llu bytes read, %llu written, %llu entries dropped",
+             c.inputs[0].size(), c.level, c.inputs[1].size(), c.output_level, result.outputs.size(), c.output_level,
+             static_cast<unsigned long long>(c.InputBytes()), static_cast<unsigned long long>(result.bytes_written),
+             static_cast<unsigned long long>(result.entries_dropped));
+    }
 
     // Step 4. Readers of older Versions may still need the inputs, so each
     // file is unlinked when the last of them lets go (see TableFileLifetime).
@@ -1292,4 +1397,154 @@ void DB::CompactRange(std::optional<std::string_view> begin, std::optional<std::
 uint64_t DB::ManifestFileNumber() const {
     std::shared_lock lock(mutex_);
     return manifest_number_;
+}
+
+// ---------------------------------------------------------------------------
+// Properties and verification
+// ---------------------------------------------------------------------------
+
+namespace {
+
+std::string FormatBytes(uint64_t bytes) {
+    char buf[32];
+    if (bytes >= (uint64_t{1} << 30)) {
+        std::snprintf(buf, sizeof(buf), "%.2f GiB", static_cast<double>(bytes) / static_cast<double>(1 << 30));
+    } else if (bytes >= (uint64_t{1} << 20)) {
+        std::snprintf(buf, sizeof(buf), "%.2f MiB", static_cast<double>(bytes) / static_cast<double>(1 << 20));
+    } else if (bytes >= 1024) {
+        std::snprintf(buf, sizeof(buf), "%.2f KiB", static_cast<double>(bytes) / 1024.0);
+    } else {
+        std::snprintf(buf, sizeof(buf), "%llu B", static_cast<unsigned long long>(bytes));
+    }
+    return buf;
+}
+
+std::string Printf(const char* format, ...) __attribute__((format(printf, 1, 2)));
+std::string Printf(const char* format, ...) {
+    char buf[512];
+    va_list args;
+    va_start(args, format);
+    const int n = std::vsnprintf(buf, sizeof(buf), format, args);
+    va_end(args);
+    return n < 0 ? std::string() : std::string(buf, std::min(static_cast<size_t>(n), sizeof(buf) - 1));
+}
+
+}  // namespace
+
+std::optional<std::string> DB::GetProperty(std::string_view name) const {
+    constexpr std::string_view kPrefix = "kv.";
+    if (!name.starts_with(kPrefix)) return std::nullopt;
+    const std::string_view what = name.substr(kPrefix.size());
+
+    std::shared_ptr<const Version> version;
+    size_t mem_usage = 0;
+    size_t imm_count = 0;
+    size_t imm_usage = 0;
+    SequenceNumber last_sequence = 0;
+    CompactionStats compaction;
+    WriteStallStats stalls;
+    WriteStats writes;
+    {
+        std::shared_lock lock(mutex_);
+        version = current_;
+        mem_usage = mem_->ApproximateMemoryUsage();
+        imm_count = imm_.size();
+        for (const auto& imm : imm_) imm_usage += imm.mem->ApproximateMemoryUsage();
+        last_sequence = last_sequence_;
+        compaction = stats_;
+        stalls = stall_stats_;
+        writes = write_stats_;
+    }
+    const sstable::BlockCacheStats cache = GetBlockCacheStats();
+
+    constexpr std::string_view kFilesAtLevel = "num-files-at-level";
+    if (what.starts_with(kFilesAtLevel)) {
+        const auto level = ParseNumber(what.substr(kFilesAtLevel.size()));
+        if (!level || *level >= static_cast<uint64_t>(kNumLevels)) return std::nullopt;
+        return std::to_string(version->NumFiles(static_cast<int>(*level)));
+    }
+    if (what == "approximate-memory-usage") {
+        return std::to_string(mem_usage + imm_usage + cache.usage);
+    }
+    if (what == "last-sequence") {
+        return std::to_string(last_sequence);
+    }
+    if (what == "read-only") {
+        return IsReadOnly() ? "1: " + ReadOnlyReason() : std::string("0");
+    }
+
+    auto levels = [&] {
+        std::string out = "Level  Files        Size\n";
+        for (int level = 0; level < kNumLevels; ++level) {
+            if (level > 0 && level > version->MaxLevelWithFiles()) break;
+            out += Printf("L%-5d %5zu %11s\n", level, version->NumFiles(level),
+                          FormatBytes(version->LevelBytes(level)).c_str());
+        }
+        return out;
+    };
+    if (what == "levels") return levels();
+    if (what == "sstables") {
+        std::string out;
+        for (int level = 0; level < kNumLevels; ++level) {
+            if (version->NumFiles(level) == 0) continue;
+            out += Printf("--- level %d ---\n", level);
+            for (const FileRef& f : version->levels[static_cast<size_t>(level)]) {
+                out += Printf("#%06llu %10s  entries %-8llu ['%s' .. '%s']\n",
+                              static_cast<unsigned long long>(f->info.number), FormatBytes(f->info.file_size).c_str(),
+                              static_cast<unsigned long long>(f->info.num_entries),
+                              std::string(f->smallest_user_key()).c_str(), std::string(f->largest_user_key()).c_str());
+            }
+        }
+        return out;
+    }
+    if (what == "stats") {
+        const TableCacheStats tables = table_cache_->Stats();
+        std::string out = "** kvstore stats **\n";
+        out += levels();
+        out += Printf("Memtables: active %s, %zu waiting to flush (%s)\n", FormatBytes(mem_usage).c_str(), imm_count,
+                      FormatBytes(imm_usage).c_str());
+        out += Printf("Last sequence: %llu, live snapshots: %zu\n", static_cast<unsigned long long>(last_sequence),
+                      NumLiveSnapshots());
+        out += Printf("Writes: %llu calls, %llu keys, %llu WAL records (%.2f writes/group), %llu WAL syncs, %s\n",
+                      static_cast<unsigned long long>(writes.writes), static_cast<unsigned long long>(writes.updates),
+                      static_cast<unsigned long long>(writes.groups),
+                      writes.groups ? static_cast<double>(writes.writes) / static_cast<double>(writes.groups) : 0.0,
+                      static_cast<unsigned long long>(writes.wal_syncs), FormatBytes(writes.wal_bytes).c_str());
+        out += Printf("Stalls: %llu slowdowns, %llu stops, %.3f s total, %llu background errors\n",
+                      static_cast<unsigned long long>(stalls.slowdowns), static_cast<unsigned long long>(stalls.stops),
+                      static_cast<double>(stalls.stall_micros) / 1e6,
+                      static_cast<unsigned long long>(stalls.background_errors));
+        out += Printf("Compactions: %llu merges, %llu trivial moves, %llu failed; read %s, wrote %s, "
+                      "dropped %llu entries\n",
+                      static_cast<unsigned long long>(compaction.compactions),
+                      static_cast<unsigned long long>(compaction.trivial_moves),
+                      static_cast<unsigned long long>(compaction.failed), FormatBytes(compaction.bytes_read).c_str(),
+                      FormatBytes(compaction.bytes_written).c_str(),
+                      static_cast<unsigned long long>(compaction.entries_dropped));
+        const uint64_t lookups = cache.hits + cache.misses;
+        out += Printf("Block cache: %s / %s, hit rate %.1f%% (%llu hits, %llu misses), %llu evictions\n",
+                      FormatBytes(cache.usage).c_str(), FormatBytes(cache.capacity).c_str(),
+                      lookups ? 100.0 * static_cast<double>(cache.hits) / static_cast<double>(lookups) : 0.0,
+                      static_cast<unsigned long long>(cache.hits), static_cast<unsigned long long>(cache.misses),
+                      static_cast<unsigned long long>(cache.evictions));
+        out += Printf("Table cache: %zu / %zu open, %llu hits, %llu opens, %llu evictions\n", tables.open_tables,
+                      tables.capacity, static_cast<unsigned long long>(tables.hits),
+                      static_cast<unsigned long long>(tables.opens), static_cast<unsigned long long>(tables.evictions));
+        out += IsReadOnly() ? "State: READ-ONLY (" + ReadOnlyReason() + ")\n" : std::string("State: writable\n");
+        return out;
+    }
+    return std::nullopt;
+}
+
+void DB::VerifyChecksums() const {
+    std::shared_ptr<const Version> version;
+    {
+        std::shared_lock lock(mutex_);
+        version = current_;
+    }
+    for (const auto& level : version->levels) {
+        for (const FileRef& f : level) {
+            f->table()->VerifyChecksums();
+        }
+    }
 }

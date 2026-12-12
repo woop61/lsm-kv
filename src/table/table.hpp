@@ -91,6 +91,32 @@ public:
         return GetResult{.found = true, .is_deleted = false, .value = std::string(it.value())};
     }
 
+    // Reads every data block with its checksum verified (whatever
+    // Options::verify_checksums says), bypassing the block cache, and checks
+    // that every entry is a valid internal key in strictly increasing order.
+    // Returns the number of entries. Throws CorruptionError (or
+    // std::system_error) on the first problem.
+    uint64_t VerifyChecksums() const {
+        uint64_t entries = 0;
+        std::string previous;
+        auto index = index_block_->NewIterator();
+        for (index.SeekToFirst(); index.Valid(); index.Next()) {
+            std::string_view handle_input = index.value();
+            const BlockHandle handle = BlockHandle::DecodeFrom(handle_input);
+            const Block block(ReadBlock(handle, /*verify=*/true));
+            auto it = block.NewIterator();
+            for (it.SeekToFirst(); it.Valid(); it.Next()) {
+                (void)ParseInternalKey(it.key());  // throws on a malformed key
+                if (entries > 0 && CompareInternalKeys(previous, it.key()) >= 0) {
+                    throw CorruptionError("keys out of order in " + file_->path().string());
+                }
+                previous.assign(it.key());
+                ++entries;
+            }
+        }
+        return entries;
+    }
+
     // Bloom filter probe only. False means the key is definitely absent.
     [[nodiscard]] bool KeyMayMatch(std::string_view user_key) const {
         return filter_.empty() || bloom::BloomFilterPolicy::KeyMayMatch(user_key, filter_);

@@ -3,6 +3,7 @@
 #include "engine/compaction.hpp"
 #include "engine/db_iterator.hpp"
 #include "engine/internal_key.hpp"
+#include "engine/logger.hpp"
 #include "engine/manifest.hpp"
 #include "engine/memtable.hpp"
 #include "engine/table_cache.hpp"
@@ -74,6 +75,22 @@ struct Options {
     int level0_slowdown_writes_trigger = 8;
     // ...and writes stop until compaction brings it below this many.
     int level0_stop_writes_trigger = 12;
+
+    // Where the DB logs what it does (recovery, flushes, compactions,
+    // stalls, errors). Null (the default): a FileLogger on <dir>/LOG, with
+    // the previous LOG renamed to LOG.old. Pass a NullLogger to log nothing.
+    std::shared_ptr<Logger> info_log;
+
+    // Extra verification, at some cost:
+    //   * Open() reads every block of every live table and checks its
+    //     checksum and key order (time proportional to the database size);
+    //   * every table written by a flush or compaction is read back and
+    //     verified the same way before it is committed.
+    // Corruption found at Open() fails the Open; in a new table it fails
+    // that flush or compaction (the DB stays as it was). Block checksums on
+    // ordinary reads are controlled by table_options.verify_checksums
+    // (default on).
+    bool paranoid_checks = false;
 
     // Testing only. Called with the name of each step of the flush and
     // recovery protocols (see db.cpp, "FaultPoint"). Throwing from it
@@ -301,6 +318,21 @@ public:
     // Why the DB became read-only (empty while it is writable).
     [[nodiscard]] std::string ReadOnlyReason() const;
 
+    // Text about the DB's state, or nullopt for an unknown name:
+    //   "kv.stats"                       everything below plus counters, as a report
+    //   "kv.levels"                      files and bytes per level
+    //   "kv.sstables"                    every live table: level, number, size, key range
+    //   "kv.num-files-at-level<N>"       number of tables in level N
+    //   "kv.approximate-memory-usage"    bytes in memtables + block cache
+    //   "kv.last-sequence"               sequence number of the latest write
+    //   "kv.read-only"                   "0", or "1: <reason>"
+    [[nodiscard]] std::optional<std::string> GetProperty(std::string_view name) const;
+
+    // Reads every block of every live table, verifying checksums and key
+    // order (see Options::paranoid_checks). Throws sstable::CorruptionError
+    // naming the first damaged table, or std::system_error on an I/O error.
+    void VerifyChecksums() const;
+
     [[nodiscard]] TableCacheStats GetTableCacheStats() const;
     [[nodiscard]] WriteStats GetWriteStats() const;
     [[nodiscard]] size_t NumLiveSnapshots() const;
@@ -358,11 +390,14 @@ private:
     std::vector<SequenceNumber> LiveSnapshotSequences() const;
     void FaultPoint(std::string_view point) const;
     void LockDirectory();
+    void OpenInfoLog();
+    [[nodiscard]] Logger* log() const noexcept { return logger_.get(); }
 
     const Options options_;
     const std::filesystem::path dir_;
     // Open tables, at most max_open_files - 10 (see Options).
     const std::shared_ptr<TableCache> table_cache_;
+    std::shared_ptr<Logger> logger_;  // set by Open() before anything else runs
     int lock_fd_{-1};
 
     // Lock order: writer_mutex_, then work_mutex_, then mutex_.
