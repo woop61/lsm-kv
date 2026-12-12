@@ -3,12 +3,15 @@
 // Read-only access to an SSTable written by TableBuilder.
 //
 // Open() reads and validates the footer, the index block and the bloom
-// filter; data blocks are read on demand with pread() and checksum-verified.
+// filter; data blocks are read on demand with pread(), checksum-verified,
+// decompressed, and kept in Options::block_cache when one is set.
 // A Table is immutable after Open(), so Get() and independent iterators may
 // be used concurrently from multiple threads.
 
 #include "table/block.hpp"
+#include "table/block_cache.hpp"
 #include "table/bloom_filter.hpp"
+#include "table/compression.hpp"
 #include "engine/coding.hpp"
 #include "table/file.hpp"
 #include "table/format.hpp"
@@ -36,6 +39,9 @@ public:
         const Footer footer = Footer::DecodeFrom(footer_data);
 
         std::unique_ptr<Table> table(new Table(std::move(file), options));
+        if (table->options_.block_cache) {
+            table->cache_id_ = table->options_.block_cache->NewId();
+        }
         // The index and filter are always checksum-verified, regardless of options.
         table->index_block_ = std::make_unique<Block>(table->ReadBlock(footer.index_handle, true));
         if (footer.filter_handle.size > 0) {
@@ -56,15 +62,17 @@ public:
     // Looks up the newest version of `user_key` with sequence <= `snapshot`.
     // A tombstone is reported as found + is_deleted so callers can stop
     // searching older tables.
+    // `fill_cache` = false reads through the block cache without adding to it.
     [[nodiscard]] GetResult Get(std::string_view user_key,
-                                SequenceNumber snapshot = kMaxSequenceNumber) const {
+                                SequenceNumber snapshot = kMaxSequenceNumber,
+                                bool fill_cache = true) const {
         if (!filter_.empty() && !bloom::BloomFilterPolicy::KeyMayMatch(user_key, filter_)) {
             return {};
         }
         const std::string lookup =
                 EncodeInternalKey(user_key, std::min(snapshot, kMaxSequenceNumber), ValueType::kTypeValue);
 
-        Iterator it(this);
+        Iterator it(this, fill_cache);
         it.Seek(lookup);
         if (!it.Valid()) {
             return {};
@@ -90,8 +98,8 @@ public:
     // Two-level iterator over all entries (encoded internal keys) in order.
     class Iterator {
     public:
-        explicit Iterator(const Table* table)
-            : table_(table), index_iter_(table->index_block_->NewIterator()) {}
+        explicit Iterator(const Table* table, bool fill_cache = true)
+            : table_(table), index_iter_(table->index_block_->NewIterator()), fill_cache_(fill_cache) {}
 
         [[nodiscard]] bool Valid() const noexcept { return data_iter_ && data_iter_->Valid(); }
         [[nodiscard]] std::string_view key() const { return data_iter_->key(); }
@@ -138,8 +146,7 @@ public:
             }
             std::string_view handle_input = index_iter_.value();
             const BlockHandle handle = BlockHandle::DecodeFrom(handle_input);
-            data_block_ = std::make_unique<Block>(
-                    table_->ReadBlock(handle, table_->options_.verify_checksums));
+            data_block_ = table_->ReadDataBlock(handle, fill_cache_);
             data_iter_.emplace(data_block_->NewIterator());
         }
 
@@ -165,11 +172,12 @@ public:
 
         const Table* table_;
         Block::Iterator index_iter_;
-        std::unique_ptr<Block> data_block_;
+        bool fill_cache_;
+        std::shared_ptr<const Block> data_block_;
         std::optional<Block::Iterator> data_iter_;
     };
 
-    [[nodiscard]] Iterator NewIterator() const { return Iterator(this); }
+    [[nodiscard]] Iterator NewIterator(bool fill_cache = true) const { return Iterator(this, fill_cache); }
 
 private:
     Table(std::unique_ptr<RandomAccessFile> file, Options options)
@@ -193,17 +201,37 @@ private:
                 throw CorruptionError("block checksum mismatch in " + file_->path().string());
             }
         }
-        if (static_cast<uint8_t>(type) != static_cast<uint8_t>(CompressionType::kNone)) {
-            throw CorruptionError("unsupported block compression type");
+        const auto raw_type = static_cast<uint8_t>(type);
+        if (raw_type == static_cast<uint8_t>(CompressionType::kNone)) {
+            data.resize(n);
+            return data;
         }
-        data.resize(n);
-        return data;
+        if (raw_type > static_cast<uint8_t>(CompressionType::kZstd)) {
+            throw CorruptionError("unknown block compression type in " + file_->path().string());
+        }
+        return Uncompress(static_cast<CompressionType>(raw_type), std::string_view(data.data(), n));
+    }
+
+    // A data block from the cache, or read from disk (and cached if asked).
+    std::shared_ptr<const Block> ReadDataBlock(const BlockHandle& handle, bool fill_cache) const {
+        BlockCache* cache = options_.block_cache.get();
+        if (cache != nullptr) {
+            if (auto block = cache->Lookup(cache_id_, handle.offset)) {
+                return block;
+            }
+        }
+        auto block = std::make_shared<const Block>(ReadBlock(handle, options_.verify_checksums));
+        if (cache != nullptr && fill_cache) {
+            cache->Insert(cache_id_, handle.offset, block, block->size());
+        }
+        return block;
     }
 
     std::unique_ptr<RandomAccessFile> file_;
     Options options_;
     std::unique_ptr<Block> index_block_;
     std::string filter_;
+    uint64_t cache_id_ = 0;
 };
 
 } // namespace sstable

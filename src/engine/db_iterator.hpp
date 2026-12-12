@@ -72,7 +72,8 @@ private:
 // other tables are not touched until the scan reaches them.
 class LevelIterator final : public sstable::InternalIterator {
 public:
-    explicit LevelIterator(std::vector<FileRef> files) : files_(std::move(files)) {
+    explicit LevelIterator(std::vector<FileRef> files, bool fill_cache = true)
+        : files_(std::move(files)), fill_cache_(fill_cache) {
         largest_.reserve(files_.size());
         for (const FileRef& f : files_) largest_.push_back(sstable::EncodeInternalKey(f->info.largest));
     }
@@ -130,7 +131,7 @@ private:
             return;
         }
         if (!table_ || index_ != index) {
-            table_ = std::make_unique<sstable::TableIterator>(files_[index]->table);
+            table_ = std::make_unique<sstable::TableIterator>(files_[index]->table, fill_cache_);
             index_ = index;
         }
     }
@@ -155,6 +156,7 @@ private:
 
     std::vector<FileRef> files_;
     std::vector<std::string> largest_;  // encoded largest key per table
+    bool fill_cache_;
     std::unique_ptr<sstable::TableIterator> table_;
     size_t index_ = 0;
 };
@@ -378,7 +380,8 @@ private:
 inline std::unique_ptr<DBIterator> NewDBIterator(const std::vector<std::shared_ptr<const MemTable>>& memtables,
                                                  const std::shared_ptr<const Version>& version,
                                                  SequenceNumber sequence, std::optional<std::string> lower_bound,
-                                                 std::optional<std::string> upper_bound) {
+                                                 std::optional<std::string> upper_bound,
+                                                 bool fill_cache = true) {
     std::vector<std::unique_ptr<sstable::InternalIterator>> children;
     for (const auto& mem : memtables) children.push_back(std::make_unique<MemTableIterator>(mem));
 
@@ -389,14 +392,14 @@ inline std::unique_ptr<DBIterator> NewDBIterator(const std::vector<std::shared_p
         return true;
     };
     for (const FileRef& f : version->levels[0]) {
-        if (in_bounds(f)) children.push_back(std::make_unique<sstable::TableIterator>(f->table));
+        if (in_bounds(f)) children.push_back(std::make_unique<sstable::TableIterator>(f->table, fill_cache));
     }
     for (int level = 1; level < kNumLevels; ++level) {
         std::vector<FileRef> files;
         for (const FileRef& f : version->levels[static_cast<size_t>(level)]) {
             if (in_bounds(f)) files.push_back(f);
         }
-        if (!files.empty()) children.push_back(std::make_unique<LevelIterator>(std::move(files)));
+        if (!files.empty()) children.push_back(std::make_unique<LevelIterator>(std::move(files), fill_cache));
     }
     return std::make_unique<DBIterator>(std::make_unique<sstable::MergingIterator>(std::move(children)), sequence,
                                         std::move(lower_bound), std::move(upper_bound));

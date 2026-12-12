@@ -62,15 +62,15 @@ public:
     // the snapshot; otherwise the value (nullopt inside = deleted).
     using LookupResult = std::optional<std::optional<std::string>>;
 
-    [[nodiscard]] LookupResult Get(std::string_view key, SequenceNumber snapshot) const {
+    [[nodiscard]] LookupResult Get(std::string_view key, SequenceNumber snapshot, bool fill_cache = true) const {
         for (const FileRef& f : levels[0]) {
             if (key < f->smallest_user_key() || key > f->largest_user_key()) continue;
-            if (auto r = Probe(*f, key, snapshot)) return r;
+            if (auto r = Probe(*f, key, snapshot, fill_cache)) return r;
         }
         for (int level = 1; level < kNumLevels; ++level) {
             const FileRef* f = FindFile(level, key);
             if (f == nullptr) continue;
-            if (auto r = Probe(**f, key, snapshot)) return r;
+            if (auto r = Probe(**f, key, snapshot, fill_cache)) return r;
         }
         return std::nullopt;
     }
@@ -160,8 +160,9 @@ public:
     }
 
 private:
-    static LookupResult Probe(const FileMeta& f, std::string_view key, SequenceNumber snapshot) {
-        auto r = f.table->Get(key, snapshot);
+    static LookupResult Probe(const FileMeta& f, std::string_view key, SequenceNumber snapshot,
+                              bool fill_cache) {
+        auto r = f.table->Get(key, snapshot, fill_cache);
         if (!r.found) return std::nullopt;
         if (r.is_deleted) return std::optional<std::string>{};
         return std::optional<std::string>{std::move(r.value)};

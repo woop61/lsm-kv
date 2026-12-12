@@ -9,8 +9,10 @@
 //   [index block][trailer]         last internal key of each data block -> BlockHandle
 //   [footer]                       fixed kEncodedLength bytes
 //
-// Block trailer: 1 byte compression type (0 = none) + fixed32 CRC32 of
-// (block contents || type byte).
+// Block trailer: 1 byte compression type (0 = none, 1 = snappy, 2 = zstd)
+// + fixed32 CRC32 of (stored block contents || type byte). The checksum
+// covers the bytes as stored, so corruption is caught before decompression.
+// Only data blocks are ever compressed; the filter and index are not.
 //
 // Footer: filter BlockHandle, index BlockHandle (varints, zero-padded to
 // 2 * BlockHandle::kMaxEncodedLength), fixed32 format version, fixed64 magic.
@@ -24,6 +26,7 @@
 #include "engine/coding.hpp"
 
 #include <cstdint>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -36,6 +39,10 @@ public:
     using std::runtime_error::runtime_error;
 };
 
+enum class CompressionType : uint8_t { kNone = 0, kSnappy = 1, kZstd = 2 };
+
+class BlockCache;  // table/block_cache.hpp
+
 struct Options {
     // Target uncompressed size of a data block.
     size_t block_size = 4 * 1024;
@@ -47,6 +54,21 @@ struct Options {
     bool verify_checksums = true;
     // fsync the table file (and its directory on flush) before returning.
     bool sync = true;
+    // Codec for data blocks written from now on. Reading handles any codec
+    // this build supports, whatever this says. A block is stored
+    // uncompressed when compression saves less than 1/8 of its size.
+    // Defaults to snappy when built with it (see table/compression.hpp).
+    CompressionType compression = kDefaultCompression;
+    // zstd compression level (1 = fastest .. 22 = smallest).
+    int zstd_level = 3;
+    // Shared cache of uncompressed data blocks; null disables caching.
+    std::shared_ptr<BlockCache> block_cache;
+
+#ifdef KVSTORE_HAVE_SNAPPY
+    static constexpr CompressionType kDefaultCompression = CompressionType::kSnappy;
+#else
+    static constexpr CompressionType kDefaultCompression = CompressionType::kNone;
+#endif
 };
 
 // ---------------------------------------------------------------------------
@@ -140,8 +162,6 @@ struct BlockHandle {
         return BlockHandle{*off, *sz};
     }
 };
-
-enum class CompressionType : uint8_t { kNone = 0 };
 
 inline constexpr size_t kBlockTrailerSize = 1 + 4;  // type + crc32
 

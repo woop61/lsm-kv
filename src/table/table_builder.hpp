@@ -6,6 +6,7 @@
 #include "table/block.hpp"
 #include "table/bloom_filter.hpp"
 #include "engine/coding.hpp"
+#include "table/compression.hpp"
 #include "table/file.hpp"
 #include "table/format.hpp"
 #include "engine/crc32.hpp"
@@ -31,6 +32,10 @@ public:
           filter_policy_(options.bloom_bits_per_key) {
         if (options_.block_size == 0) {
             throw std::invalid_argument("block_size must be positive");
+        }
+        if (!CompressionSupported(options_.compression)) {
+            throw std::invalid_argument(std::string("compression '") + CompressionName(options_.compression) +
+                                        "' is not available in this build");
         }
     }
 
@@ -124,6 +129,8 @@ public:
     [[nodiscard]] uint64_t FileSize() const noexcept { return offset_; }
     [[nodiscard]] std::string_view SmallestKey() const noexcept { return smallest_key_; }
     [[nodiscard]] std::string_view LargestKey() const noexcept { return last_key_; }
+    // Data blocks stored compressed (the rest were not worth it).
+    [[nodiscard]] uint64_t CompressedBlocks() const noexcept { return compressed_blocks_; }
 
 private:
     void EnsureOpen() const {
@@ -136,7 +143,7 @@ private:
         if (data_block_.empty()) {
             return;
         }
-        const BlockHandle handle = WriteRawBlock(data_block_.Finish());
+        const BlockHandle handle = WriteBlock(data_block_.Finish());
         data_block_.Reset();
 
         // Index entry: last key of the block -> handle. Any key <= last key
@@ -146,11 +153,23 @@ private:
         index_block_.Add(last_key_, handle_encoding);
     }
 
-    BlockHandle WriteRawBlock(std::string_view contents) {
+    // Data blocks: compressed when that saves at least 1/8 of the block,
+    // stored raw otherwise (incompressible data costs no decode time).
+    BlockHandle WriteBlock(std::string_view raw) {
+        if (options_.compression != CompressionType::kNone &&
+            Compress(options_.compression, raw, options_.zstd_level, compressed_) &&
+            compressed_.size() < raw.size() - raw.size() / 8) {
+            ++compressed_blocks_;
+            return WriteRawBlock(compressed_, options_.compression);
+        }
+        return WriteRawBlock(raw, CompressionType::kNone);
+    }
+
+    BlockHandle WriteRawBlock(std::string_view contents, CompressionType type = CompressionType::kNone) {
         BlockHandle handle{offset_, contents.size()};
 
         std::string trailer;
-        trailer.push_back(static_cast<char>(CompressionType::kNone));
+        trailer.push_back(static_cast<char>(type));
         uint32_t crc = crc32::Checksum(contents.data(), contents.size());
         crc = crc32::Extend(crc, trailer.data(), 1);
         coding::PutFixed32(trailer, crc);
@@ -167,6 +186,8 @@ private:
     BlockBuilder index_block_;
     bloom::BloomFilterPolicy filter_policy_;
     std::vector<std::string> filter_keys_;
+    std::string compressed_;
+    uint64_t compressed_blocks_ = 0;
 
     std::string smallest_key_;
     std::string last_key_;
