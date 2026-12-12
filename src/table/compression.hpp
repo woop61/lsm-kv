@@ -86,6 +86,16 @@ inline bool Compress(CompressionType type, std::string_view input, int zstd_leve
     return false;
 }
 
+// Largest uncompressed block a table can hold: one entry with the largest
+// value a write accepts (256 MiB, the WAL record limit) plus its key. A
+// block header claiming more is corrupt, and is rejected before anything
+// that size is allocated.
+inline constexpr size_t kMaxUncompressedBlockSize = (size_t{1} << 28) + (size_t{1} << 20);
+
+// Snappy can't expand data more than ~22x (a 3-byte copy op emits at most
+// 64 bytes), so a claimed length beyond this is corrupt too.
+inline constexpr size_t kMaxSnappyExpansion = 24;
+
 // Decompresses a stored block. Throws CorruptionError for an unknown codec,
 // a codec missing from this build, or data that does not decode.
 inline std::string Uncompress(CompressionType type, std::string_view input) {
@@ -94,6 +104,11 @@ inline std::string Uncompress(CompressionType type, std::string_view input) {
             return std::string(input);
         case CompressionType::kSnappy: {
 #ifdef KVSTORE_HAVE_SNAPPY
+            size_t length = 0;
+            if (!snappy::GetUncompressedLength(input.data(), input.size(), &length) ||
+                length > kMaxUncompressedBlockSize || length > input.size() * kMaxSnappyExpansion + 64) {
+                throw CorruptionError("corrupt snappy block header");
+            }
             std::string out;
             if (!snappy::Uncompress(input.data(), input.size(), &out)) {
                 throw CorruptionError("corrupt snappy block");
@@ -106,7 +121,8 @@ inline std::string Uncompress(CompressionType type, std::string_view input) {
         case CompressionType::kZstd: {
 #ifdef KVSTORE_HAVE_ZSTD
             const unsigned long long size = ZSTD_getFrameContentSize(input.data(), input.size());
-            if (size == ZSTD_CONTENTSIZE_ERROR || size == ZSTD_CONTENTSIZE_UNKNOWN || size > (1ull << 32)) {
+            if (size == ZSTD_CONTENTSIZE_ERROR || size == ZSTD_CONTENTSIZE_UNKNOWN ||
+                size > kMaxUncompressedBlockSize) {
                 throw CorruptionError("corrupt zstd block header");
             }
             std::string out(static_cast<size_t>(size), '\0');
