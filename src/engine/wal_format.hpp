@@ -10,7 +10,15 @@
 //   | 4 bytes | 4 bytes |                                                 |
 //   +---------+---------+-------------------------------------------------+
 //
+//   single update:
 //   payload = type (1) | sequence (8) | key_len (4) | key | val_len (4) | value
+//   type = 0 (delete) or 1 (put)
+//
+//   write batch (several updates committed atomically, see write_batch.hpp):
+//   payload = kBatchRecordType (1) | first sequence (8) | count (4) | entries
+//   entry   = type (1) | key_len (4) | key | val_len (4) | value
+//   The i-th entry (from 0) has sequence first + i. The whole batch is one
+//   record under one CRC, so recovery replays all of it or none of it.
 //
 // The CRC is computed over the 4 length bytes followed by the payload, so a
 // corrupted length field is detected instead of being trusted blindly.
@@ -20,8 +28,14 @@ inline constexpr size_t kChecksumSize = 4;
 inline constexpr size_t kLengthSize = 4;
 inline constexpr size_t kHeaderSize = kChecksumSize + kLengthSize;
 
-// type + sequence + key_len + val_len, with empty key and value.
+// type + sequence + key_len + val_len, with empty key and value. Also a
+// lower bound for batch records (header 13 + at least one 9-byte entry).
 inline constexpr size_t kMinPayloadSize = 1 + 8 + 4 + 4;
+
+// Record type byte of a write batch record. Distinct from every ValueType.
+inline constexpr uint8_t kBatchRecordType = 0x7F;
+// Batch header: type + first sequence + count.
+inline constexpr size_t kBatchHeaderSize = 1 + 8 + 4;
 
 // Upper bound on a single record's payload. Anything larger is treated as
 // corruption rather than allocating an arbitrary amount of memory.

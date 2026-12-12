@@ -3,12 +3,14 @@
 #include "engine/coding.hpp"
 #include "engine/crc32.hpp"
 #include "engine/internal_key.hpp"
+#include "engine/posix_io.hpp"
 #include "engine/wal_format.hpp"
 
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <string>
 #include <system_error>
@@ -37,10 +39,14 @@ enum class WalReadStatus {
 // status: a WAL has no resync markers, so nothing after a bad record can be
 // trusted. ValidBytes() is the offset just past the last good record, which
 // is the length the file can be truncated to.
+//
+// A batch record is checked and decoded as a whole, then handed out one
+// update per ReadRecord() call. ValidBytes() already counts the whole batch
+// once its first update has been returned.
 class WalReader {
 public:
-    explicit WalReader(const std::filesystem::path& path) : fd_(-1) {
-        fd_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    explicit WalReader(const std::filesystem::path& path) : path_(path), fd_(-1) {
+        fd_ = io::Open(path, O_RDONLY | O_CLOEXEC);
         if (fd_ < 0) {
             throw std::system_error(errno, std::generic_category(),
                                     "Failed to open WAL file for reading: " + path.string());
@@ -57,15 +63,22 @@ public:
     WalReader& operator=(const WalReader&) = delete;
 
     WalReader(WalReader&& other) noexcept
-        : fd_(std::exchange(other.fd_, -1)),
+        : path_(std::move(other.path_)),
+          fd_(std::exchange(other.fd_, -1)),
           valid_bytes_(other.valid_bytes_),
           final_status_(other.final_status_),
           error_(std::move(other.error_)),
-          scratch_(std::move(other.scratch_)) {}
+          scratch_(std::move(other.scratch_)),
+          pending_(std::move(other.pending_)) {}
 
     WalReader& operator=(WalReader&&) = delete;
 
     WalReadStatus ReadRecord(WalRecord& record) {
+        if (!pending_.empty()) {
+            record = std::move(pending_.front());
+            pending_.pop_front();
+            return WalReadStatus::kOk;
+        }
         if (final_status_ != WalReadStatus::kOk) {
             return final_status_;
         }
@@ -102,7 +115,15 @@ public:
             return Finish(WalReadStatus::kCorruption, "checksum mismatch");
         }
 
-        if (!DecodePayload(scratch_.data() + wal::kLengthSize, payload_len, record)) {
+        const char* payload = scratch_.data() + wal::kLengthSize;
+        if (static_cast<uint8_t>(payload[0]) == wal::kBatchRecordType) {
+            if (!DecodeBatch(payload, payload_len, pending_)) {
+                pending_.clear();
+                return Finish(WalReadStatus::kCorruption, "malformed batch record");
+            }
+            record = std::move(pending_.front());
+            pending_.pop_front();
+        } else if (!DecodePayload(payload, payload_len, record)) {
             return Finish(WalReadStatus::kCorruption, "malformed record payload");
         }
 
@@ -128,7 +149,7 @@ private:
     size_t ReadFull(char* dst, size_t n) {
         size_t total = 0;
         while (total < n) {
-            const ssize_t r = ::read(fd_, dst + total, n - total);
+            const ssize_t r = io::Read(fd_, dst + total, n - total, path_);
             if (r < 0) {
                 if (errno == EINTR) {
                     continue;
@@ -177,9 +198,55 @@ private:
         return true;
     }
 
+    // Decodes a whole batch record into `out` (nothing is trusted unless the
+    // entire payload parses and holds exactly `count` entries).
+    static bool DecodeBatch(const char* data, size_t size, std::deque<WalRecord>& out) {
+        if (size < wal::kBatchHeaderSize) return false;
+        const char* const end = data + size;
+        const char* p = data + 1;
+        const SequenceNumber first = coding::DecodeFixed64(p);
+        p += 8;
+        const uint32_t count = coding::DecodeFixed32(p);
+        p += 4;
+        // Each entry takes at least 9 bytes: rejects absurd counts before
+        // allocating anything.
+        if (count == 0 || count > static_cast<size_t>(end - p) / 9) return false;
+        if (first > kMaxSequenceNumber || count - 1 > kMaxSequenceNumber - first) return false;
+
+        std::deque<WalRecord> records;
+        for (uint32_t i = 0; i < count; ++i) {
+            if (end - p < 9) return false;
+            const auto raw_type = static_cast<uint8_t>(*p++);
+            if (raw_type != static_cast<uint8_t>(ValueType::kTypeValue) &&
+                raw_type != static_cast<uint8_t>(ValueType::kTypeDeletion)) {
+                return false;
+            }
+            const uint32_t key_len = coding::DecodeFixed32(p);
+            p += 4;
+            if (static_cast<size_t>(end - p) < static_cast<size_t>(key_len) + 4) return false;
+            const char* key_ptr = p;
+            p += key_len;
+            const uint32_t val_len = coding::DecodeFixed32(p);
+            p += 4;
+            if (static_cast<size_t>(end - p) < val_len) return false;
+            WalRecord r;
+            r.type = static_cast<ValueType>(raw_type);
+            r.sequence = first + i;
+            r.key.assign(key_ptr, key_len);
+            r.value.assign(p, val_len);
+            p += val_len;
+            records.push_back(std::move(r));
+        }
+        if (p != end) return false;  // must consume the payload exactly
+        out = std::move(records);
+        return true;
+    }
+
+    std::filesystem::path path_;
     int fd_;
     uint64_t valid_bytes_{0};
     WalReadStatus final_status_{WalReadStatus::kOk};
     std::string error_;
     std::string scratch_;
+    std::deque<WalRecord> pending_;  // rest of the current batch
 };

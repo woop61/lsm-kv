@@ -126,7 +126,7 @@ protected:
         for (const auto& [k, v] : sorted) w.Add(k, v);
         const auto meta = w.Finish();
         return std::make_shared<const FileMeta>(
-                FileMeta{TableFileInfo::FromMeta(meta, level), sstable::Table::Open(meta.path, o)});
+                FileMeta{.info = TableFileInfo::FromMeta(meta, level), .pinned_table = sstable::Table::Open(meta.path, o)});
     }
 
     ScopedTempDir tmp_;
@@ -179,7 +179,7 @@ TEST(BlockReverseTest, RandomWalk) {
 TEST_F(IteratorTest, TableBackwardAcrossManyBlocks) {
     const auto entries = MakeKVs(500);
     auto t = MakeTable(1, entries, 0, 128);
-    sstable::TableIterator it(t->table);
+    sstable::TableIterator it(t->table());
     EXPECT_EQ(Forward(it), entries);
     EXPECT_EQ(Backward(it), entries);
     RandomWalk(it, entries, 3);
@@ -188,7 +188,7 @@ TEST_F(IteratorTest, TableBackwardAcrossManyBlocks) {
 TEST_F(IteratorTest, TableWithOneEntry) {
     const auto entries = MakeKVs(1);
     auto t = MakeTable(1, entries);
-    sstable::TableIterator it(t->table);
+    sstable::TableIterator it(t->table());
     EXPECT_EQ(Backward(it), entries);
     it.SeekToFirst();
     it.Prev();
@@ -294,7 +294,7 @@ TEST_F(IteratorTest, MergingIteratorSwitchesDirection) {
     uint64_t number = 1;
     for (auto& p : parts) {
         auto t = MakeTable(number++, SortedEntries(p));
-        children.push_back(std::make_unique<sstable::TableIterator>(t->table));
+        children.push_back(std::make_unique<sstable::TableIterator>(t->table()));
     }
     // A memtable child too.
     auto mem = std::make_shared<MemTable>();

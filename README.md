@@ -1,0 +1,230 @@
+# lsm-kv
+
+An embedded key-value store for C++20, built as a log-structured merge tree
+(LSM tree). Keys and values are arbitrary byte strings, kept in key order.
+
+- **Durable writes.** Every write goes to a checksummed write-ahead log
+  (WAL) first. With `sync = true`, a write survives power loss.
+- **Atomic batches and group commit.** A `WriteBatch` applies many updates
+  at once, all or nothing. When several threads write at the same time,
+  their writes share one WAL append and one `fdatasync`.
+- **Snapshots and range scans.** Iterators go forward and backward, can be
+  bounded to a key range, and see a fixed point-in-time view.
+- **Leveled compaction in the background.** Writes slow down, then stop,
+  when compaction falls behind, instead of letting reads degrade.
+- **Bloom filters, a block cache, and a cap on open files.** Optional Snappy
+  or zstd block compression.
+- **Crash safety you can check.** Recovery handles a torn WAL tail. A failed
+  disk write makes the DB read-only instead of corrupting it. All of this is
+  covered by fault-injection, SIGKILL crash, stress and fuzz tests.
+
+## Quick start
+
+```cpp
+#include "engine/db.hpp"
+
+Options options;                                  // create_if_missing = true
+std::unique_ptr<DB> db = DB::Open(options, "/var/lib/myapp/db");
+
+db->Put(WriteOptions{}, "user:1", "alice");
+db->Put(WriteOptions{.sync = true}, "user:2", "bob");    // durable on return
+
+WriteBatch batch;                                 // all or nothing
+batch.Put("user:3", "carol");
+batch.Delete("user:1");
+db->Write(WriteOptions{}, batch);
+
+std::optional<std::string> v = db->Get(ReadOptions{}, "user:2");   // "bob"
+
+ReadOptions range;
+range.lower_bound = "user:";                      // [lower, upper)
+range.upper_bound = "user;";
+auto it = db->NewIterator(range);
+for (it->SeekToFirst(); it->Valid(); it->Next()) {
+    std::cout << it->key() << " = " << it->value() << "\n";
+}
+```
+
+[`examples/basic.cpp`](examples/basic.cpp) is a complete program, including
+snapshots and `GetProperty("kv.stats")`.
+
+## Building
+
+You need CMake 3.20 or newer and a C++20 compiler (GCC 12+ or Clang 16+).
+It runs on Linux and other POSIX systems.
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+ctest --test-dir build -j            # GoogleTest is fetched automatically
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `KVSTORE_WITH_SNAPPY`, `KVSTORE_WITH_ZSTD` | `AUTO` | Block compression codecs. `AUTO` uses one if it is installed, `ON` requires it, `OFF` never uses it. |
+| `KVSTORE_BUILD_TESTS` | top-level only | The GoogleTest suite (`unit_tests`, plus a short `db_stress` run). |
+| `KVSTORE_BUILD_TOOLS` | top-level only | `db_bench`, `db_stress`, `example_basic`. |
+| `KVSTORE_INSTALL` | `ON` | Install rules and a CMake package. |
+| `ENABLE_ASAN`, `ENABLE_TSAN` | `OFF` | Build everything with AddressSanitizer + UBSan, or with ThreadSanitizer. |
+| `KVSTORE_BUILD_FUZZERS` | `OFF` | libFuzzer targets (needs Clang). See [Testing](#testing). |
+
+### Using it from another CMake project
+
+Install it, then use `find_package`:
+
+```sh
+cmake --install build --prefix /opt/kvstore
+```
+
+```cmake
+find_package(kvstore 0.2 REQUIRED)        # with -DCMAKE_PREFIX_PATH=/opt/kvstore
+target_link_libraries(myapp PRIVATE kvstore::kvstore)
+```
+
+Or vendor it. Tests and tools are then off by default:
+
+```cmake
+add_subdirectory(third_party/lsm-kv)      # or FetchContent
+target_link_libraries(myapp PRIVATE kvstore::kvstore)
+```
+
+Headers are included as `"engine/db.hpp"`. The library is static, and links
+Snappy and zstd if it was built with them. [`examples/consumer`](examples/consumer)
+is a minimal `find_package` project, and CI builds it.
+
+## API overview
+
+All of it is in [`src/engine/db.hpp`](src/engine/db.hpp), which documents
+every option and method.
+
+| Call | What it does |
+|---|---|
+| `DB::Open(options, dir)` | Opens or creates a database. Recovers from the WAL and manifest after a crash. Holds a `flock` on `dir/LOCK`. |
+| `Put` / `Delete` / `Write(batch)` | Writes. `WriteOptions::sync` waits for `fdatasync`. |
+| `Get(read_options, key)` | Point lookup. Returns `std::nullopt` if the key is missing or deleted. |
+| `NewIterator(read_options)` | Ordered iterator: `Seek`, `SeekForPrev`, `Next`, `Prev`, optional `[lower_bound, upper_bound)`. |
+| `GetSnapshot()` | Pins a consistent view. Read it with `ReadOptions::snapshot = s->sequence()`. |
+| `Flush()`, `CompactRange(begin, end)` | Manual flush and compaction. |
+| `GetProperty(name)` | `"kv.stats"`, `"kv.levels"`, `"kv.sstables"`, `"kv.num-files-at-level<N>"`, `"kv.approximate-memory-usage"`, `"kv.read-only"`, ... |
+| `VerifyChecksums()` | Reads every block of every table and checks it. |
+| `IsReadOnly()`, `ReadOnlyReason()` | See [errors](#errors-and-durability). |
+
+### Important options
+
+| Option | Default | Notes |
+|---|---|---|
+| `write_buffer_size` | 4 MiB | Memtable size. Larger means fewer, bigger flushes. |
+| `block_cache_size` | 8 MiB | Cache of uncompressed data blocks. Several DBs can share one through `table_options.block_cache`. |
+| `max_open_files` | 1000 | At most `max_open_files - 10` tables stay open. Keep it under `ulimit -n`. |
+| `table_options.compression` | Snappy if built in | `kNone`, `kSnappy` or `kZstd`, per block. |
+| `table_options.bloom_bits_per_key` | 10 | About 1% false positives. 0 turns bloom filters off. |
+| `compaction.*` | | L0 trigger, level size budget and multiplier, target file size. |
+| `level0_slowdown_writes_trigger` / `level0_stop_writes_trigger` | 8 / 12 | Write throttling when L0 piles up. |
+| `info_log` | `dir/LOG` | Human-readable event log. The previous run's log is kept as `LOG.old`. Pass a `NullLogger` to turn it off. |
+| `paranoid_checks` | off | Verify every table on `Open`, and read back every new table before it is committed. |
+
+## Errors and durability
+
+Errors are reported as exceptions:
+
+- `std::system_error` for I/O failures, with the errno as its code (for
+  example `ENOSPC`).
+- `WalCorruptionError` or `ManifestCorruptionError` when recovery finds
+  damage it can't safely skip.
+- `sstable::CorruptionError` for a bad table block.
+- `std::invalid_argument` for bad arguments, such as a batch larger than 256 MiB.
+- `DbWriteError` for writes rejected because the DB is read-only.
+
+What survives a crash:
+
+| Write | Process crash | OS crash / power loss |
+|---|---|---|
+| `sync = false` | kept | may be lost, but the WAL stays consistent |
+| `sync = true` | kept | kept |
+
+**Read-only mode.** If a WAL append, a WAL `fdatasync` or a manifest write
+fails, the log may now end in half a record, or the kernel may have dropped
+unsynced pages, so a retry could falsely succeed. The DB therefore stops
+accepting writes: `IsReadOnly()` becomes true and later writes throw
+`DbWriteError`. Reads keep working. To recover, fix the cause (for example,
+free disk space), close the DB and reopen it. Recovery replays the WAL up to
+its last complete record, so every write that returned successfully is
+still there.
+
+A failed flush or compaction (for example, disk full while writing a table)
+does **not** make the DB read-only. The partial file is removed, and the
+work is retried. If flushes keep failing, writers stall and then throw
+`DbWriteError("write stalled: ...")` instead of hanging.
+
+## On-disk layout
+
+| File | Contents |
+|---|---|
+| `NNNNNN.log` | WAL for one memtable. CRC32-framed records; a batch is one record. |
+| `NNNNNN.sst` | Sorted table: data blocks, bloom filter, index, footer. Each block is checksummed and optionally compressed. |
+| `MANIFEST-NNNNNN` | Log of version edits: live tables per level, WAL number, sequence. |
+| `CURRENT` | Name of the live manifest, replaced atomically. |
+| `LOCK`, `LOG`, `LOG.old` | Process lock, info log. |
+
+The format comments are at the top of
+[`wal_format.hpp`](src/engine/wal_format.hpp),
+[`format.hpp`](src/table/format.hpp) and
+[`manifest.hpp`](src/engine/manifest.hpp).
+
+## Testing
+
+```sh
+ctest --test-dir build -j                          # everything (about 450 tests)
+./build/unit_tests --gtest_filter='DiskError*'     # one area
+```
+
+What the suite covers:
+
+- **Unit tests** for every component: skip list, WAL, blocks, tables,
+  manifest, compaction, iterators, caches.
+- **Fault injection.**
+  - `Options::fault_injection_hook` simulates a crash at each step of
+    flush, compaction and recovery.
+  - `io::SetFaultHook` ([`posix_io.hpp`](src/engine/posix_io.hpp)) fails
+    real syscalls (open, read, write, fsync, rename, truncate) with any
+    errno, including short writes.
+  - `tests/test_disk_errors.cpp` checks every file type, plus a randomized
+    soak that checks no acknowledged write is ever lost.
+- **Crash test.** `tests/test_crash.cpp` SIGKILLs a writer process at random
+  points and checks the recovered state against the writes it acknowledged.
+- **Stress.** `db_stress` runs concurrent puts, deletes, reads, scans,
+  snapshots and compactions against an exact model, with reopens.
+- **Fuzzing.** [`fuzz/fuzz_targets.hpp`](fuzz/fuzz_targets.hpp) fuzzes the
+  WAL, SSTable, block and manifest parsers.
+  - Every build runs them on thousands of deterministic mutations
+    (`FuzzRegression*` tests) and replays the crash inputs saved in
+    `fuzz/corpus/`.
+  - With Clang, you can run them under libFuzzer:
+
+    ```sh
+    CC=clang CXX=clang++ cmake -S . -B build-fuzz -DKVSTORE_BUILD_FUZZERS=ON
+    cmake --build build-fuzz -j
+    ./build-fuzz/fuzz_make_seed_corpus corpus
+    ./build-fuzz/fuzz_table -max_total_time=300 corpus/table
+    ```
+
+CI runs on every pull request:
+
+- the suite under ASan+UBSan and under TSan, with Snappy and zstd;
+- a Release build without codecs, a longer stress run and the benchmark;
+- each fuzzer for a short run;
+- an install plus `find_package` consumer build.
+
+## Benchmarks
+
+```sh
+./build/db_bench --num=1000000
+./build/db_bench --benchmarks=fillrandom --sync=true --threads=8    # group commit at work
+```
+
+`db_bench --help` lists the workloads: `fillseq`, `fillrandom`, `overwrite`,
+`readrandom`, `readseq`, `readreverse` and `seekrandom`.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

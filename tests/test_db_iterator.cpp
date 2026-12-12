@@ -328,17 +328,24 @@ TEST_F(DBIteratorTest, IteratorKeepsDeletedTablesReadable) {
     Open();
     for (int i = 0; i < 500; ++i) Put("key" + std::to_string(i), std::string(50, 'v'));
     db_->Flush();
+    db_->WaitForBackgroundWork();  // no compaction may drop tables before the iterator pins them
     const auto old_tables = db_->TableFileNumbers();
     auto it = Iter();
     it->SeekToFirst();  // opened on the old tables
 
     for (int i = 0; i < 500; ++i) Put("key" + std::to_string(i), "replaced");
     db_->CompactRange(std::nullopt, std::nullopt);
-    for (uint64_t n : old_tables) EXPECT_FALSE(fs::exists(sstable::TableFileName(dir(), n))) << n;
+    // The compaction dropped the old tables, but the iterator still reads
+    // them, so their files stay until it is gone (the table cache may have
+    // to reopen them).
+    for (uint64_t t : old_tables) EXPECT_TRUE(fs::exists(sstable::TableFileName(dir(), t))) << t;
 
     size_t n = 0;
     for (it->SeekToFirst(); it->Valid(); it->Next(), ++n) EXPECT_EQ(it->value(), std::string(50, 'v'));
     EXPECT_EQ(n, 500u);
+
+    it.reset();
+    for (uint64_t t : old_tables) EXPECT_FALSE(fs::exists(sstable::TableFileName(dir(), t))) << t;
 }
 
 TEST_F(DBIteratorTest, IteratorMayOutliveTheDatabase) {

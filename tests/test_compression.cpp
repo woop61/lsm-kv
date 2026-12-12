@@ -116,6 +116,35 @@ TEST_P(RealCodecTest, GarbageIsRejected) {
     EXPECT_THROW((void)sstable::Uncompress(GetParam(), out), sstable::CorruptionError);
 }
 
+// Found by libFuzzer: a damaged block whose header claims a ~4 GiB
+// uncompressed size must be rejected before that much is allocated.
+TEST_P(RealCodecTest, HugeClaimedSizeIsRejectedWithoutAllocating) {
+    std::string block;
+    if (GetParam() == sstable::CompressionType::kSnappy) {
+        block = std::string("\x97\xb6\xdc\xfa\x0f", 5);  // varint 4283898647
+        block += std::string(40, 'x');
+    } else {
+        // zstd frame: magic, descriptor (single segment, 8-byte content
+        // size), content size 2^40.
+        block = std::string("\x28\xb5\x2f\xfd\xe0", 5);
+        block += std::string("\x00\x00\x00\x00\x00\x01\x00\x00", 8);
+        block += std::string(40, 'x');
+    }
+    try {
+        (void)sstable::Uncompress(GetParam(), block);
+        FAIL() << "accepted a block claiming a huge size";
+    } catch (const sstable::CorruptionError& e) {
+        // Rejected by the header check, not after a failed decode.
+        EXPECT_NE(std::string(e.what()).find("header"), std::string::npos) << e.what();
+    }
+    // Bigger than any real block, even if the stream could expand that far.
+    if (GetParam() == sstable::CompressionType::kSnappy) {
+        std::string big = std::string("\x80\x80\x80\x88\x01", 5);  // varint 2^28 + 2^24, over the cap
+        big += std::string(20u << 20, 'x');
+        EXPECT_THROW((void)sstable::Uncompress(GetParam(), big), sstable::CorruptionError);
+    }
+}
+
 INSTANTIATE_TEST_SUITE_P(AllCodecs, CodecTest,
                          ::testing::Values(CompressionType::kNone, CompressionType::kSnappy, CompressionType::kZstd),
                          CodecName);

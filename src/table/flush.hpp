@@ -10,6 +10,7 @@
 
 #include "engine/internal_key.hpp"
 #include "engine/memtable.hpp"
+#include "engine/posix_io.hpp"
 #include "table/file.hpp"
 #include "table/format.hpp"
 #include "table/table_builder.hpp"
@@ -93,7 +94,7 @@ public:
         meta_.file_size = builder_.Finish();
         finished_ = true;
         try {
-            std::filesystem::rename(tmp_path_, final_path_);
+            io::Rename(tmp_path_, final_path_);
             if (options_.sync) {
                 SyncDirectory(dir_);
             }

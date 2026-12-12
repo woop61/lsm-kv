@@ -16,6 +16,7 @@
 // so switching to a new manifest is a single atomic step.
 
 #include "engine/coding.hpp"
+#include "engine/posix_io.hpp"
 #include "engine/crc32.hpp"
 #include "engine/version_edit.hpp"
 
@@ -76,7 +77,7 @@ namespace detail {
 
 inline void WriteAll(int fd, const char* data, size_t n, const std::filesystem::path& path) {
     while (n > 0) {
-        const ssize_t w = ::write(fd, data, n);
+        const ssize_t w = io::Write(fd, data, n, path);
         if (w < 0) {
             if (errno == EINTR) continue;
             ThrowErrno(errno, "write failed: " + path.string());
@@ -87,9 +88,9 @@ inline void WriteAll(int fd, const char* data, size_t n, const std::filesystem::
 }
 
 inline void SyncDir(const std::filesystem::path& dir) {
-    const int fd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    const int fd = io::Open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (fd < 0) ThrowErrno(errno, "Failed to open directory: " + dir.string());
-    const int rc = ::fsync(fd);
+    const int rc = io::Fsync(fd, dir);
     const int err = errno;
     ::close(fd);
     if (rc < 0) ThrowErrno(err, "Failed to fsync directory: " + dir.string());
@@ -102,7 +103,7 @@ class Writer {
 public:
     // Creates (truncates) the file.
     explicit Writer(std::filesystem::path path) : path_(std::move(path)) {
-        fd_ = ::open(path_.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_APPEND | O_CLOEXEC, 0644);
+        fd_ = io::Open(path_, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND | O_CLOEXEC, 0644);
         if (fd_ < 0) detail::ThrowErrno(errno, "Failed to create manifest: " + path_.string());
     }
     ~Writer() {
@@ -136,7 +137,7 @@ public:
         buf.append(payload);
         coding::EncodeFixed32(buf.data(), crc32::Checksum(buf.data() + 4, buf.size() - 4));
         detail::WriteAll(fd_, buf.data(), buf.size(), path_);
-        if (::fdatasync(fd_) < 0) {
+        if (io::Fdatasync(fd_, path_) < 0) {
             detail::ThrowErrno(errno, "fdatasync failed: " + path_.string());
         }
         size_ += buf.size();
@@ -200,13 +201,13 @@ struct ReadResult {
 // checksum mismatch, a malformed edit, or a manifest without the required
 // fields throws ManifestCorruptionError.
 inline ReadResult ReadManifest(const std::filesystem::path& path) {
-    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    const int fd = io::Open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) detail::ThrowErrno(errno, "Failed to open manifest: " + path.string());
     std::string data;
     {
         char buf[64 * 1024];
         for (;;) {
-            const ssize_t r = ::read(fd, buf, sizeof(buf));
+            const ssize_t r = io::Read(fd, buf, sizeof(buf), path);
             if (r < 0) {
                 if (errno == EINTR) continue;
                 const int err = errno;
@@ -257,7 +258,7 @@ inline ReadResult ReadManifest(const std::filesystem::path& path) {
 // is no CURRENT file. Throws ManifestCorruptionError if it is malformed.
 inline std::optional<std::string> ReadCurrentFile(const std::filesystem::path& dir) {
     const auto path = dir / kCurrentFileName;
-    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    const int fd = io::Open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
         if (errno == ENOENT) return std::nullopt;
         detail::ThrowErrno(errno, "Failed to open " + path.string());
@@ -265,7 +266,7 @@ inline std::optional<std::string> ReadCurrentFile(const std::filesystem::path& d
     std::string content;
     char buf[256];
     for (;;) {
-        const ssize_t r = ::read(fd, buf, sizeof(buf));
+        const ssize_t r = io::Read(fd, buf, sizeof(buf), path);
         if (r < 0) {
             if (errno == EINTR) continue;
             const int err = errno;
@@ -291,11 +292,11 @@ inline std::optional<std::string> ReadCurrentFile(const std::filesystem::path& d
 inline void SetCurrentFile(const std::filesystem::path& dir, uint64_t manifest_number) {
     const auto tmp = dir / "CURRENT.tmp";
     const std::string content = ManifestBaseName(manifest_number) + "\n";
-    const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    const int fd = io::Open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (fd < 0) detail::ThrowErrno(errno, "Failed to create " + tmp.string());
     try {
         detail::WriteAll(fd, content.data(), content.size(), tmp);
-        if (::fsync(fd) < 0) detail::ThrowErrno(errno, "fsync failed: " + tmp.string());
+        if (io::Fsync(fd, tmp) < 0) detail::ThrowErrno(errno, "fsync failed: " + tmp.string());
     } catch (...) {
         ::close(fd);
         std::error_code ec;
@@ -303,7 +304,7 @@ inline void SetCurrentFile(const std::filesystem::path& dir, uint64_t manifest_n
         throw;
     }
     ::close(fd);
-    std::filesystem::rename(tmp, dir / kCurrentFileName);
+    io::Rename(tmp, dir / kCurrentFileName);
     detail::SyncDir(dir);
 }
 

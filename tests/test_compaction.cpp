@@ -42,7 +42,7 @@ FileRef MakeTable(const fs::path& dir, uint64_t number, const std::vector<Entry>
     options.sync = false;
     const auto meta = sstable::FlushMemTable(mem, dir, number, options);
     TableFileInfo info = TableFileInfo::FromMeta(*meta, level);
-    return std::make_shared<const FileMeta>(FileMeta{info, sstable::Table::Open(meta->path, options)});
+    return std::make_shared<const FileMeta>(FileMeta{.info = info, .pinned_table = sstable::Table::Open(meta->path, options)});
 }
 
 // Every entry of an iterator as (user key, seq, type, value).
@@ -75,7 +75,7 @@ TableFileInfo InfoAt(uint64_t number, int level, std::string_view lo, std::strin
 FileRef Fake(uint64_t number, int level, std::string_view lo, std::string_view hi, uint64_t size = 100) {
     TableFileInfo f = InfoAt(number, level, lo, hi);
     f.file_size = size;
-    return std::make_shared<const FileMeta>(FileMeta{f, nullptr});
+    return std::make_shared<const FileMeta>(FileMeta{.info = f});
 }
 
 std::vector<uint64_t> Numbers(const std::vector<FileRef>& files) {
@@ -178,7 +178,7 @@ TEST_F(MergingIteratorTest, MergesInInternalKeyOrder) {
     auto t2 = MakeTable(dir(), 2, {V("b", 3, "b3"), V("c", 7, "c7"), D("e", 9)});
     auto t3 = MakeTable(dir(), 3, {V("c", 6, "c6"), V("z", 4, "z4")});
     std::vector<std::unique_ptr<sstable::InternalIterator>> children;
-    for (const auto& t : {t1, t2, t3}) children.push_back(std::make_unique<sstable::TableIterator>(t->table));
+    for (const auto& t : {t1, t2, t3}) children.push_back(std::make_unique<sstable::TableIterator>(t->table()));
     sstable::MergingIterator it(std::move(children));
 
     const std::vector<Row> expected = {
@@ -194,8 +194,8 @@ TEST_F(MergingIteratorTest, SeekPositionsEveryChild) {
     auto t1 = MakeTable(dir(), 1, {V("a", 1, "x"), V("d", 2, "x"), V("g", 3, "x")});
     auto t2 = MakeTable(dir(), 2, {V("b", 4, "x"), V("e", 5, "x"), V("h", 6, "x")});
     std::vector<std::unique_ptr<sstable::InternalIterator>> children;
-    children.push_back(std::make_unique<sstable::TableIterator>(t1->table));
-    children.push_back(std::make_unique<sstable::TableIterator>(t2->table));
+    children.push_back(std::make_unique<sstable::TableIterator>(t1->table()));
+    children.push_back(std::make_unique<sstable::TableIterator>(t2->table()));
     sstable::MergingIterator it(std::move(children));
 
     it.Seek(sstable::EncodeInternalKey("c", kMaxSequenceNumber, ValueType::kTypeValue));
@@ -233,7 +233,7 @@ TEST_F(MergingIteratorTest, RandomTablesMatchSortedUnion) {
         return std::get<1>(a) > std::get<1>(b);
     });
     std::vector<std::unique_ptr<sstable::InternalIterator>> children;
-    for (const auto& t : tables) children.push_back(std::make_unique<sstable::TableIterator>(t->table));
+    for (const auto& t : tables) children.push_back(std::make_unique<sstable::TableIterator>(t->table()));
     sstable::MergingIterator it(std::move(children));
     EXPECT_EQ(Drain(it), all);
 }
@@ -242,7 +242,7 @@ TEST_F(MergingIteratorTest, IteratorKeepsTableAliveAfterFileIsDeleted) {
     std::unique_ptr<sstable::InternalIterator> it;
     {
         auto t = MakeTable(dir(), 1, {V("a", 1, "x"), V("b", 2, "y")});
-        it = std::make_unique<sstable::TableIterator>(t->table);
+        it = std::make_unique<sstable::TableIterator>(t->table());
     }
     fs::remove(sstable::TableFileName(dir(), 1));  // like a compaction deleting its input
     EXPECT_EQ(Drain(*it).size(), 2u);
