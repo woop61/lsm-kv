@@ -217,6 +217,9 @@ TEST_F(DBBackgroundTest, LevelZeroSlowdownAndStop) {
     // stops: L0 is over the stop trigger.
     ASSERT_TRUE(Eventually([&] { return db_->GetWriteStallStats().slowdowns > 0; }));
     ASSERT_TRUE(Eventually([&] { return db_->ActiveMemTableUsage() >= o.write_buffer_size; }));
+    // The write that filled the memtable may not have bumped `progress` yet
+    // (it was seen in the memtable first); give it time to return.
+    std::this_thread::sleep_for(50ms);
     const int stuck_at = progress.load();
     std::this_thread::sleep_for(100ms);
     EXPECT_EQ(progress.load(), stuck_at) << "writer should be stopped";
