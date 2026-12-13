@@ -7,7 +7,8 @@
 // DBIterator on top that turns it into what a user expects: each live user
 // key once, with its newest value visible at the iterator's snapshot.
 //
-//   DBIterator                    user keys, snapshot filtering, bounds
+//   DBIterator                    user keys, snapshot filtering, bounds,
+//                                 range tombstones of every source
 //     MergingIterator
 //       MemTableIterator          active memtable
 //       MemTableIterator ...      immutable memtables
@@ -213,8 +214,9 @@ public:
     DBIterator(std::unique_ptr<sstable::InternalIterator> iter, SequenceNumber sequence,
                std::optional<std::string> lower_bound, std::optional<std::string> upper_bound,
                std::shared_ptr<const sstable::PrefixExtractor> prefix_extractor = nullptr,
-               bool prefix_same_as_start = false)
-        : iter_(std::move(iter)),
+               bool prefix_same_as_start = false, sstable::RangeTombstonesRef range_tombstones = nullptr)
+        : range_tombstones_(std::move(range_tombstones)),
+          iter_(std::move(iter)),
           sequence_(sequence),
           lower_(std::move(lower_bound)),
           upper_(std::move(upper_bound)),
@@ -393,6 +395,11 @@ private:
         iter_->SetPrefix(prefix_);
     }
 
+    // Hidden by a range tombstone the iterator's snapshot can see.
+    bool RangeDeleted(const sstable::ParsedInternalKey& e) const {
+        return range_tombstones_ && range_tombstones_->Covers(e.user_key, e.sequence, sequence_);
+    }
+
     void ClearSaved() {
         saved_key_.clear();
         saved_value_.clear();
@@ -412,7 +419,7 @@ private:
             if (hi_ && e.user_key >= *hi_) break;
             if (e.sequence > sequence_) continue;  // newer than our snapshot
             if (skipping && e.user_key <= skip_key_) continue;  // older version of a handled key
-            if (e.type == ValueType::kTypeDeletion) {
+            if (e.type == ValueType::kTypeDeletion || RangeDeleted(e)) {
                 // Hide this key's older versions too.
                 skip_key_.assign(e.user_key);
                 skipping = true;
@@ -438,8 +445,8 @@ private:
                 if (value_type != ValueType::kTypeDeletion && e.user_key < saved_key_) {
                     break;  // saved_key_ holds a live value; e belongs to an earlier key
                 }
-                value_type = e.type;
-                if (e.type == ValueType::kTypeDeletion) {
+                value_type = RangeDeleted(e) ? ValueType::kTypeDeletion : e.type;
+                if (value_type == ValueType::kTypeDeletion) {
                     ClearSaved();
                 } else {
                     saved_key_.assign(e.user_key);
@@ -457,6 +464,7 @@ private:
     }
 
     std::shared_ptr<const Version> version_;  // declared first: destroyed after iter_
+    const sstable::RangeTombstonesRef range_tombstones_;  // of every source, merged
     std::unique_ptr<sstable::InternalIterator> iter_;
     const SequenceNumber sequence_;
     const std::optional<std::string> lower_;  // the user's bounds
@@ -483,27 +491,51 @@ inline std::unique_ptr<DBIterator> NewDBIterator(const std::vector<std::shared_p
                                                  std::shared_ptr<const sstable::PrefixExtractor> prefix_extractor = nullptr,
                                                  bool prefix_same_as_start = false) {
     std::vector<std::unique_ptr<sstable::InternalIterator>> children;
-    for (const auto& mem : memtables) children.push_back(std::make_unique<MemTableIterator>(mem));
+    std::vector<sstable::RangeTombstone> tombstones;
+    auto collect = [&](const std::vector<sstable::RangeTombstone>& from) {
+        for (const auto& t : from) {
+            if (t.seq <= sequence) tombstones.push_back(t);  // newer ones never apply
+        }
+    };
+    for (const auto& mem : memtables) {
+        children.push_back(std::make_unique<MemTableIterator>(mem));
+        if (mem->HasRangeTombstones()) collect(mem->RangeTombstones());
+    }
+    auto collect_table = [&](const FileRef& f) {
+        if (f->info.num_range_deletions == 0) return;  // don't open tables without any
+        if (const auto& t = f->table()->RangeTombstones()) {
+            std::vector<sstable::RangeTombstone> from;
+            t->AppendTo(from);
+            collect(from);
+        }
+    };
 
     // Tables entirely outside [lower, upper) can't contribute.
     auto in_bounds = [&](const FileRef& f) {
-        if (lower_bound && f->largest_user_key() < *lower_bound) return false;
+        if (lower_bound && f->EndsBefore(*lower_bound)) return false;
         if (upper_bound && f->smallest_user_key() >= *upper_bound) return false;
         return true;
     };
     for (const FileRef& f : version->levels[0]) {
-        if (in_bounds(f)) children.push_back(std::make_unique<sstable::TableIterator>(f->table(), fill_cache));
+        if (!in_bounds(f)) continue;
+        children.push_back(std::make_unique<sstable::TableIterator>(f->table(), fill_cache));
+        collect_table(f);
     }
     for (int level = 1; level < kNumLevels; ++level) {
         std::vector<FileRef> files;
         for (const FileRef& f : version->levels[static_cast<size_t>(level)]) {
-            if (in_bounds(f)) files.push_back(f);
+            if (!in_bounds(f)) continue;
+            files.push_back(f);
+            collect_table(f);
         }
         if (!files.empty()) children.push_back(std::make_unique<LevelIterator>(std::move(files), fill_cache));
     }
     auto it = std::make_unique<DBIterator>(std::make_unique<sstable::MergingIterator>(std::move(children)), sequence,
                                            std::move(lower_bound), std::move(upper_bound),
-                                           std::move(prefix_extractor), prefix_same_as_start);
+                                           std::move(prefix_extractor), prefix_same_as_start,
+                                           tombstones.empty() ? nullptr
+                                                              : std::make_shared<const sstable::FragmentedRangeTombstones>(
+                                                                        tombstones));
     it->PinVersion(version);
     return it;
 }

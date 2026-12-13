@@ -2,10 +2,13 @@
 
 #include "engine/internal_key.hpp"
 #include "engine/skiplist.hpp"
+#include "table/range_del.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <string>
 #include <string_view>
+#include <vector>
 
 // In-memory sorted buffer of recent writes.
 //
@@ -30,7 +33,12 @@ public:
     MemTable(MemTable&&) noexcept = default;
     MemTable& operator=(MemTable&&) noexcept = default;
 
+    // For kTypeRangeDeletion, `key` is the range's begin and `value` its end.
     void Add(SequenceNumber seq, ValueType type, std::string_view key, std::string_view value) {
+        if (type == ValueType::kTypeRangeDeletion) {
+            AddRangeTombstone(seq, key, value);
+            return;
+        }
         if (type == ValueType::kTypeDeletion) {
             value = {};  // tombstones never carry a value
         }
@@ -54,6 +62,55 @@ public:
 
     void Delete(SequenceNumber seq, std::string_view key) {
         Add(seq, ValueType::kTypeDeletion, key, {});
+    }
+
+    // Range tombstone [begin, end)@seq. An empty range is ignored.
+    void AddRangeTombstone(SequenceNumber seq, std::string_view begin, std::string_view end) {
+        if (begin >= end) return;
+        range_dels_.Put(InternalKey(begin, seq, ValueType::kTypeRangeDeletion), std::string(end));
+        payload_memory_ += HeapBytes(begin.size()) + HeapBytes(end.size());
+        ++num_range_dels_;
+        if (seq > max_seq_) {
+            max_seq_ = seq;
+        }
+    }
+
+    // Newest range tombstone seq <= `snapshot` that covers `key`, or 0.
+    // Lock-free; linear in the tombstones whose begin <= key (memtables
+    // hold few of them; tables store theirs fragmented).
+    [[nodiscard]] SequenceNumber MaxCoveringTombstone(std::string_view key, SequenceNumber snapshot) const {
+        SequenceNumber best = 0;
+        for (auto it = range_dels_.begin(); it.Valid(); ++it) {
+            const InternalKey& begin = it.key();
+            if (begin.user_key() > key) break;
+            const SequenceNumber seq = begin.sequence_number();
+            if (seq <= snapshot && seq > best && key < it.value()) best = seq;
+        }
+        return best;
+    }
+
+    // Every range tombstone (any order), e.g. for a flush or an iterator.
+    [[nodiscard]] std::vector<sstable::RangeTombstone> RangeTombstones() const {
+        std::vector<sstable::RangeTombstone> out;
+        for (auto it = range_dels_.begin(); it.Valid(); ++it) {
+            out.push_back(sstable::RangeTombstone{std::string(it.key().user_key()), it.value(),
+                                                  it.key().sequence_number()});
+        }
+        return out;
+    }
+
+    [[nodiscard]] bool HasRangeTombstones() const noexcept { return !range_dels_.empty(); }
+
+    // Calls fn(type, sequence, value) for the point versions of `key` with
+    // sequence <= `snapshot`, newest first, until fn returns true. Returns
+    // whether fn did.
+    template <typename Fn>
+    bool ForEachVersion(std::string_view key, SequenceNumber snapshot, Fn&& fn) const {
+        for (auto it = table_.lower_bound(InternalKey(key, snapshot, ValueType::kTypeRangeDeletion));
+             it.Valid() && it.key().user_key() == key; ++it) {
+            if (fn(it.key().type(), it.key().sequence_number(), std::string_view(it.value()))) return true;
+        }
+        return false;
     }
 
     struct GetResult {
@@ -81,11 +138,13 @@ public:
     // forward-pointer arrays, and heap buffers of keys/values that do not fit
     // in the small-string buffer.
     [[nodiscard]] size_t ApproximateMemoryUsage() const noexcept {
-        return table_.NodeMemoryUsage() + payload_memory_;
+        return table_.NodeMemoryUsage() + range_dels_.NodeMemoryUsage() + payload_memory_;
     }
 
+    // Point entries (range tombstones not included).
     [[nodiscard]] size_t NumEntries() const noexcept { return table_.size(); }
-    [[nodiscard]] bool Empty() const noexcept { return table_.empty(); }
+    [[nodiscard]] size_t NumRangeTombstones() const noexcept { return num_range_dels_; }
+    [[nodiscard]] bool Empty() const noexcept { return table_.empty() && range_dels_.empty(); }
 
     // Highest sequence number stored here (0 if empty).
     [[nodiscard]] SequenceNumber MaxSequenceNumber() const noexcept { return max_seq_; }
@@ -108,6 +167,9 @@ private:
     }
 
     Table table_;
+    // Range tombstones: (begin, seq) -> end. Same concurrency rules as table_.
+    SkipList<InternalKey, std::string> range_dels_;
+    size_t num_range_dels_{0};
     size_t payload_memory_{0};
     SequenceNumber max_seq_{0};
 };

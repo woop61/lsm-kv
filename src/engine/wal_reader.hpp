@@ -169,9 +169,8 @@ private:
         const char* p = data;
 
         const auto raw_type = static_cast<uint8_t>(*p++);
-        if (raw_type != static_cast<uint8_t>(ValueType::kTypeValue) &&
-            raw_type != static_cast<uint8_t>(ValueType::kTypeDeletion)) {
-            return false;  // single-entry records predate merges and range deletes
+        if (!IsKnownValueType(raw_type)) {
+            return false;
         }
 
         const SequenceNumber seq = coding::DecodeFixed64(p);

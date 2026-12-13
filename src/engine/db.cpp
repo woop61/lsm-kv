@@ -88,19 +88,6 @@ std::vector<std::pair<ParsedFileName, std::filesystem::path>> ListDbFiles(const 
     return out;
 }
 
-// Result of a lookup in one memtable or table: nullopt = not there, keep
-// looking in older data; otherwise the final answer (nullopt inside = deleted).
-template <typename R>
-std::optional<std::optional<std::string>> Resolve(R&& r) {
-    if (!r.found) {
-        return std::nullopt;
-    }
-    if (r.is_deleted) {
-        return std::optional<std::string>{};
-    }
-    return std::optional<std::string>{std::move(r.value)};
-}
-
 // Reject oversized records before touching the WAL, so a bad argument is
 // never mistaken for a WAL failure.
 void CheckSizes(std::string_view key, std::string_view value) {
@@ -1061,45 +1048,69 @@ void DB::Delete(const WriteOptions& options, std::string_view key) {
     Write(options, batch);
 }
 
+void DB::DeleteRange(const WriteOptions& options, std::string_view begin, std::string_view end) {
+    CheckSizes(begin, end);
+    if (begin > end) throw std::invalid_argument("DeleteRange: begin > end");
+    if (begin == end) return;
+    WriteBatch batch;
+    batch.DeleteRange(begin, end);
+    Write(options, batch);
+}
+
+// Takes references under mutex_; reads then go on without it: memtables are
+// safe for lock-free readers and the Version is immutable, so a slow table
+// read never holds up a writer.
+DB::ReadView DB::GetReadView(const ReadOptions& options) const {
+    ReadView view;
+    std::shared_lock lock(mutex_);
+    view.snapshot = options.snapshot.value_or(last_sequence_);
+    view.memtables.reserve(1 + imm_.size());
+    view.memtables.push_back(mem_);
+    for (auto it = imm_.rbegin(); it != imm_.rend(); ++it) view.memtables.push_back(it->mem);
+    view.version = current_;
+    return view;
+}
+
+std::optional<std::string> DB::LookupKey(const ReadView& view, std::string_view key, bool fill_cache) {
+    LookupState state(key, view.snapshot);
+    for (const auto& mem : view.memtables) {
+        state.AddCoveringTombstone(mem->MaxCoveringTombstone(key, view.snapshot));
+        mem->ForEachVersion(key, view.snapshot, [&](ValueType type, SequenceNumber seq, std::string_view value) {
+            return state.AddVersion(type, seq, value);
+        });
+        if (state.EndSource()) return state.Result();
+    }
+    view.version->Lookup(state, fill_cache);
+    return state.Result();
+}
+
 std::optional<std::string> DB::Get(const ReadOptions& options, std::string_view key) const {
-    // Take references under mutex_, then read without it: memtables are
-    // safe for lock-free readers and the Version is immutable, so a slow
-    // table read never holds up a writer.
-    SequenceNumber snapshot = 0;
-    std::vector<std::shared_ptr<const MemTable>> memtables;
-    std::shared_ptr<const Version> version;
-    {
-        std::shared_lock lock(mutex_);
-        snapshot = options.snapshot.value_or(last_sequence_);
-        memtables.reserve(1 + imm_.size());
-        memtables.push_back(mem_);
-        for (auto it = imm_.rbegin(); it != imm_.rend(); ++it) memtables.push_back(it->mem);
-        version = current_;
-    }
-    for (const auto& mem : memtables) {
-        if (auto r = Resolve(mem->Get(key, snapshot))) {
-            return std::move(*r);
+    return LookupKey(GetReadView(options), key, options.fill_cache);
+}
+
+std::vector<std::optional<std::string>> DB::MultiGet(const ReadOptions& options,
+                                                     const std::vector<std::string_view>& keys) const {
+    std::vector<std::optional<std::string>> out(keys.size());
+    if (keys.empty()) return out;
+    const ReadView view = GetReadView(options);
+    std::vector<size_t> order(keys.size());
+    for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return keys[a] < keys[b]; });
+    for (size_t n = 0; n < order.size(); ++n) {
+        const size_t i = order[n];
+        if (n > 0 && keys[order[n - 1]] == keys[i]) {
+            out[i] = out[order[n - 1]];
+            continue;
         }
+        out[i] = LookupKey(view, keys[i], options.fill_cache);
     }
-    if (auto r = version->Get(key, snapshot, options.fill_cache)) {
-        return std::move(*r);
-    }
-    return std::nullopt;
+    return out;
 }
 
 std::unique_ptr<DBIterator> DB::NewIterator(const ReadOptions& options) const {
-    SequenceNumber snapshot = 0;
-    std::vector<std::shared_ptr<const MemTable>> memtables;
-    std::shared_ptr<const Version> version;
-    {
-        std::shared_lock lock(mutex_);
-        snapshot = options.snapshot.value_or(last_sequence_);
-        memtables.push_back(mem_);
-        for (auto it = imm_.rbegin(); it != imm_.rend(); ++it) memtables.push_back(it->mem);
-        version = current_;
-    }
-    return NewDBIterator(memtables, version, snapshot, options.lower_bound, options.upper_bound, options.fill_cache,
-                         options_.table_options.prefix_extractor, options.prefix_same_as_start);
+    ReadView view = GetReadView(options);
+    return NewDBIterator(view.memtables, view.version, view.snapshot, options.lower_bound, options.upper_bound,
+                         options.fill_cache, options_.table_options.prefix_extractor, options.prefix_same_as_start);
 }
 
 SequenceNumber DB::LastSequence() const {

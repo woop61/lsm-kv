@@ -153,7 +153,8 @@ private:
     bool finished_ = false;
 };
 
-// Writes every entry of `mem` (including tombstones and all versions) into a
+// Writes every entry of `mem` (including tombstones, range tombstones and
+// all versions) into a
 // new table `TableFileName(dir, file_number)`.
 //
 // The memtable must no longer receive writes (it is "immutable"); the caller
@@ -170,6 +171,9 @@ inline std::optional<FileMetaData> FlushMemTable(const MemTable& mem,
     TableFileWriter writer(dir, file_number, options);
     for (auto it = mem.begin(); it != mem.end(); ++it) {
         writer.Add(EncodeInternalKey(it.key()), it.value());
+    }
+    if (mem.HasRangeTombstones()) {
+        writer.SetRangeTombstones(FragmentedRangeTombstones(mem.RangeTombstones()));
     }
     return writer.Finish();
 }

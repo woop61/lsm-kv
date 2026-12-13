@@ -1,6 +1,7 @@
 #pragma once
 
-// WriteBatch: several Puts and Deletes applied atomically by DB::Write().
+// WriteBatch: several Puts, Deletes, DeleteRanges (and Merges) applied
+// atomically by DB::Write().
 //
 // All of a batch's updates get consecutive sequence numbers, go to the WAL
 // as one checksummed record, and become visible to readers together: after
@@ -9,7 +10,8 @@
 //
 // Encoding (rep_), one entry per update, in order:
 //   type (1 byte: ValueType) | key_len (fixed32) | key | val_len (fixed32) | value
-// Deletes carry an empty value. The same bytes follow the batch header in a
+// Deletes carry an empty value; a DeleteRange stores begin as the key and
+// end as the value. The same bytes follow the batch header in a
 // WAL batch record (see wal_format.hpp).
 
 #include "engine/coding.hpp"
@@ -28,6 +30,12 @@ public:
 
     void Put(std::string_view key, std::string_view value) { Add(ValueType::kTypeValue, key, value); }
     void Delete(std::string_view key) { Add(ValueType::kTypeDeletion, key, {}); }
+    // Deletes every key in [begin, end). Throws std::invalid_argument if
+    // begin > end; an empty range (begin == end) deletes nothing.
+    void DeleteRange(std::string_view begin, std::string_view end) {
+        if (begin > end) throw std::invalid_argument("DeleteRange: begin > end");
+        Add(ValueType::kTypeRangeDeletion, begin, end);
+    }
 
     void Clear() {
         rep_.clear();

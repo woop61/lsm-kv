@@ -251,6 +251,13 @@ public:
     void Put(const WriteOptions& options, std::string_view key, std::string_view value);
     void Delete(const WriteOptions& options, std::string_view key);
 
+    // Deletes every key in [begin, end) with one range tombstone: O(1) to
+    // write whatever the number of keys. Reads (Get, iterators) stop seeing
+    // the keys at once; compaction drops the covered data and, once nothing
+    // below can hold keys of the range, the tombstone itself. Throws
+    // std::invalid_argument if begin > end; begin == end is a no-op.
+    void DeleteRange(const WriteOptions& options, std::string_view begin, std::string_view end);
+
     // Applies every update in `batch` atomically: readers see all of them or
     // none, and after a crash recovery replays all of them or none. An empty
     // batch is a no-op. Throws std::invalid_argument for a batch too large
@@ -259,6 +266,14 @@ public:
 
     // Returns the value, or std::nullopt if the key does not exist or was deleted.
     [[nodiscard]] std::optional<std::string> Get(const ReadOptions& options, std::string_view key) const;
+
+    // Get() for several keys at once, from one consistent view (one
+    // snapshot, even without options.snapshot): result[i] is keys[i]'s
+    // value. Takes the DB's locks once and visits the keys in sorted order,
+    // so keys that share data blocks read each block once (through the
+    // block cache). Duplicate keys are fine.
+    [[nodiscard]] std::vector<std::optional<std::string>> MultiGet(const ReadOptions& options,
+                                                                   const std::vector<std::string_view>& keys) const;
 
     // Iterator over the whole database (or the bounds in `options`) as of
     // options.snapshot, or the latest write if unset. The view is fixed at
@@ -362,6 +377,16 @@ private:
     };
 
     DB(Options options, std::filesystem::path dir);
+
+    // What a read sees: memtables (newest first) and the Version, at a
+    // fixed sequence number.
+    struct ReadView {
+        SequenceNumber snapshot = 0;
+        std::vector<std::shared_ptr<const MemTable>> memtables;
+        std::shared_ptr<const Version> version;
+    };
+    ReadView GetReadView(const ReadOptions& options) const;
+    static std::optional<std::string> LookupKey(const ReadView& view, std::string_view key, bool fill_cache);
 
     // A writer waiting in writers_ (lives on the writer's stack).
     struct PendingWrite {

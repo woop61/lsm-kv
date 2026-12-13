@@ -180,8 +180,16 @@ inline std::optional<Compaction> PickCompaction(const Version& version, const Co
 //      If a deeper level may still hold the key, the tombstone must stay or
 //      the old value would come back.
 //
+//   3. An entry covered by a range tombstone of the same stripe is hidden
+//      from everyone who can see it: drop it (RunCompaction checks this).
+//
 // With no snapshots there is one stripe: only the newest version of each
 // key survives, and a tombstone survives only if deeper data may need it.
+//
+// Range tombstones themselves follow the same rules (see
+// CompactRangeTombstones): per fragment only the newest tombstone of each
+// stripe matters, and one in the first stripe is dropped once no deeper
+// level overlaps its range.
 class EntryDropper {
 public:
     // `snapshots`: sequence numbers of live snapshots, any order.
@@ -205,10 +213,25 @@ public:
         return false;
     }
 
-private:
-    size_t StripeOf(SequenceNumber seq) const {
+    // Range tombstones: whether a version with sequence `seq` is covered by
+    // one of `tombstone_seqs` (strictly decreasing) in the same stripe: then
+    // every reader that sees the version also sees the tombstone, so nobody
+    // can see the version.
+    [[nodiscard]] bool CoveredInSameStripe(const std::vector<SequenceNumber>& tombstone_seqs,
+                                           SequenceNumber seq) const {
+        const size_t stripe = StripeOf(seq);
+        const SequenceNumber limit = stripe < snapshots_.size() ? snapshots_[stripe] : kMaxSequenceNumber;
+        for (SequenceNumber t : tombstone_seqs) {
+            if (t <= limit) return t > seq;
+        }
+        return false;
+    }
+
+    [[nodiscard]] size_t StripeOf(SequenceNumber seq) const {
         return static_cast<size_t>(std::lower_bound(snapshots_.begin(), snapshots_.end(), seq) - snapshots_.begin());
     }
+
+private:
 
     std::vector<SequenceNumber> snapshots_;
     std::string last_user_key_;
@@ -229,12 +252,59 @@ struct CompactionResult {
     uint64_t bytes_written = 0;
 };
 
+// The range tombstones a compaction writes: those of its inputs, keeping
+// per fragment only the newest tombstone of each snapshot stripe (it hides
+// everything the older ones hide from the same readers), and dropping one in
+// the first stripe when no level below the output overlaps its range (every
+// version it covered was in this compaction and has been dropped).
+inline sstable::FragmentedRangeTombstones CompactRangeTombstones(const sstable::FragmentedRangeTombstones& input,
+                                                                 const EntryDropper& dropper, const Version& version,
+                                                                 int output_level, uint64_t* dropped = nullptr) {
+    std::vector<sstable::RangeTombstone> kept;
+    for (const auto& f : input.fragments()) {
+        size_t last_stripe = SIZE_MAX;
+        for (SequenceNumber seq : f.seqs) {  // newest first
+            const size_t stripe = dropper.StripeOf(seq);
+            const bool shadowed = stripe == last_stripe;
+            last_stripe = stripe;
+            const bool obsolete = stripe == 0 && !version.RangeMayExistBelow(output_level, f.begin, f.end);
+            if (shadowed || obsolete) {
+                if (dropped != nullptr) ++*dropped;
+                continue;
+            }
+            kept.push_back(sstable::RangeTombstone{f.begin, f.end, seq});
+        }
+    }
+    return sstable::FragmentedRangeTombstones(kept);
+}
+
+// The part of `tombstones` inside [begin, end) (nullopt = unbounded).
+inline sstable::FragmentedRangeTombstones ClipRangeTombstones(const sstable::FragmentedRangeTombstones& tombstones,
+                                                              const std::optional<std::string>& begin,
+                                                              const std::optional<std::string>& end) {
+    std::vector<sstable::FragmentedRangeTombstones::Fragment> out;
+    for (const auto& f : tombstones.fragments()) {
+        std::string b = f.begin;
+        std::string e = f.end;
+        if (begin && b < *begin) b = *begin;
+        if (end && e > *end) e = *end;
+        if (b < e) out.push_back({std::move(b), std::move(e), f.seqs});
+    }
+    return sstable::FragmentedRangeTombstones::FromFragments(std::move(out));
+}
+
 // Merges the inputs of `c` into new tables numbered by `new_file_number()`.
 //
 // Output is cut into files of about `target_file_size`, but only between two
 // different user keys: all versions of a key stay in one table, so tables
 // in a level never share a user key and FindFile() needs to look at one
 // table only.
+//
+// Range tombstones are split at the same cut points: output i gets the
+// parts of the kept tombstones in [cut_i, cut_i+1), and its key range
+// covers them (see sstable::RangeTombstoneSentinel), so a level's tables
+// stay disjoint. If every point entry was dropped but tombstones remain,
+// they get a table of their own.
 //
 // `should_stop` is polled every few thousand entries; when it returns true
 // the compaction throws CompactionAborted.
@@ -248,19 +318,36 @@ inline CompactionResult RunCompaction(const Compaction& c, const Version& versio
                                       const std::function<uint64_t()>& new_file_number,
                                       const std::function<bool()>& should_stop = {}) {
     std::vector<std::unique_ptr<sstable::InternalIterator>> children;
+    std::vector<sstable::RangeTombstone> input_tombstones;
     for (const auto& which : c.inputs) {
         // Compaction reads each input block once: don't let it flush the
         // block cache of the blocks readers actually use.
         for (const FileRef& f : which) {
-            children.push_back(std::make_unique<sstable::TableIterator>(f->table(), /*fill_cache=*/false));
+            auto table = f->table();
+            if (const auto& t = table->RangeTombstones()) t->AppendTo(input_tombstones);
+            children.push_back(std::make_unique<sstable::TableIterator>(std::move(table), /*fill_cache=*/false));
         }
     }
     sstable::MergingIterator input(std::move(children));
     EntryDropper dropper(std::move(snapshots));
+    const sstable::FragmentedRangeTombstones all_tombstones(input_tombstones);
 
     CompactionResult result;
+    const sstable::FragmentedRangeTombstones kept_tombstones =
+            CompactRangeTombstones(all_tombstones, dropper, version, c.output_level, &result.entries_dropped);
+
     std::optional<sstable::TableFileWriter> out;
+    std::optional<std::string> out_begin;  // cut point where the current output starts
     std::string last_written_user_key;
+    auto finish_output = [&](const std::optional<std::string>& end) {
+        if (!kept_tombstones.empty()) {
+            auto part = ClipRangeTombstones(kept_tombstones, out_begin, end);
+            if (!part.empty()) out->SetRangeTombstones(std::move(part));
+        }
+        result.outputs.push_back(out->Finish());
+        out.reset();
+        out_begin = end;
+    };
     try {
         for (input.SeekToFirst(); input.Valid(); input.Next()) {
             ++result.entries_read;
@@ -268,25 +355,28 @@ inline CompactionResult RunCompaction(const Compaction& c, const Version& versio
                 throw CompactionAborted();
             }
             const sstable::ParsedInternalKey entry = sstable::ParseInternalKey(input.key());
-            const bool drop = dropper.ShouldDrop(entry, [&] {
+            bool drop = dropper.ShouldDrop(entry, [&] {
                 return version.KeyMayExistBelow(c.output_level, entry.user_key);
             });
+            if (!drop && !all_tombstones.empty()) {
+                const auto* fragment = all_tombstones.Find(entry.user_key);
+                drop = fragment != nullptr && dropper.CoveredInSameStripe(fragment->seqs, entry.sequence);
+            }
             if (drop) {
                 ++result.entries_dropped;
                 continue;
             }
             if (out && out->FileSize() >= target_file_size && entry.user_key != last_written_user_key) {
-                result.outputs.push_back(out->Finish());
-                out.reset();
+                finish_output(std::string(entry.user_key));
             }
             if (!out) out.emplace(dir, new_file_number(), table_options);
             out->Add(input.key(), input.value());
             last_written_user_key.assign(entry.user_key);
         }
-        if (out) {
-            result.outputs.push_back(out->Finish());
-            out.reset();
+        if (!out && !kept_tombstones.empty()) {
+            out.emplace(dir, new_file_number(), table_options);  // tombstones only
         }
+        if (out) finish_output(std::nullopt);
     } catch (...) {
         out.reset();  // removes its .tmp file
         for (const auto& meta : result.outputs) {

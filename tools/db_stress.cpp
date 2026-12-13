@@ -3,10 +3,12 @@
 //   db_stress [--mode=stress] [--seconds=10] [--threads=4] [--keys=10000] ...
 //   db_stress --mode=crash_writer --db=DIR [--seed=1] [--start=0]
 //
-// Stress mode: each thread owns the keys k with k % threads == thread, so a
-// thread's private model of its keys is exact even while other threads
-// write. Threads mix puts, deletes, point reads, scans (in both directions)
-// and snapshot reads, and verify every result they get. Thread 0 also
+// Stress mode: keys come in blocks of kBlock consecutive keys, and each
+// thread owns the blocks b with b % threads == thread, so a thread's private
+// model of its keys is exact even while other threads write. Threads mix
+// puts, deletes, range deletes (inside one owned block), point reads,
+// MultiGets, scans (in both directions) and snapshot reads, and verify every
+// result they get. Thread 0 also
 // compacts now and then. The run is split into rounds; between rounds the
 // whole database is verified (Get on every key, a forward and a reverse
 // full scan), closed, and reopened, sometimes with a different compression
@@ -80,11 +82,17 @@ std::string Show(const std::optional<std::string>& v) {
 }
 
 struct Counters {
-    std::atomic<uint64_t> puts{0}, deletes{0}, gets{0}, scans{0}, snapshot_reads{0}, compactions{0};
+    std::atomic<uint64_t> puts{0}, deletes{0}, range_deletes{0}, gets{0}, multi_gets{0}, scans{0}, snapshot_reads{0},
+            compactions{0};
 };
 
+// Keys per ownership block (see the file comment).
+constexpr int kBlock = 16;
+
+int Owner(int k, int threads) { return (k / kBlock) % threads; }
+
 // The state of all keys: model[k] is the value of Key(k). Thread t only
-// touches entries with k % threads == t while workers run.
+// touches entries with Owner(k) == t while workers run.
 using Model = std::vector<std::optional<std::string>>;
 
 Options MakeOptions(const Config& c, sstable::CompressionType codec) {
@@ -106,9 +114,14 @@ void Worker(DB& db, const Config& c, int t, Model& model, Failures& failures, Co
     const WriteOptions wo{.sync = c.sync};
     uint64_t counter = 0;
     // A random key owned by this thread.
+    const int num_blocks = (c.keys + kBlock - 1) / kBlock;
+    const int own_blocks = (num_blocks - t + c.threads - 1) / c.threads;
+    auto own_block = [&] { return t + c.threads * static_cast<int>(rng() % static_cast<uint64_t>(own_blocks)); };
     auto own_key = [&] {
-        const int per_thread = (c.keys - t + c.threads - 1) / c.threads;
-        return t + c.threads * static_cast<int>(rng() % static_cast<uint64_t>(per_thread));
+        for (;;) {
+            const int k = own_block() * kBlock + static_cast<int>(rng() % kBlock);
+            if (k < c.keys) return k;
+        }
     };
     auto new_value = [&](int k) {
         std::string v = "t" + std::to_string(t) + "r" + std::to_string(round) + "c" + std::to_string(counter++) + "k" +
@@ -118,7 +131,7 @@ void Worker(DB& db, const Config& c, int t, Model& model, Failures& failures, Co
     };
     auto owned = [&](std::string_view key) {
         const int k = std::stoi(std::string(key.substr(1)));
-        return k % c.threads == t ? k : -1;
+        return Owner(k, c.threads) == t ? k : -1;
     };
 
     while (std::chrono::steady_clock::now() < deadline && !failures.failed()) {
@@ -130,11 +143,30 @@ void Worker(DB& db, const Config& c, int t, Model& model, Failures& failures, Co
                 db.Put(wo, Key(k), v);
                 model[static_cast<size_t>(k)] = std::move(v);
                 ++counters.puts;
-            } else if (dice < 60) {
+            } else if (dice < 57) {
                 const int k = own_key();
                 db.Delete(wo, Key(k));
                 model[static_cast<size_t>(k)].reset();
                 ++counters.deletes;
+            } else if (dice < 60) {
+                // [begin, end) inside one owned block (end may be the next
+                // block's first key: it is exclusive).
+                const int base = own_block() * kBlock;
+                const int a = static_cast<int>(rng() % kBlock);
+                const int b = a + 1 + static_cast<int>(rng() % static_cast<uint64_t>(kBlock - a));
+                db.DeleteRange(wo, Key(base + a), Key(base + b));
+                for (int k = base + a; k < base + b && k < c.keys; ++k) model[static_cast<size_t>(k)].reset();
+                ++counters.range_deletes;
+            } else if (dice < 66) {
+                std::vector<std::string> keys;
+                for (int i = 0; i < 8; ++i) keys.push_back(Key(own_key()));
+                const std::vector<std::string_view> views(keys.begin(), keys.end());
+                const auto got = db.MultiGet({}, views);
+                for (size_t i = 0; i < keys.size(); ++i) {
+                    const auto& want = model[static_cast<size_t>(std::stoi(keys[i].substr(1)))];
+                    if (got[i] != want) failures.Add("MultiGet(" + keys[i] + ") = " + Show(got[i]) + ", want " + Show(want));
+                }
+                ++counters.multi_gets;
             } else if (dice < 85) {
                 const int k = own_key();
                 ReadOptions ro;
@@ -162,14 +194,14 @@ void Worker(DB& db, const Config& c, int t, Model& model, Failures& failures, Co
                     // Owned keys strictly between `expect` and k must be absent.
                     if (forward) {
                         for (int j = expect; j < k; ++j) {
-                            if (j % c.threads == t && model[static_cast<size_t>(j)]) {
+                            if (Owner(j, c.threads) == t && model[static_cast<size_t>(j)]) {
                                 failures.Add("scan skipped " + Key(j));
                             }
                         }
                         expect = k + 1;
                     } else {
                         for (int j = expect; j > k; --j) {
-                            if (j % c.threads == t && model[static_cast<size_t>(j)]) {
+                            if (Owner(j, c.threads) == t && model[static_cast<size_t>(j)]) {
                                 failures.Add("reverse scan skipped " + Key(j));
                             }
                         }
@@ -312,13 +344,16 @@ int RunStress(const Config& c) {
         std::fflush(stdout);
     }
     const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-    const uint64_t total = counters.puts + counters.deletes + counters.gets + counters.scans + counters.snapshot_reads;
-    std::printf("%s: %llu ops in %.1fs (%.0f ops/s): %llu puts, %llu deletes, %llu gets, %llu scans, "
-                "%llu snapshot checks, %llu compact ranges\n",
+    const uint64_t total = counters.puts + counters.deletes + counters.range_deletes + counters.gets +
+                           counters.multi_gets + counters.scans + counters.snapshot_reads;
+    std::printf("%s: %llu ops in %.1fs (%.0f ops/s): %llu puts, %llu deletes, %llu range deletes, %llu gets, "
+                "%llu multigets, %llu scans, %llu snapshot checks, %llu compact ranges\n",
                 failures.failed() ? "FAILED" : "OK", static_cast<unsigned long long>(total), secs,
                 static_cast<double>(total) / secs, static_cast<unsigned long long>(counters.puts.load()),
                 static_cast<unsigned long long>(counters.deletes.load()),
+                static_cast<unsigned long long>(counters.range_deletes.load()),
                 static_cast<unsigned long long>(counters.gets.load()),
+                static_cast<unsigned long long>(counters.multi_gets.load()),
                 static_cast<unsigned long long>(counters.scans.load()),
                 static_cast<unsigned long long>(counters.snapshot_reads.load()),
                 static_cast<unsigned long long>(counters.compactions.load()));
@@ -377,8 +412,8 @@ int main(int argc, char** argv) {
         const auto start = static_cast<uint64_t>(flags.Int("start", 0));
         const auto crash_keys = static_cast<uint64_t>(flags.Int("crash_keys", 2000));
         flags.CheckAllUsed();
-        if (c.threads < 1 || c.keys < c.threads || c.rounds < 1 || c.seconds <= 0) {
-            throw std::invalid_argument("need threads >= 1, keys >= threads, rounds >= 1, seconds > 0");
+        if (c.threads < 1 || c.keys < c.threads * kBlock || c.rounds < 1 || c.seconds <= 0) {
+            throw std::invalid_argument("need threads >= 1, keys >= 16 * threads, rounds >= 1, seconds > 0");
         }
         if (mode == "stress") return RunStress(c);
         if (mode == "crash_writer") return RunCrashWriter(c, start, crash_keys);

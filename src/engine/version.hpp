@@ -18,6 +18,7 @@
 // view, and the tables it references stay open until the last reader drops it.
 
 #include "engine/internal_key.hpp"
+#include "engine/lookup.hpp"
 #include "engine/table_cache.hpp"
 #include "engine/version_edit.hpp"
 #include "table/table.hpp"
@@ -115,21 +116,30 @@ public:
     // levels[0] newest first; levels[1..] sorted by key, disjoint.
     std::array<std::vector<FileRef>, kNumLevels> levels;
 
-    // Result of a point lookup: nullopt = no entry for the key at or below
-    // the snapshot; otherwise the value (nullopt inside = deleted).
-    using LookupResult = std::optional<std::optional<std::string>>;
-
-    [[nodiscard]] LookupResult Get(std::string_view key, SequenceNumber snapshot, bool fill_cache = true) const {
+    // Feeds `state` from the tables that may hold its key: level 0 newest
+    // first, then the one candidate table of each deeper level, until it has
+    // its answer (see engine/lookup.hpp).
+    void Lookup(LookupState& state, bool fill_cache = true) const {
+        const std::string_view key = state.key();
         for (const FileRef& f : levels[0]) {
-            if (key < f->smallest_user_key() || key > f->largest_user_key()) continue;
-            if (auto r = Probe(*f, key, snapshot, fill_cache)) return r;
+            if (key < f->smallest_user_key() || f->EndsBefore(key)) continue;
+            if (Probe(*f, state, fill_cache)) return;
         }
         for (int level = 1; level < kNumLevels; ++level) {
             const FileRef* f = FindFile(level, key);
             if (f == nullptr) continue;
-            if (auto r = Probe(**f, key, snapshot, fill_cache)) return r;
+            if (Probe(**f, state, fill_cache)) return;
         }
-        return std::nullopt;
+    }
+
+    // Point lookup in the tables alone: nullopt = no entry for the key at or
+    // below the snapshot; otherwise the value (nullopt inside = deleted).
+    using LookupResult = std::optional<std::optional<std::string>>;
+    [[nodiscard]] LookupResult Get(std::string_view key, SequenceNumber snapshot, bool fill_cache = true) const {
+        LookupState state(key, snapshot);
+        Lookup(state, fill_cache);
+        if (!state.done()) return std::nullopt;
+        return state.Result();
     }
 
     // Level >= 1 only: the file whose range contains `key`, or nullptr.
@@ -231,11 +241,15 @@ public:
     }
 
 private:
-    static LookupResult Probe(const FileMeta& f, std::string_view key, SequenceNumber snapshot,
-                              bool fill_cache) {
-        auto r = f.table()->Get(key, snapshot, fill_cache);
-        if (!r.found) return std::nullopt;
-        if (r.is_deleted) return std::optional<std::string>{};
-        return std::optional<std::string>{std::move(r.value)};
+    static bool Probe(const FileMeta& f, LookupState& state, bool fill_cache) {
+        const std::shared_ptr<const sstable::Table> table = f.table();
+        if (const auto& tombstones = table->RangeTombstones()) {
+            state.AddCoveringTombstone(tombstones->MaxCoveringSeq(state.key(), state.snapshot()));
+        }
+        table->ForEachVersion(state.key(), state.snapshot(), fill_cache,
+                              [&](ValueType type, SequenceNumber seq, std::string_view value) {
+                                  return state.AddVersion(type, seq, value);
+                              });
+        return state.EndSource();
     }
 };
