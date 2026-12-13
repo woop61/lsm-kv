@@ -35,6 +35,7 @@ option(KVSTORE_INSTALL "Generate install rules and a CMake package" ON)
 # Core library. Consumers link kvstore::kvstore and include "engine/db.hpp".
 add_library(kvstore_core STATIC
         src/engine/db.cpp
+        src/engine/backup_engine.cpp
 )
 add_library(kvstore::kvstore ALIAS kvstore_core)
 set_target_properties(kvstore_core PROPERTIES OUTPUT_NAME kvstore EXPORT_NAME kvstore
@@ -133,6 +134,7 @@ if(KVSTORE_BUILD_TESTS)
             tests/test_delete_range.cpp
             tests/test_merge.cpp
             tests/test_rate_limiter.cpp
+            tests/test_checkpoint.cpp
     )
     target_link_libraries(unit_tests PRIVATE kvstore_core GTest::gtest_main)
     target_include_directories(unit_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests ${CMAKE_CURRENT_SOURCE_DIR}/tools

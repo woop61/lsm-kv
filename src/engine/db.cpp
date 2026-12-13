@@ -1,4 +1,5 @@
 #include "engine/db.hpp"
+#include "engine/file_util.hpp"
 #include "engine/posix_io.hpp"
 #include "table/compression.hpp"
 
@@ -108,6 +109,20 @@ std::string DescribeCurrentException() {
     }
 }
 
+std::string FormatBytes(uint64_t bytes) {
+    char buf[32];
+    if (bytes >= (uint64_t{1} << 30)) {
+        std::snprintf(buf, sizeof(buf), "%.2f GiB", static_cast<double>(bytes) / static_cast<double>(1 << 30));
+    } else if (bytes >= (uint64_t{1} << 20)) {
+        std::snprintf(buf, sizeof(buf), "%.2f MiB", static_cast<double>(bytes) / static_cast<double>(1 << 20));
+    } else if (bytes >= 1024) {
+        std::snprintf(buf, sizeof(buf), "%.2f KiB", static_cast<double>(bytes) / 1024.0);
+    } else {
+        std::snprintf(buf, sizeof(buf), "%llu B", static_cast<unsigned long long>(bytes));
+    }
+    return buf;
+}
+
 // A batch must fit in one WAL record (with room for the batch header).
 void CheckBatchSize(size_t encoded_size) {
     if (encoded_size > wal::kMaxPayloadSize - wal::kBatchHeaderSize) {
@@ -168,10 +183,7 @@ DB::~DB() {
     }
     wal_.reset();
     manifest_.reset();
-    if (lock_fd_ >= 0) {
-        ::flock(lock_fd_, LOCK_UN);
-        ::close(lock_fd_);
-    }
+    dir_lock_.reset();
 }
 
 std::unique_ptr<DB> DB::Open(const Options& options, const std::filesystem::path& dir) {
@@ -222,15 +234,10 @@ std::unique_ptr<DB> DB::Open(const Options& options, const std::filesystem::path
 
 void DB::LockDirectory() {
     const auto path = dir_ / kLockFileName;
-    lock_fd_ = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
-    if (lock_fd_ < 0) {
-        throw std::system_error(errno, std::generic_category(), "Failed to open lock file: " + path.string());
-    }
-    if (::flock(lock_fd_, LOCK_EX | LOCK_NB) < 0) {
-        const int err = errno;
-        ::close(lock_fd_);
-        lock_fd_ = -1;
-        throw std::system_error(err, std::generic_category(),
+    try {
+        dir_lock_ = std::make_unique<fileutil::FileLock>(path);
+    } catch (const fileutil::FileLockBusy& e) {
+        throw std::system_error(e.code(),
                                 "Database is already open by another process or DB instance: " + dir_.string());
     }
 }
@@ -509,6 +516,72 @@ void DB::DeleteObsoleteFiles() {
             std::error_code ec;
             std::filesystem::remove(path, ec);
         }
+    }
+}
+
+CheckpointInfo DB::CreateCheckpoint(const std::filesystem::path& target) {
+    if (std::filesystem::exists(target)) {
+        throw std::invalid_argument("checkpoint directory already exists: " + target.string());
+    }
+    std::filesystem::path tmp = target;
+    tmp += ".tmp";
+    std::filesystem::remove_all(tmp);
+    std::filesystem::create_directory(tmp);
+    try {
+        CheckpointInfo info;
+        manifest::VersionState state;
+        std::shared_ptr<const Version> pinned;  // keeps the tables on disk until linked
+        {
+            std::lock_guard writer(writer_mutex_);
+            std::lock_guard work(work_mutex_);
+            ThrowIfWriteFailedLocked();
+            if (wal_) {
+                try {
+                    wal_->Sync();
+                } catch (...) {
+                    MarkReadOnly("WAL sync failed: " + DescribeCurrentException());
+                    throw;
+                }
+            }
+            state = version_;
+            {
+                std::shared_lock lock(mutex_);
+                pinned = current_;
+                info.sequence = last_sequence_;
+            }
+            // Every WAL the manifest still needs (immutable memtables' and
+            // the active one). No writer and no flush can run: their sizes
+            // are final for this checkpoint.
+            for (const auto& [parsed, path] : ListDbFiles(dir_)) {
+                if (parsed.type != FileType::kLog || parsed.number < state.log_number) continue;
+                info.wal_bytes += fileutil::CopyFile(path, tmp / path.filename()).bytes;
+                ++info.wal_files;
+            }
+            const uint64_t manifest_number = next_file_number_++;
+            state.next_file_number = next_file_number_.load();
+            state.last_sequence = std::max(state.last_sequence, info.sequence);
+            {
+                manifest::Writer writer_file(manifest::ManifestFileName(tmp, manifest_number));
+                writer_file.AddRecord(state.Snapshot());
+            }
+            manifest::SetCurrentFile(tmp, manifest_number);
+        }
+        for (const auto& [number, table] : state.files) {
+            const auto from = sstable::TableFileName(dir_, number);
+            if (fileutil::LinkOrCopyFile(from, tmp / from.filename())) ++info.linked_table_files;
+            ++info.table_files;
+        }
+        fileutil::SyncDirectory(tmp);
+        io::Rename(tmp, target);
+        fileutil::SyncDirectory(target.parent_path().empty() ? std::filesystem::path(".") : target.parent_path());
+        Logf(log(), "Checkpoint %s: sequence %llu, %zu tables (%zu linked), %zu WALs (%s)", target.string().c_str(),
+             static_cast<unsigned long long>(info.sequence), info.table_files, info.linked_table_files,
+             info.wal_files, FormatBytes(info.wal_bytes).c_str());
+        return info;
+    } catch (...) {
+        std::error_code ec;
+        std::filesystem::remove_all(tmp, ec);
+        throw;
     }
 }
 
@@ -1436,19 +1509,6 @@ uint64_t DB::ManifestFileNumber() const {
 
 namespace {
 
-std::string FormatBytes(uint64_t bytes) {
-    char buf[32];
-    if (bytes >= (uint64_t{1} << 30)) {
-        std::snprintf(buf, sizeof(buf), "%.2f GiB", static_cast<double>(bytes) / static_cast<double>(1 << 30));
-    } else if (bytes >= (uint64_t{1} << 20)) {
-        std::snprintf(buf, sizeof(buf), "%.2f MiB", static_cast<double>(bytes) / static_cast<double>(1 << 20));
-    } else if (bytes >= 1024) {
-        std::snprintf(buf, sizeof(buf), "%.2f KiB", static_cast<double>(bytes) / 1024.0);
-    } else {
-        std::snprintf(buf, sizeof(buf), "%llu B", static_cast<unsigned long long>(bytes));
-    }
-    return buf;
-}
 
 std::string Printf(const char* format, ...) __attribute__((format(printf, 1, 2)));
 std::string Printf(const char* format, ...) {

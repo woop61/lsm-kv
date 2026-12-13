@@ -154,6 +154,8 @@ inline int Ftruncate(int fd, off_t size, const std::filesystem::path& path) {
     return ::ftruncate(fd, size);
 }
 
+inline int Close(int fd) noexcept { return fd >= 0 ? ::close(fd) : 0; }
+
 // Throws std::filesystem::filesystem_error (a std::system_error) on failure.
 inline void Rename(const std::filesystem::path& from, const std::filesystem::path& to) {
     if (const Fault f = CheckFault(Op::kRename, from)) {

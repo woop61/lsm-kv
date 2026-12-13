@@ -2,6 +2,7 @@
 
 #include "engine/compaction.hpp"
 #include "engine/compaction_filter.hpp"
+#include "engine/file_util.hpp"
 #include "engine/db_iterator.hpp"
 #include "engine/internal_key.hpp"
 #include "engine/logger.hpp"
@@ -200,6 +201,15 @@ struct CompactionStats {
     uint64_t entries_filtered = 0;  // values the compaction filter removed or changed
 };
 
+// What DB::CreateCheckpoint() wrote.
+struct CheckpointInfo {
+    SequenceNumber sequence = 0;  // every write up to this one is in the checkpoint
+    size_t table_files = 0;
+    size_t linked_table_files = 0;  // hard-linked; the rest were copied
+    size_t wal_files = 0;
+    uint64_t wal_bytes = 0;
+};
+
 // Thrown when writes are rejected because an earlier WAL write failed and
 // the log may now contain a partial record.
 class DbWriteError : public std::runtime_error {
@@ -313,6 +323,23 @@ public:
     // can see until the returned pointer (and all copies) are gone. Read
     // with ReadOptions{.snapshot = s->sequence()}.
     [[nodiscard]] std::shared_ptr<const Snapshot> GetSnapshot();
+
+    // Writes a consistent, openable copy of the database into `dir`, which
+    // must not exist yet (its parent must). The checkpoint holds every write
+    // acknowledged before the call; open it with DB::Open like any database.
+    //
+    // Tables are immutable, so they are hard-linked when `dir` is on the
+    // same filesystem (no extra space until the DB compacts them away) and
+    // copied otherwise. The live WALs are copied, and a fresh manifest is
+    // written that lists exactly the tables of the current version.
+    //
+    // Writers are blocked while the WALs are synced and copied (at most a
+    // few memtables' worth of data) and the manifest is written; the table
+    // links are made afterwards, with writes flowing. If a flush or
+    // compaction is running, the call first waits for it to finish.
+    // The checkpoint appears atomically: it is built in `dir`.tmp and
+    // renamed. Throws (leaving nothing behind) on failure.
+    CheckpointInfo CreateCheckpoint(const std::filesystem::path& dir);
 
     // Flushes the memtables, then compacts every table that overlaps the
     // user-key range [begin, end] (nullopt = unbounded) down level by level
@@ -463,7 +490,7 @@ private:
     // Open tables, at most max_open_files - 10 (see Options).
     const std::shared_ptr<TableCache> table_cache_;
     std::shared_ptr<Logger> logger_;  // set by Open() before anything else runs
-    int lock_fd_{-1};
+    std::unique_ptr<fileutil::FileLock> dir_lock_;  // LOCK, held while open
 
     // Lock order: writer_mutex_, then work_mutex_, then mutex_.
     //
