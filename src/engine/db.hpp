@@ -11,6 +11,7 @@
 #include "engine/wal_writer.hpp"
 #include "engine/write_batch.hpp"
 #include "table/format.hpp"
+#include "table/prefix_extractor.hpp"
 #include "table/table.hpp"
 
 #include <atomic>
@@ -58,6 +59,13 @@ struct Options {
     // LOG and files being written). At least 1 table always stays open.
     // Keep it below the process limit (ulimit -n).
     int max_open_files = 1000;
+    // Prefix bloom filters and prefix seeks (see table/prefix_extractor.hpp
+    // and ReadOptions::prefix_same_as_start). Copied into table_options
+    // unless that already has one. Tables written before an extractor was
+    // set (or with another one) keep working; they just can't be skipped
+    // by prefix.
+    std::shared_ptr<const sstable::PrefixExtractor> prefix_extractor;
+
     // Level sizes, L0 trigger and output file size for compaction.
     CompactionOptions compaction{};
     // Don't compact after flushes / on Open(). CompactRange() still works.
@@ -127,6 +135,13 @@ struct ReadOptions {
     // one-off bulk scans so they don't evict the blocks that hot reads use.
     // Blocks already cached are used either way.
     bool fill_cache = true;
+
+    // Iterators only, with Options::prefix_extractor set: a Seek (or
+    // SeekForPrev) to a key in the extractor's domain confines the iterator
+    // to keys with that key's prefix, and tables whose bloom filter lacks
+    // the prefix are skipped without reading them. SeekToFirst/SeekToLast
+    // iterate in total order as usual.
+    bool prefix_same_as_start = false;
 };
 
 // A consistent point-in-time view, see DB::GetSnapshot().

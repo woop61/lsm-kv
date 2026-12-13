@@ -24,10 +24,12 @@
 #include "engine/version.hpp"
 #include "table/format.hpp"
 #include "table/iterator.hpp"
+#include "table/prefix_extractor.hpp"
 
 #include <cstddef>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -73,9 +75,26 @@ private:
 class LevelIterator final : public sstable::InternalIterator {
 public:
     explicit LevelIterator(std::vector<FileRef> files, bool fill_cache = true)
-        : files_(std::move(files)), fill_cache_(fill_cache) {
-        largest_.reserve(files_.size());
-        for (const FileRef& f : files_) largest_.push_back(sstable::EncodeInternalKey(f->info.largest));
+        : all_files_(std::move(files)), fill_cache_(fill_cache) {
+        SetView(all_files_);
+    }
+
+    // Prefix mode: the level shrinks to the tables that overlap the keys
+    // with this prefix ([prefix, PrefixSuccessor(prefix))) and whose bloom
+    // filter may hold it.
+    void SetPrefix(const std::optional<std::string>& prefix) override {
+        if (!prefix) {
+            SetView(all_files_);
+            return;
+        }
+        const std::optional<std::string> end = sstable::PrefixSuccessor(*prefix);
+        std::vector<FileRef> view;
+        for (const FileRef& f : all_files_) {
+            if (f->EndsBefore(*prefix)) continue;
+            if (end && f->smallest_user_key() >= *end) break;
+            if (f->table()->PrefixMayMatch(*prefix)) view.push_back(f);
+        }
+        SetView(std::move(view));
     }
 
     [[nodiscard]] bool Valid() const override { return table_ && table_->Valid(); }
@@ -154,8 +173,18 @@ private:
         }
     }
 
-    std::vector<FileRef> files_;
-    std::vector<std::string> largest_;  // encoded largest key per table
+    void SetView(std::vector<FileRef> files) {
+        files_ = std::move(files);
+        largest_.clear();
+        largest_.reserve(files_.size());
+        for (const FileRef& f : files_) largest_.push_back(sstable::EncodeInternalKey(f->info.largest));
+        table_.reset();
+        index_ = files_.size();
+    }
+
+    std::vector<FileRef> all_files_;
+    std::vector<FileRef> files_;        // the tables in view (all, or the prefix's)
+    std::vector<std::string> largest_;  // encoded largest key per table in view
     bool fill_cache_;
     std::unique_ptr<sstable::TableIterator> table_;
     size_t index_ = 0;
@@ -180,12 +209,18 @@ private:
 // or std::system_error on a damaged or unreadable table.
 class DBIterator {
 public:
+    // `prefix_extractor` with `prefix_same_as_start`: prefix mode, see Seek().
     DBIterator(std::unique_ptr<sstable::InternalIterator> iter, SequenceNumber sequence,
-               std::optional<std::string> lower_bound, std::optional<std::string> upper_bound)
+               std::optional<std::string> lower_bound, std::optional<std::string> upper_bound,
+               std::shared_ptr<const sstable::PrefixExtractor> prefix_extractor = nullptr,
+               bool prefix_same_as_start = false)
         : iter_(std::move(iter)),
           sequence_(sequence),
           lower_(std::move(lower_bound)),
-          upper_(std::move(upper_bound)) {}
+          upper_(std::move(upper_bound)),
+          prefix_extractor_(prefix_same_as_start ? std::move(prefix_extractor) : nullptr),
+          lo_(lower_),
+          hi_(upper_) {}
 
     // Keeps `version` alive as long as the iterator: its table files are not
     // deleted (and can be reopened by the table cache) while it is in use.
@@ -207,57 +242,66 @@ public:
     // The sequence number the iterator reads at.
     [[nodiscard]] SequenceNumber sequence() const noexcept { return sequence_; }
 
+    // The prefix the iterator is confined to (prefix mode, after a Seek or
+    // SeekForPrev to a key in the extractor's domain).
+    [[nodiscard]] const std::optional<std::string>& prefix() const noexcept { return prefix_; }
+
+    // Total order: SeekToFirst and SeekToLast leave prefix mode.
     void SeekToFirst() {
-        if (lower_) {
-            Seek(*lower_);
-            return;
-        }
+        SetPrefix(std::nullopt);
         direction_ = kForward;
         ClearSaved();
-        iter_->SeekToFirst();
+        if (lo_) {
+            iter_->Seek(sstable::EncodeInternalKey(*lo_, sequence_, ValueType::kTypeValue));
+        } else {
+            iter_->SeekToFirst();
+        }
         FindNextUserEntry(false);
     }
 
     void SeekToLast() {
-        direction_ = kReverse;
-        ClearSaved();
-        if (upper_) {
-            // The first internal key of `upper` sorts before every version of
-            // it; the entry before that is the last one below the bound.
-            iter_->Seek(sstable::EncodeInternalKey(*upper_, kMaxSequenceNumber, ValueType::kTypeValue));
-            if (iter_->Valid()) {
-                iter_->Prev();
-            } else {
-                iter_->SeekToLast();
-            }
-        } else {
-            iter_->SeekToLast();
-        }
-        FindPrevUserEntry();
+        SetPrefix(std::nullopt);
+        PositionAtLast();
     }
 
     // First key >= target (and within bounds).
+    //
+    // Prefix mode (ReadOptions::prefix_same_as_start): if `target` is in the
+    // extractor's domain, the iterator then only shows keys with target's
+    // prefix, in both directions, and stops at the end of the prefix. Tables
+    // whose bloom filter says they lack the prefix are not read at all.
     void Seek(std::string_view target) {
+        SetPrefixFor(target);
         direction_ = kForward;
         ClearSaved();
-        if (lower_ && target < *lower_) target = *lower_;
+        if (lo_ && target < *lo_) target = *lo_;
         // Versions newer than the snapshot sort first; skip them right away.
         iter_->Seek(sstable::EncodeInternalKey(target, sequence_, ValueType::kTypeValue));
         FindNextUserEntry(false);
     }
 
-    // Last key <= target (and within bounds).
+    // Last key <= target (and within bounds). Prefix mode as for Seek().
     void SeekForPrev(std::string_view target) {
-        if (upper_ && target >= *upper_) {
-            SeekToLast();
+        SetPrefixFor(target);
+        if (hi_ && target >= *hi_) {
+            PositionAtLast();
             return;
         }
-        Seek(target);
-        if (!Valid()) {
-            SeekToLast();
-        } else if (key() != target) {
-            Prev();
+        direction_ = kReverse;
+        ClearSaved();
+        if (lo_ && target < *lo_) {
+            Invalidate();
+            return;
         }
+        // (target, 0, deletion) sorts after every version of target: step
+        // back from the first entry after it.
+        iter_->Seek(sstable::EncodeInternalKey(target, 0, ValueType::kTypeDeletion));
+        if (iter_->Valid()) {
+            iter_->Prev();
+        } else {
+            iter_->SeekToLast();
+        }
+        FindPrevUserEntry();
     }
 
     void Next() {
@@ -304,6 +348,51 @@ public:
 private:
     enum Direction { kForward, kReverse };
 
+    // Last visible key below hi_.
+    void PositionAtLast() {
+        direction_ = kReverse;
+        ClearSaved();
+        if (hi_) {
+            // The first internal key of `hi_` sorts before every version of
+            // it; the entry before that is the last one below the bound.
+            iter_->Seek(sstable::EncodeInternalKey(*hi_, kMaxSequenceNumber, ValueType::kTypeRangeDeletion));
+            if (iter_->Valid()) {
+                iter_->Prev();
+            } else {
+                iter_->SeekToLast();
+            }
+        } else {
+            iter_->SeekToLast();
+        }
+        FindPrevUserEntry();
+    }
+
+    void SetPrefixFor(std::string_view target) {
+        if (!prefix_extractor_ || !prefix_extractor_->InDomain(target)) {
+            SetPrefix(std::nullopt);
+            return;
+        }
+        const std::string_view prefix = prefix_extractor_->Transform(target);
+        if (!target.starts_with(prefix)) {
+            throw std::logic_error("PrefixExtractor::Transform must return leading bytes of the key");
+        }
+        if (!prefix_ || *prefix_ != prefix) SetPrefix(std::string(prefix));
+    }
+
+    // Enters (or, with nullopt, leaves) prefix mode: the effective bounds
+    // become the user's bounds intersected with the prefix's key range.
+    void SetPrefix(std::optional<std::string> prefix) {
+        if (!prefix && !prefix_) return;
+        prefix_ = std::move(prefix);
+        lo_ = lower_;
+        hi_ = upper_;
+        if (prefix_) {
+            if (!lo_ || *lo_ < *prefix_) lo_ = *prefix_;
+            if (auto end = sstable::PrefixSuccessor(*prefix_); end && (!hi_ || *end < *hi_)) hi_ = std::move(end);
+        }
+        iter_->SetPrefix(prefix_);
+    }
+
     void ClearSaved() {
         saved_key_.clear();
         saved_value_.clear();
@@ -320,7 +409,7 @@ private:
     void FindNextUserEntry(bool skipping) {
         for (; iter_->Valid(); iter_->Next()) {
             const sstable::ParsedInternalKey e = sstable::ParseInternalKey(iter_->key());
-            if (upper_ && e.user_key >= *upper_) break;
+            if (hi_ && e.user_key >= *hi_) break;
             if (e.sequence > sequence_) continue;  // newer than our snapshot
             if (skipping && e.user_key <= skip_key_) continue;  // older version of a handled key
             if (e.type == ValueType::kTypeDeletion) {
@@ -344,7 +433,7 @@ private:
         ValueType value_type = ValueType::kTypeDeletion;
         while (iter_->Valid()) {
             const sstable::ParsedInternalKey e = sstable::ParseInternalKey(iter_->key());
-            if (lower_ && e.user_key < *lower_) break;
+            if (lo_ && e.user_key < *lo_) break;
             if (e.sequence <= sequence_) {
                 if (value_type != ValueType::kTypeDeletion && e.user_key < saved_key_) {
                     break;  // saved_key_ holds a live value; e belongs to an earlier key
@@ -370,8 +459,12 @@ private:
     std::shared_ptr<const Version> version_;  // declared first: destroyed after iter_
     std::unique_ptr<sstable::InternalIterator> iter_;
     const SequenceNumber sequence_;
-    const std::optional<std::string> lower_;
+    const std::optional<std::string> lower_;  // the user's bounds
     const std::optional<std::string> upper_;
+    const std::shared_ptr<const sstable::PrefixExtractor> prefix_extractor_;  // null unless prefix mode
+    std::optional<std::string> prefix_;  // current prefix (prefix mode)
+    std::optional<std::string> lo_;      // effective bounds: user's, narrowed to prefix_
+    std::optional<std::string> hi_;
 
     Direction direction_ = kForward;
     bool valid_ = false;
@@ -386,7 +479,9 @@ inline std::unique_ptr<DBIterator> NewDBIterator(const std::vector<std::shared_p
                                                  const std::shared_ptr<const Version>& version,
                                                  SequenceNumber sequence, std::optional<std::string> lower_bound,
                                                  std::optional<std::string> upper_bound,
-                                                 bool fill_cache = true) {
+                                                 bool fill_cache = true,
+                                                 std::shared_ptr<const sstable::PrefixExtractor> prefix_extractor = nullptr,
+                                                 bool prefix_same_as_start = false) {
     std::vector<std::unique_ptr<sstable::InternalIterator>> children;
     for (const auto& mem : memtables) children.push_back(std::make_unique<MemTableIterator>(mem));
 
@@ -407,7 +502,8 @@ inline std::unique_ptr<DBIterator> NewDBIterator(const std::vector<std::shared_p
         if (!files.empty()) children.push_back(std::make_unique<LevelIterator>(std::move(files), fill_cache));
     }
     auto it = std::make_unique<DBIterator>(std::make_unique<sstable::MergingIterator>(std::move(children)), sequence,
-                                           std::move(lower_bound), std::move(upper_bound));
+                                           std::move(lower_bound), std::move(upper_bound),
+                                           std::move(prefix_extractor), prefix_same_as_start);
     it->PinVersion(version);
     return it;
 }

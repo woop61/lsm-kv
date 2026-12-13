@@ -19,6 +19,11 @@
 //                    length-prefixed largest internal key
 //   kDeletedFile     varint64 number            (removed by a compaction)
 //   kNewFileAtLevel  varint32 level, then the kNewFile fields
+//   kNewFileWithRangeDeletions
+//                    varint32 level (0 allowed), the kNewFile fields, then
+//                    varint64 num_range_deletions. Only written for tables
+//                    that have range tombstones, so a database that never
+//                    used DeleteRange stays readable by older binaries.
 //
 // Level-0 files are written with kNewFile, so a database that never
 // compacted stays readable by binaries that predate levels; files in deeper
@@ -55,10 +60,13 @@ struct TableFileInfo {
     InternalKey smallest;
     InternalKey largest;
     int level = 0;  // LSM level, 0 .. kNumLevels - 1
+    // Range tombstones in the table. Readers only open tables with some to
+    // collect them (iterators), so the manifest remembers the count.
+    uint64_t num_range_deletions = 0;
 
     static TableFileInfo FromMeta(const sstable::FileMetaData& meta, int level = 0) {
-        return TableFileInfo{meta.number, meta.file_size, meta.num_entries,
-                             meta.max_sequence, meta.smallest, meta.largest, level};
+        return TableFileInfo{meta.number,   meta.file_size, meta.num_entries, meta.max_sequence,
+                             meta.smallest, meta.largest,   level,            meta.num_range_deletions};
     }
 
     bool operator==(const TableFileInfo&) const = default;
@@ -73,6 +81,7 @@ public:
         kNewFile = 4,
         kDeletedFile = 5,
         kNewFileAtLevel = 6,
+        kNewFileWithRangeDeletions = 7,
     };
 
     // Levels a table may live in. Kept here because the manifest validates it.
@@ -106,7 +115,10 @@ public:
             coding::PutVarint64(out, number);
         }
         for (const auto& f : new_files) {
-            if (f.level == 0) {
+            if (f.num_range_deletions > 0) {
+                coding::PutVarint32(out, kNewFileWithRangeDeletions);
+                coding::PutVarint32(out, static_cast<uint32_t>(f.level));
+            } else if (f.level == 0) {
                 coding::PutVarint32(out, kNewFile);
             } else {
                 coding::PutVarint32(out, kNewFileAtLevel);
@@ -118,6 +130,7 @@ public:
             coding::PutVarint64(out, f.max_sequence);
             coding::PutLengthPrefixed(out, sstable::EncodeInternalKey(f.smallest));
             coding::PutLengthPrefixed(out, sstable::EncodeInternalKey(f.largest));
+            if (f.num_range_deletions > 0) coding::PutVarint64(out, f.num_range_deletions);
         }
         return out;
     }
@@ -159,11 +172,13 @@ public:
                     edit.last_sequence = varint("last sequence");
                     break;
                 case kNewFile:
-                case kNewFileAtLevel: {
+                case kNewFileAtLevel:
+                case kNewFileWithRangeDeletions: {
                     TableFileInfo f;
-                    if (*tag == kNewFileAtLevel) {
+                    if (*tag != kNewFile) {
                         auto level = coding::GetVarint32(input);
-                        if (!level || *level == 0 || *level >= static_cast<uint32_t>(kNumLevels)) {
+                        const bool zero_ok = *tag == kNewFileWithRangeDeletions;
+                        if (!level || (*level == 0 && !zero_ok) || *level >= static_cast<uint32_t>(kNumLevels)) {
                             fail("level");
                         }
                         f.level = static_cast<int>(*level);
@@ -174,6 +189,10 @@ public:
                     f.max_sequence = varint("max sequence");
                     f.smallest = internal_key("smallest key");
                     f.largest = internal_key("largest key");
+                    if (*tag == kNewFileWithRangeDeletions) {
+                        f.num_range_deletions = varint("range deletion count");
+                        if (f.num_range_deletions == 0) fail("range deletion count");
+                    }
                     edit.new_files.push_back(std::move(f));
                     break;
                 }

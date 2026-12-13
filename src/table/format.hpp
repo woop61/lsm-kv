@@ -2,20 +2,29 @@
 
 // On-disk SSTable format.
 //
+// Format version 2 (written by this code):
+//
 //   [data block 0][trailer]
 //   ...
 //   [data block N-1][trailer]
-//   [filter block][trailer]        bloom filter over all user keys
 //   [index block][trailer]         last internal key of each data block -> BlockHandle
+//   [filter block][trailer]        bloom filter over user keys and/or key prefixes
+//   [range deletion block][trailer] range tombstones (only if the table has any)
+//   [properties block][trailer]    name -> value pairs (see table/meta_block.hpp)
+//   [metaindex block][trailer]     block name -> BlockHandle of the blocks above
 //   [footer]                       fixed kEncodedLength bytes
+//
+// Version 1 (still readable) had only [data][filter][index][footer], and
+// its footer's first handle pointed at the filter instead of the metaindex.
 //
 // Block trailer: 1 byte compression type (0 = none, 1 = snappy, 2 = zstd)
 // + fixed32 CRC32 of (stored block contents || type byte). The checksum
 // covers the bytes as stored, so corruption is caught before decompression.
 // Only data blocks are ever compressed; the filter and index are not.
 //
-// Footer: filter BlockHandle, index BlockHandle (varints, zero-padded to
-// 2 * BlockHandle::kMaxEncodedLength), fixed32 format version, fixed64 magic.
+// Footer: meta BlockHandle (v2: metaindex, v1: filter), index BlockHandle
+// (varints, zero-padded to 2 * BlockHandle::kMaxEncodedLength), fixed32
+// format version, fixed64 magic.
 //
 // Keys stored in data blocks are encoded internal keys:
 //   user_key || fixed64((sequence << 8) | type)
@@ -41,7 +50,9 @@ public:
 
 enum class CompressionType : uint8_t { kNone = 0, kSnappy = 1, kZstd = 2 };
 
-class BlockCache;  // table/block_cache.hpp
+class BlockCache;       // table/block_cache.hpp
+class PrefixExtractor;  // table/prefix_extractor.hpp
+class RateLimiter;      // table/rate_limiter.hpp
 
 struct Options {
     // Target uncompressed size of a data block.
@@ -63,6 +74,16 @@ struct Options {
     int zstd_level = 3;
     // Shared cache of uncompressed data blocks; null disables caching.
     std::shared_ptr<BlockCache> block_cache;
+    // When set, the bloom filter also holds the prefix of every key in the
+    // extractor's domain, so prefix seeks (ReadOptions::prefix_same_as_start)
+    // can skip tables that don't have the prefix. Tables remember the
+    // extractor's Name(); a table written with another extractor (or none)
+    // is never skipped by prefix.
+    std::shared_ptr<const PrefixExtractor> prefix_extractor;
+    // Put whole keys in the bloom filter (point lookups use it). Turning it
+    // off with a prefix extractor makes the filter smaller; point lookups
+    // then check the key's prefix instead.
+    bool whole_key_filtering = true;
 
 #ifdef KVSTORE_HAVE_SNAPPY
     static constexpr CompressionType kDefaultCompression = CompressionType::kSnappy;
@@ -115,7 +136,7 @@ inline ParsedInternalKey ParseInternalKey(std::string_view encoded) {
     const size_t n = encoded.size() - kInternalKeyTrailerSize;
     const uint64_t packed = coding::DecodeFixed64(encoded.data() + n);
     const auto raw_type = static_cast<uint8_t>(packed & 0xFF);
-    if (raw_type > static_cast<uint8_t>(ValueType::kTypeValue)) {
+    if (!IsKnownValueType(raw_type)) {
         throw CorruptionError("unknown value type in internal key");
     }
     return ParsedInternalKey{encoded.substr(0, n), packed >> 8, static_cast<ValueType>(raw_type)};
@@ -177,20 +198,22 @@ struct BlockHandle {
 inline constexpr size_t kBlockTrailerSize = 1 + 4;  // type + crc32
 
 inline constexpr uint64_t kTableMagicNumber = 0x4c534d4b56535354ULL;  // "LSMKVSST"
-inline constexpr uint32_t kFormatVersion = 1;
+inline constexpr uint32_t kFormatVersionLegacy = 1;  // [data][filter][index]
+inline constexpr uint32_t kFormatVersion = 2;        // metaindex, see above
 
 struct Footer {
     static constexpr size_t kEncodedLength = 2 * BlockHandle::kMaxEncodedLength + 4 + 8;
 
-    BlockHandle filter_handle;
+    uint32_t version = kFormatVersion;
+    BlockHandle meta_handle;  // v2: metaindex block; v1: filter block (size 0 = none)
     BlockHandle index_handle;
 
     void EncodeTo(std::string& dst) const {
         const size_t start = dst.size();
-        filter_handle.EncodeTo(dst);
+        meta_handle.EncodeTo(dst);
         index_handle.EncodeTo(dst);
         dst.resize(start + 2 * BlockHandle::kMaxEncodedLength, '\0');
-        coding::PutFixed32(dst, kFormatVersion);
+        coding::PutFixed32(dst, version);
         coding::PutFixed64(dst, kTableMagicNumber);
     }
 
@@ -202,12 +225,14 @@ struct Footer {
         if (coding::DecodeFixed64(tail + 4) != kTableMagicNumber) {
             throw CorruptionError("not an sstable (bad magic number)");
         }
-        if (coding::DecodeFixed32(tail) != kFormatVersion) {
+        const uint32_t version = coding::DecodeFixed32(tail);
+        if (version != kFormatVersion && version != kFormatVersionLegacy) {
             throw CorruptionError("unsupported sstable format version");
         }
         std::string_view handles = input.substr(0, 2 * BlockHandle::kMaxEncodedLength);
         Footer footer;
-        footer.filter_handle = BlockHandle::DecodeFrom(handles);
+        footer.version = version;
+        footer.meta_handle = BlockHandle::DecodeFrom(handles);
         footer.index_handle = BlockHandle::DecodeFrom(handles);
         return footer;
     }

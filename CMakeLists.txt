@@ -129,6 +129,7 @@ if(KVSTORE_BUILD_TESTS)
             tests/test_disk_errors.cpp
             tests/test_fuzz_regression.cpp
             tests/test_observability.cpp
+            tests/test_prefix_bloom.cpp
     )
     target_link_libraries(unit_tests PRIVATE kvstore_core GTest::gtest_main)
     target_include_directories(unit_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests ${CMAKE_CURRENT_SOURCE_DIR}/tools

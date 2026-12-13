@@ -9,6 +9,9 @@
 #include "table/compression.hpp"
 #include "table/file.hpp"
 #include "table/format.hpp"
+#include "table/meta_block.hpp"
+#include "table/prefix_extractor.hpp"
+#include "table/range_del.hpp"
 #include "engine/crc32.hpp"
 
 #include <cstdint>
@@ -64,9 +67,19 @@ public:
 
         if (options_.bloom_bits_per_key > 0) {
             const std::string_view user_key = ExtractUserKey(internal_key);
-            // Consecutive versions of one user key share a single filter entry.
-            if (filter_keys_.empty() || filter_keys_.back() != user_key) {
+            // Consecutive versions of one user key share a single filter
+            // entry, and consecutive keys with one prefix share the prefix's.
+            if (options_.whole_key_filtering && (num_entries_ == 0 || ExtractUserKey(last_key_) != user_key)) {
                 filter_keys_.emplace_back(user_key);
+            }
+            const PrefixExtractor* extractor = options_.prefix_extractor.get();
+            if (extractor != nullptr && extractor->InDomain(user_key)) {
+                const std::string_view prefix = extractor->Transform(user_key);
+                if (!has_last_prefix_ || prefix != last_prefix_) {
+                    filter_keys_.emplace_back(prefix);
+                    last_prefix_.assign(prefix);
+                    has_last_prefix_ = true;
+                }
             }
         }
 
@@ -83,6 +96,13 @@ public:
         Add(EncodeInternalKey(key), value);
     }
 
+    // Range tombstones to store in the table's range deletion block
+    // (replaces any set before). May be called any time before Finish().
+    void SetRangeTombstones(FragmentedRangeTombstones tombstones) {
+        EnsureOpen();
+        range_tombstones_ = std::move(tombstones);
+    }
+
     // Writes the remaining blocks and the footer, syncs (if configured) and
     // closes the file. Returns the final file size.
     uint64_t Finish() {
@@ -90,18 +110,40 @@ public:
         FlushDataBlock();
 
         Footer footer;
+        MetaMap metaindex;
+        MetaMap properties;
+        auto add_meta = [&](std::string_view name, const BlockHandle& handle) {
+            std::string encoded;
+            handle.EncodeTo(encoded);
+            metaindex.emplace(std::string(name), std::move(encoded));
+        };
 
-        // Filter block.
-        if (options_.bloom_bits_per_key > 0) {
+        // Index block first, right after the data: a reader that only wants
+        // the data needs nothing past it.
+        footer.index_handle = WriteRawBlock(index_block_.Finish());
+
+        // Filter block (only if it has something in it).
+        if (options_.bloom_bits_per_key > 0 && !filter_keys_.empty()) {
             std::string filter;
             filter_policy_.CreateFilter(filter_keys_, filter);
-            footer.filter_handle = WriteRawBlock(filter);
+            add_meta(kFilterBlockName, WriteRawBlock(filter));
             filter_keys_.clear();
             filter_keys_.shrink_to_fit();
+            properties.emplace(std::string(kPropWholeKeyFiltering), options_.whole_key_filtering ? "1" : "0");
+            if (options_.prefix_extractor) {
+                properties.emplace(std::string(kPropPrefixExtractor), options_.prefix_extractor->Name());
+            }
         }
 
-        // Index block.
-        footer.index_handle = WriteRawBlock(index_block_.Finish());
+        if (!range_tombstones_.empty()) {
+            add_meta(kRangeDelBlockName, WriteRawBlock(range_tombstones_.Encode()));
+            properties.emplace(std::string(kPropNumRangeDeletions),
+                               std::to_string(range_tombstones_.NumTombstones()));
+        }
+
+        properties.emplace(std::string(kPropNumEntries), std::to_string(num_entries_));
+        add_meta(kPropertiesBlockName, WriteRawBlock(EncodeMetaBlock(properties)));
+        footer.meta_handle = WriteRawBlock(EncodeMetaBlock(metaindex));
 
         std::string footer_encoding;
         footer.EncodeTo(footer_encoding);
@@ -186,6 +228,9 @@ private:
     BlockBuilder index_block_;
     bloom::BloomFilterPolicy filter_policy_;
     std::vector<std::string> filter_keys_;
+    std::string last_prefix_;
+    bool has_last_prefix_ = false;
+    FragmentedRangeTombstones range_tombstones_;
     std::string compressed_;
     uint64_t compressed_blocks_ = 0;
 

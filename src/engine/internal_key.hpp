@@ -8,8 +8,25 @@
 
 enum class ValueType : uint8_t {
     kTypeDeletion = 0x00,
-    kTypeValue = 0x01
+    kTypeValue = 0x01,
+    // A merge operand (DB::Merge): combined with older versions of the key
+    // by the MergeOperator on read and during compaction.
+    kTypeMerge = 0x02,
+    // A range tombstone [key, value) (DB::DeleteRange). Lives in WAL batches,
+    // the memtable's range tombstone list and a table's range deletion
+    // block, never among a table's point entries. Also used, with
+    // kMaxSequenceNumber, for the "largest key" of a table whose range
+    // tombstones end at that (exclusive) user key: see version.hpp.
+    kTypeRangeDeletion = 0x0F,
 };
+
+// Types a write batch / WAL record may carry.
+inline bool IsKnownValueType(uint8_t raw) {
+    return raw == static_cast<uint8_t>(ValueType::kTypeDeletion) ||
+           raw == static_cast<uint8_t>(ValueType::kTypeValue) ||
+           raw == static_cast<uint8_t>(ValueType::kTypeMerge) ||
+           raw == static_cast<uint8_t>(ValueType::kTypeRangeDeletion);
+}
 
 using SequenceNumber = uint64_t;
 

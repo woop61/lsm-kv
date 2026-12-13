@@ -89,6 +89,14 @@ struct FileMeta {
 
     [[nodiscard]] std::string_view smallest_user_key() const { return info.smallest.user_key(); }
     [[nodiscard]] std::string_view largest_user_key() const { return info.largest.user_key(); }
+    // The table's largest key is a range tombstone's exclusive end: the
+    // table covers keys < largest_user_key(), not that key itself.
+    [[nodiscard]] bool largest_is_exclusive() const { return sstable::IsRangeTombstoneSentinel(info.largest); }
+    // Whether no key of the table is >= `key` (the table lies before it).
+    [[nodiscard]] bool EndsBefore(std::string_view key) const {
+        const std::string_view largest = largest_user_key();
+        return largest < key || (largest == key && largest_is_exclusive());
+    }
 };
 using FileRef = std::shared_ptr<const FileMeta>;
 
@@ -128,7 +136,7 @@ public:
     [[nodiscard]] const FileRef* FindFile(int level, std::string_view key) const {
         const auto& files = levels[static_cast<size_t>(level)];
         auto it = std::lower_bound(files.begin(), files.end(), key,
-                                   [](const FileRef& f, std::string_view k) { return f->largest_user_key() < k; });
+                                   [](const FileRef& f, std::string_view k) { return f->EndsBefore(k); });
         if (it == files.end() || key < (*it)->smallest_user_key()) return nullptr;
         return &*it;
     }
@@ -140,6 +148,17 @@ public:
             if (RangeOverlaps(f->smallest_user_key(), f->largest_user_key(), begin, end)) out.push_back(f);
         }
         return out;
+    }
+
+    // True if some file in a level deeper than `level` overlaps the user-key
+    // range [begin, end) (end exclusive).
+    [[nodiscard]] bool RangeMayExistBelow(int level, std::string_view begin, std::string_view end) const {
+        for (int l = level + 1; l < kNumLevels; ++l) {
+            for (const FileRef& f : levels[static_cast<size_t>(l)]) {
+                if (!f->EndsBefore(begin) && f->smallest_user_key() < end) return true;
+            }
+        }
+        return false;
     }
 
     // True if some file in a level deeper than `level` may hold `key`.
@@ -199,7 +218,10 @@ public:
                 return a->smallest_user_key() < b->smallest_user_key();
             });
             for (size_t i = 1; i < files.size(); ++i) {
-                if (files[i - 1]->largest_user_key() >= files[i]->smallest_user_key()) {
+                // Disjoint: the previous table ends before this one starts
+                // (it may end exactly at its first key if that end is a
+                // range tombstone's exclusive end).
+                if (!files[i - 1]->EndsBefore(files[i]->smallest_user_key())) {
                     throw ManifestCorruptionError("tables " + std::to_string(files[i - 1]->info.number) + " and " +
                                                   std::to_string(files[i]->info.number) + " overlap in level " +
                                                   std::to_string(level));

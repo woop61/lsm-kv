@@ -34,7 +34,22 @@ struct FileMetaData {
     InternalKey smallest;  // smallest internal key in the table
     InternalKey largest;   // largest internal key in the table
     SequenceNumber max_sequence = 0;
+    uint64_t num_range_deletions = 0;  // range tombstones (fragment x seq pairs)
 };
+
+// The key range of a table covers its range tombstones too: smallest is at
+// most the first tombstone's begin, and largest at least the "sentinel"
+// (end, kMaxSequenceNumber, kTypeRangeDeletion) of the last one. The
+// sentinel sorts before every real version of `end`, so the range covers
+// exactly the keys the tombstone covers (its end is exclusive), and the next
+// table in a level may start at `end`. See Version::FindFile.
+inline InternalKey RangeTombstoneSentinel(std::string_view end) {
+    return InternalKey(end, kMaxSequenceNumber, ValueType::kTypeRangeDeletion);
+}
+
+inline bool IsRangeTombstoneSentinel(const InternalKey& key) {
+    return key.type() == ValueType::kTypeRangeDeletion && key.sequence_number() == kMaxSequenceNumber;
+}
 
 // "<dir>/000042.sst"
 inline std::filesystem::path TableFileName(const std::filesystem::path& dir, uint64_t number) {
@@ -84,6 +99,16 @@ public:
         meta_.max_sequence = std::max(meta_.max_sequence, parsed.sequence);
     }
 
+    // Range tombstones for the table's range deletion block (replaces any
+    // set before). They widen the table's key range, see above.
+    void SetRangeTombstones(FragmentedRangeTombstones tombstones) {
+        range_tombstones_ = tombstones;  // kept for Finish()
+        builder_.SetRangeTombstones(std::move(tombstones));
+    }
+
+    // Whether Finish() would write a table with anything in it.
+    [[nodiscard]] bool HasData() const noexcept { return builder_.NumEntries() > 0 || !range_tombstones_.empty(); }
+
     [[nodiscard]] uint64_t NumEntries() const noexcept { return builder_.NumEntries(); }
     // Bytes written so far: an estimate of the final size, used to cut
     // compaction output into files of a target size.
@@ -91,6 +116,16 @@ public:
 
     FileMetaData Finish() {
         meta_.num_entries = builder_.NumEntries();
+        if (!range_tombstones_.empty()) {
+            const auto& fragments = range_tombstones_.fragments();
+            const InternalKey first(fragments.front().begin, fragments.front().seqs.front(),
+                                    ValueType::kTypeRangeDeletion);
+            const InternalKey sentinel = RangeTombstoneSentinel(fragments.back().end);
+            if (meta_.num_entries == 0 || first < meta_.smallest) meta_.smallest = first;
+            if (meta_.num_entries == 0 || meta_.largest < sentinel) meta_.largest = sentinel;
+            for (const auto& f : fragments) meta_.max_sequence = std::max(meta_.max_sequence, f.seqs.front());
+            meta_.num_range_deletions = range_tombstones_.NumTombstones();
+        }
         meta_.file_size = builder_.Finish();
         finished_ = true;
         try {
@@ -113,6 +148,7 @@ private:
     std::filesystem::path tmp_path_;
     Options options_;
     TableBuilder builder_;
+    FragmentedRangeTombstones range_tombstones_;
     FileMetaData meta_;
     bool finished_ = false;
 };

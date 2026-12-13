@@ -143,6 +143,9 @@ Options WithBlockCache(Options options) {
     if (!options.table_options.block_cache && options.block_cache_size > 0) {
         options.table_options.block_cache = std::make_shared<sstable::BlockCache>(options.block_cache_size);
     }
+    if (!options.table_options.prefix_extractor) {
+        options.table_options.prefix_extractor = options.prefix_extractor;
+    }
     return options;
 }
 
@@ -1095,7 +1098,8 @@ std::unique_ptr<DBIterator> DB::NewIterator(const ReadOptions& options) const {
         for (auto it = imm_.rbegin(); it != imm_.rend(); ++it) memtables.push_back(it->mem);
         version = current_;
     }
-    return NewDBIterator(memtables, version, snapshot, options.lower_bound, options.upper_bound, options.fill_cache);
+    return NewDBIterator(memtables, version, snapshot, options.lower_bound, options.upper_bound, options.fill_cache,
+                         options_.table_options.prefix_extractor, options.prefix_same_as_start);
 }
 
 SequenceNumber DB::LastSequence() const {

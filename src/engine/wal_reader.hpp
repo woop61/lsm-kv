@@ -171,7 +171,7 @@ private:
         const auto raw_type = static_cast<uint8_t>(*p++);
         if (raw_type != static_cast<uint8_t>(ValueType::kTypeValue) &&
             raw_type != static_cast<uint8_t>(ValueType::kTypeDeletion)) {
-            return false;
+            return false;  // single-entry records predate merges and range deletes
         }
 
         const SequenceNumber seq = coding::DecodeFixed64(p);
@@ -217,10 +217,7 @@ private:
         for (uint32_t i = 0; i < count; ++i) {
             if (end - p < 9) return false;
             const auto raw_type = static_cast<uint8_t>(*p++);
-            if (raw_type != static_cast<uint8_t>(ValueType::kTypeValue) &&
-                raw_type != static_cast<uint8_t>(ValueType::kTypeDeletion)) {
-                return false;
-            }
+            if (!IsKnownValueType(raw_type)) return false;
             const uint32_t key_len = coding::DecodeFixed32(p);
             p += 4;
             if (static_cast<size_t>(end - p) < static_cast<size_t>(key_len) + 4) return false;
