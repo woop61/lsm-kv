@@ -138,6 +138,7 @@ public:
     [[nodiscard]] LookupResult Get(std::string_view key, SequenceNumber snapshot, bool fill_cache = true) const {
         LookupState state(key, snapshot);
         Lookup(state, fill_cache);
+        state.Finalize();
         if (!state.done()) return std::nullopt;
         return state.Result();
     }

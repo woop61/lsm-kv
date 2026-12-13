@@ -133,6 +133,9 @@ Options WithBlockCache(Options options) {
     if (!options.table_options.prefix_extractor) {
         options.table_options.prefix_extractor = options.prefix_extractor;
     }
+    // Flushes use table_options: the limiter only belongs to compaction.
+    if (!options.rate_limiter) options.rate_limiter = options.table_options.rate_limiter;
+    options.table_options.rate_limiter.reset();
     return options;
 }
 
@@ -1048,6 +1051,14 @@ void DB::Delete(const WriteOptions& options, std::string_view key) {
     Write(options, batch);
 }
 
+void DB::Merge(const WriteOptions& options, std::string_view key, std::string_view operand) {
+    if (!options_.merge_operator) throw std::logic_error("DB::Merge needs Options::merge_operator");
+    CheckSizes(key, operand);
+    WriteBatch batch;
+    batch.Merge(key, operand);
+    Write(options, batch);
+}
+
 void DB::DeleteRange(const WriteOptions& options, std::string_view begin, std::string_view end) {
     CheckSizes(begin, end);
     if (begin > end) throw std::invalid_argument("DeleteRange: begin > end");
@@ -1071,8 +1082,8 @@ DB::ReadView DB::GetReadView(const ReadOptions& options) const {
     return view;
 }
 
-std::optional<std::string> DB::LookupKey(const ReadView& view, std::string_view key, bool fill_cache) {
-    LookupState state(key, view.snapshot);
+std::optional<std::string> DB::LookupKey(const ReadView& view, std::string_view key, bool fill_cache) const {
+    LookupState state(key, view.snapshot, options_.merge_operator.get());
     for (const auto& mem : view.memtables) {
         state.AddCoveringTombstone(mem->MaxCoveringTombstone(key, view.snapshot));
         mem->ForEachVersion(key, view.snapshot, [&](ValueType type, SequenceNumber seq, std::string_view value) {
@@ -1081,6 +1092,7 @@ std::optional<std::string> DB::LookupKey(const ReadView& view, std::string_view 
         if (state.EndSource()) return state.Result();
     }
     view.version->Lookup(state, fill_cache);
+    state.Finalize();
     return state.Result();
 }
 
@@ -1110,7 +1122,8 @@ std::vector<std::optional<std::string>> DB::MultiGet(const ReadOptions& options,
 std::unique_ptr<DBIterator> DB::NewIterator(const ReadOptions& options) const {
     ReadView view = GetReadView(options);
     return NewDBIterator(view.memtables, view.version, view.snapshot, options.lower_bound, options.upper_bound,
-                         options.fill_cache, options_.table_options.prefix_extractor, options.prefix_same_as_start);
+                         options.fill_cache, options_.table_options.prefix_extractor, options.prefix_same_as_start,
+                         options_.merge_operator);
 }
 
 SequenceNumber DB::LastSequence() const {
@@ -1294,7 +1307,9 @@ void DB::CompactLocked(const Compaction& c) {
         // Step 1.
         result = RunCompaction(c, *current_, LiveSnapshotSequences(), dir_, options_.table_options,
                                options_.compaction.target_file_size, [this] { return next_file_number_++; },
-                               [this] { return ShuttingDown(); });
+                               [this] { return ShuttingDown(); },
+                               CompactionHooks{options_.merge_operator.get(), options_.compaction_filter.get(),
+                                               options_.rate_limiter});
         FaultPoint("compaction:after_tables_written");
         try {
             for (const auto& which : c.inputs) {
@@ -1334,6 +1349,7 @@ void DB::CompactLocked(const Compaction& c) {
             stats_.bytes_read += c.InputBytes();
             stats_.bytes_written += result.bytes_written;
             stats_.entries_dropped += result.entries_dropped;
+            stats_.entries_filtered += result.entries_filtered;
         }
     }
     state_changed_.notify_all();  // writers stalled on L0 may continue
@@ -1536,6 +1552,14 @@ std::optional<std::string> DB::GetProperty(std::string_view name) const {
                       static_cast<unsigned long long>(compaction.failed), FormatBytes(compaction.bytes_read).c_str(),
                       FormatBytes(compaction.bytes_written).c_str(),
                       static_cast<unsigned long long>(compaction.entries_dropped));
+        if (options_.rate_limiter) {
+            const auto rl = options_.rate_limiter->GetStats();
+            out += Printf("Rate limiter: %s/s, %s charged, %llu of %llu requests waited (%.3f s)\n",
+                          FormatBytes(options_.rate_limiter->GetBytesPerSecond()).c_str(),
+                          FormatBytes(rl.bytes).c_str(), static_cast<unsigned long long>(rl.waits),
+                          static_cast<unsigned long long>(rl.requests),
+                          std::chrono::duration<double>(rl.wait_time).count());
+        }
         const uint64_t lookups = cache.hits + cache.misses;
         out += Printf("Block cache: %s / %s, hit rate %.1f%% (%llu hits, %llu misses), %llu evictions\n",
                       FormatBytes(cache.usage).c_str(), FormatBytes(cache.capacity).c_str(),

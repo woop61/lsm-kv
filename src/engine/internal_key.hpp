@@ -20,6 +20,11 @@ enum class ValueType : uint8_t {
     kTypeRangeDeletion = 0x0F,
 };
 
+// The type to seek with: among entries with the same user key and sequence
+// number the highest type sorts first, so (key, seq, kValueTypeForSeek) is
+// the first internal key of `key` visible at snapshot `seq`.
+inline constexpr ValueType kValueTypeForSeek = ValueType::kTypeRangeDeletion;
+
 // Types a write batch / WAL record may carry.
 inline bool IsKnownValueType(uint8_t raw) {
     return raw == static_cast<uint8_t>(ValueType::kTypeDeletion) ||

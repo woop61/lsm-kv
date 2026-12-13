@@ -1,11 +1,13 @@
 #pragma once
 
 #include "engine/compaction.hpp"
+#include "engine/compaction_filter.hpp"
 #include "engine/db_iterator.hpp"
 #include "engine/internal_key.hpp"
 #include "engine/logger.hpp"
 #include "engine/manifest.hpp"
 #include "engine/memtable.hpp"
+#include "engine/merge_operator.hpp"
 #include "engine/table_cache.hpp"
 #include "engine/wal_recovery.hpp"
 #include "engine/wal_writer.hpp"
@@ -65,6 +67,22 @@ struct Options {
     // set (or with another one) keep working; they just can't be skipped
     // by prefix.
     std::shared_ptr<const sstable::PrefixExtractor> prefix_extractor;
+
+    // Combines merge operands (DB::Merge) with the value they apply to, on
+    // reads and in compaction. Required for DB::Merge; keep the same one
+    // for a database that holds merge operands. See engine/merge_operator.hpp.
+    std::shared_ptr<const MergeOperator> merge_operator;
+
+    // Called by compaction for the newest value of each key no snapshot can
+    // see; may drop or rewrite it. See engine/compaction_filter.hpp.
+    std::shared_ptr<const CompactionFilter> compaction_filter;
+
+    // Caps the disk bandwidth of compaction: every input block it reads from
+    // disk and every byte it writes is charged here. Flushes, WAL writes and
+    // user reads are never charged. May be shared by several DBs (one
+    // budget for the disk) and retuned at any time with SetBytesPerSecond.
+    // See table/rate_limiter.hpp.
+    std::shared_ptr<sstable::RateLimiter> rate_limiter;
 
     // Level sizes, L0 trigger and output file size for compaction.
     CompactionOptions compaction{};
@@ -178,7 +196,8 @@ struct CompactionStats {
     uint64_t failed = 0;            // automatic compactions that threw (retried later)
     uint64_t bytes_read = 0;
     uint64_t bytes_written = 0;
-    uint64_t entries_dropped = 0;   // shadowed versions + obsolete tombstones
+    uint64_t entries_dropped = 0;   // shadowed versions + obsolete tombstones (+ merged operands)
+    uint64_t entries_filtered = 0;  // values the compaction filter removed or changed
 };
 
 // Thrown when writes are rejected because an earlier WAL write failed and
@@ -250,6 +269,12 @@ public:
 
     void Put(const WriteOptions& options, std::string_view key, std::string_view value);
     void Delete(const WriteOptions& options, std::string_view key);
+
+    // Stores `operand` as a merge operand for `key` without reading it:
+    // reads return Options::merge_operator's FullMerge of the key's value
+    // (or no value) with every operand written since, oldest first.
+    // Throws std::logic_error if no merge operator is configured.
+    void Merge(const WriteOptions& options, std::string_view key, std::string_view operand);
 
     // Deletes every key in [begin, end) with one range tombstone: O(1) to
     // write whatever the number of keys. Reads (Get, iterators) stop seeing
@@ -386,7 +411,7 @@ private:
         std::shared_ptr<const Version> version;
     };
     ReadView GetReadView(const ReadOptions& options) const;
-    static std::optional<std::string> LookupKey(const ReadView& view, std::string_view key, bool fill_cache);
+    std::optional<std::string> LookupKey(const ReadView& view, std::string_view key, bool fill_cache) const;
 
     // A writer waiting in writers_ (lives on the writer's stack).
     struct PendingWrite {

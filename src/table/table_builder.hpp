@@ -29,7 +29,7 @@ class TableBuilder {
 public:
     TableBuilder(const std::filesystem::path& path, Options options = {})
         : options_(options),
-          file_(path),
+          file_(path, options.rate_limiter.get()),
           data_block_(options.block_restart_interval),
           index_block_(1),
           filter_policy_(options.bloom_bits_per_key) {

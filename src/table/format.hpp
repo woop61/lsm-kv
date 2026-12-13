@@ -84,6 +84,9 @@ struct Options {
     // off with a prefix extractor makes the filter smaller; point lookups
     // then check the key's prefix instead.
     bool whole_key_filtering = true;
+    // Charged for every byte a TableBuilder with these options writes
+    // (compaction outputs; see table/rate_limiter.hpp). Null = unlimited.
+    std::shared_ptr<RateLimiter> rate_limiter;
 
 #ifdef KVSTORE_HAVE_SNAPPY
     static constexpr CompressionType kDefaultCompression = CompressionType::kSnappy;

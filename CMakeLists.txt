@@ -131,6 +131,8 @@ if(KVSTORE_BUILD_TESTS)
             tests/test_observability.cpp
             tests/test_prefix_bloom.cpp
             tests/test_delete_range.cpp
+            tests/test_merge.cpp
+            tests/test_rate_limiter.cpp
     )
     target_link_libraries(unit_tests PRIVATE kvstore_core GTest::gtest_main)
     target_include_directories(unit_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests ${CMAKE_CURRENT_SOURCE_DIR}/tools

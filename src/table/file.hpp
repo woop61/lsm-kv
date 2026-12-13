@@ -3,6 +3,7 @@
 // Thin RAII wrappers over POSIX file descriptors used by the SSTable code.
 
 #include "engine/posix_io.hpp"
+#include "table/rate_limiter.hpp"
 #include <cerrno>
 #include <cstdint>
 #include <filesystem>
@@ -27,7 +28,9 @@ namespace detail {
 // Sequential, append-only writer.
 class WritableFile {
 public:
-    explicit WritableFile(const std::filesystem::path& path) : path_(path) {
+    // `limiter`, when set, is charged for every byte appended.
+    explicit WritableFile(const std::filesystem::path& path, RateLimiter* limiter = nullptr)
+        : path_(path), limiter_(limiter) {
         fd_ = io::Open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
         if (fd_ < 0) {
             detail::ThrowErrno("Failed to create file: " + path.string());
@@ -40,6 +43,7 @@ public:
     WritableFile& operator=(const WritableFile&) = delete;
 
     void Append(std::string_view data) {
+        if (limiter_ != nullptr) limiter_->Request(data.size());
         const char* ptr = data.data();
         size_t left = data.size();
         while (left > 0) {
@@ -70,6 +74,7 @@ public:
 
 private:
     std::filesystem::path path_;
+    RateLimiter* limiter_ = nullptr;
     int fd_ = -1;
 };
 

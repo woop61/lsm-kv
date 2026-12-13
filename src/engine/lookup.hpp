@@ -9,7 +9,10 @@
 //
 //   * a version older than a range tombstone that covers the key (and that
 //     the reader can see) is deleted, and so is everything older;
-//   * a value or a point tombstone ends the search.
+//   * a value or a point tombstone ends the search;
+//   * merge operands are collected (newest first) until one of the above
+//     (or the end of the data) supplies their base, then combined by the
+//     MergeOperator.
 //
 // Range tombstones only ever cover older data in the same or *older*
 // sources: a table's key range includes its tombstones (see
@@ -18,14 +21,18 @@
 // sources can't hold anything newer than it, and the search stops there.
 
 #include "engine/internal_key.hpp"
+#include "engine/merge_operator.hpp"
 
+#include <algorithm>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 class LookupState {
 public:
-    LookupState(std::string_view key, SequenceNumber snapshot) : key_(key), snapshot_(snapshot) {}
+    LookupState(std::string_view key, SequenceNumber snapshot, const MergeOperator* merge_operator = nullptr)
+        : key_(key), snapshot_(snapshot), merge_operator_(merge_operator) {}
 
     [[nodiscard]] std::string_view key() const noexcept { return key_; }
     [[nodiscard]] SequenceNumber snapshot() const noexcept { return snapshot_; }
@@ -44,10 +51,11 @@ public:
         switch (type) {
             case ValueType::kTypeValue:
                 return Finish(std::string(value));
-            case ValueType::kTypeDeletion:
-                return Finish(std::nullopt);
+            case ValueType::kTypeMerge:
+                operands_.emplace_back(value);
+                return false;
             default:
-                return Finish(std::nullopt);  // not a point entry; never stored
+                return Finish(std::nullopt);  // a point tombstone
         }
     }
 
@@ -59,18 +67,32 @@ public:
         return done_;
     }
 
+    // After the last source: merge operands with no base found anywhere
+    // are combined with "no value".
+    void Finalize() {
+        if (!done_ && !operands_.empty()) Finish(std::nullopt);
+    }
+
     // The value, or nullopt if the key does not exist (or is deleted).
     [[nodiscard]] std::optional<std::string> Result() const { return result_; }
 
 private:
-    bool Finish(std::optional<std::string> result) {
-        result_ = std::move(result);
+    // `base`: the value the collected merge operands (if any) apply to.
+    bool Finish(std::optional<std::string> base) {
+        if (operands_.empty()) {
+            result_ = std::move(base);
+        } else {
+            std::reverse(operands_.begin(), operands_.end());  // oldest first
+            result_ = ApplyMerge(merge_operator_, key_, base ? &*base : nullptr, operands_);
+        }
         done_ = true;
         return true;
     }
 
     std::string_view key_;
     SequenceNumber snapshot_;
+    const MergeOperator* merge_operator_;
+    std::vector<std::string> operands_;  // newest first
     SequenceNumber covering_ = 0;
     bool done_ = false;
     std::optional<std::string> result_;

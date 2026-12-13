@@ -22,11 +22,13 @@
 // open until the iterator lets go of them.
 
 #include "engine/memtable.hpp"
+#include "engine/merge_operator.hpp"
 #include "engine/version.hpp"
 #include "table/format.hpp"
 #include "table/iterator.hpp"
 #include "table/prefix_extractor.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <memory>
 #include <optional>
@@ -214,8 +216,10 @@ public:
     DBIterator(std::unique_ptr<sstable::InternalIterator> iter, SequenceNumber sequence,
                std::optional<std::string> lower_bound, std::optional<std::string> upper_bound,
                std::shared_ptr<const sstable::PrefixExtractor> prefix_extractor = nullptr,
-               bool prefix_same_as_start = false, sstable::RangeTombstonesRef range_tombstones = nullptr)
+               bool prefix_same_as_start = false, sstable::RangeTombstonesRef range_tombstones = nullptr,
+               std::shared_ptr<const MergeOperator> merge_operator = nullptr)
         : range_tombstones_(std::move(range_tombstones)),
+          merge_operator_(std::move(merge_operator)),
           iter_(std::move(iter)),
           sequence_(sequence),
           lower_(std::move(lower_bound)),
@@ -235,10 +239,10 @@ public:
 
     // Requires Valid(). Views stay valid until the iterator moves.
     [[nodiscard]] std::string_view key() const {
-        return direction_ == kForward ? sstable::ExtractUserKey(iter_->key()) : std::string_view(saved_key_);
+        return OnIterEntry() ? sstable::ExtractUserKey(iter_->key()) : std::string_view(saved_key_);
     }
     [[nodiscard]] std::string_view value() const {
-        return direction_ == kForward ? iter_->value() : std::string_view(saved_value_);
+        return OnIterEntry() ? iter_->value() : std::string_view(saved_value_);
     }
 
     // The sequence number the iterator reads at.
@@ -254,7 +258,7 @@ public:
         direction_ = kForward;
         ClearSaved();
         if (lo_) {
-            iter_->Seek(sstable::EncodeInternalKey(*lo_, sequence_, ValueType::kTypeValue));
+            iter_->Seek(sstable::EncodeInternalKey(*lo_, sequence_, kValueTypeForSeek));
         } else {
             iter_->SeekToFirst();
         }
@@ -278,7 +282,7 @@ public:
         ClearSaved();
         if (lo_ && target < *lo_) target = *lo_;
         // Versions newer than the snapshot sort first; skip them right away.
-        iter_->Seek(sstable::EncodeInternalKey(target, sequence_, ValueType::kTypeValue));
+        iter_->Seek(sstable::EncodeInternalKey(target, sequence_, kValueTypeForSeek));
         FindNextUserEntry(false);
     }
 
@@ -317,11 +321,11 @@ public:
             } else {
                 iter_->Next();
             }
-            saved_value_.clear();
-        } else {
+        } else if (!merged_) {
             saved_key_.assign(sstable::ExtractUserKey(iter_->key()));
             iter_->Next();
         }
+        // (After a merge iter_ is already past the operands it combined.)
         // Skip the remaining (older) versions of saved_key_.
         skip_key_ = saved_key_;
         FindNextUserEntry(true);
@@ -330,15 +334,15 @@ public:
     void Prev() {
         if (!valid_) return;
         if (direction_ == kForward) {
-            // iter_ is on the shown entry: walk back past every version of
-            // this key, so iter_ ends before its first entry.
-            saved_key_.assign(sstable::ExtractUserKey(iter_->key()));
-            for (;;) {
-                iter_->Prev();
-                if (!iter_->Valid()) break;
-                if (sstable::ExtractUserKey(iter_->key()) < saved_key_) break;
-            }
+            // Walk back past every version of the shown key, so iter_ ends
+            // before its first entry. (iter_ is on the shown entry, or after
+            // a merge somewhere past the key, possibly at the end.)
+            std::string shown(key());  // key() may view saved_key_ itself
+            saved_key_ = std::move(shown);
+            if (!iter_->Valid()) iter_->SeekToLast();
+            while (iter_->Valid() && sstable::ExtractUserKey(iter_->key()) >= saved_key_) iter_->Prev();
             direction_ = kReverse;
+            merged_ = false;
             if (!iter_->Valid()) {
                 Invalidate();
                 return;
@@ -400,15 +404,44 @@ private:
         return range_tombstones_ && range_tombstones_->Covers(e.user_key, e.sequence, sequence_);
     }
 
+    // Whether key()/value() come straight from iter_ (forward, no merge).
+    bool OnIterEntry() const { return direction_ == kForward && !merged_; }
+
     void ClearSaved() {
         saved_key_.clear();
         saved_value_.clear();
+        merged_ = false;
     }
 
     void Invalidate() {
         valid_ = false;
         direction_ = kForward;
         ClearSaved();
+    }
+
+    // Forward, iter_ on a visible merge operand: combines it with the
+    // older versions of its key up to a base (value, tombstone, range
+    // tombstone, or none), leaving iter_ just past what it consumed.
+    void MergeForward() {
+        saved_key_.assign(sstable::ExtractUserKey(iter_->key()));
+        std::vector<std::string> operands{std::string(iter_->value())};  // newest first
+        std::optional<std::string> base;
+        for (iter_->Next(); iter_->Valid(); iter_->Next()) {
+            const sstable::ParsedInternalKey e = sstable::ParseInternalKey(iter_->key());
+            if (e.user_key != saved_key_) break;
+            if (e.sequence > sequence_) continue;  // can't happen (older versions follow), but harmless
+            if (e.type == ValueType::kTypeMerge && !RangeDeleted(e)) {
+                operands.emplace_back(iter_->value());
+                continue;
+            }
+            if (e.type == ValueType::kTypeValue && !RangeDeleted(e)) base.emplace(iter_->value());
+            iter_->Next();
+            break;
+        }
+        std::reverse(operands.begin(), operands.end());
+        saved_value_ = ApplyMerge(merge_operator_.get(), saved_key_, base ? &*base : nullptr, operands);
+        merged_ = true;
+        valid_ = true;
     }
 
     // Forward: from the current internal entry, find the first visible live
@@ -425,7 +458,12 @@ private:
                 skipping = true;
                 continue;
             }
+            if (e.type == ValueType::kTypeMerge) {
+                MergeForward();
+                return;
+            }
             valid_ = true;
+            merged_ = false;
             saved_key_.clear();
             return;
         }
@@ -433,38 +471,56 @@ private:
     }
 
     // Backward: iter_ is at (or before) the last entry of the key to show.
-    // Walk back through that key's versions; the newest visible one is the
-    // last met. Stop at the first entry of a smaller key once a live value
-    // has been found.
+    // Walk back through that key's versions, oldest to newest, keeping the
+    // state they add up to: nothing (deleted), a value, plus the merge
+    // operands written after it. Stop at the first entry of a smaller key
+    // once the state is live.
     void FindPrevUserEntry() {
-        ValueType value_type = ValueType::kTypeDeletion;
+        bool live = false;
+        bool has_base = false;
+        operands_.clear();  // oldest first
+        ClearSaved();
         while (iter_->Valid()) {
             const sstable::ParsedInternalKey e = sstable::ParseInternalKey(iter_->key());
             if (lo_ && e.user_key < *lo_) break;
             if (e.sequence <= sequence_) {
-                if (value_type != ValueType::kTypeDeletion && e.user_key < saved_key_) {
-                    break;  // saved_key_ holds a live value; e belongs to an earlier key
+                if (live && e.user_key < saved_key_) {
+                    break;  // saved_key_ is live; e belongs to an earlier key
                 }
-                value_type = RangeDeleted(e) ? ValueType::kTypeDeletion : e.type;
-                if (value_type == ValueType::kTypeDeletion) {
-                    ClearSaved();
+                if (e.type == ValueType::kTypeDeletion || RangeDeleted(e)) {
+                    live = false;
+                    has_base = false;
+                    operands_.clear();
+                } else if (e.type == ValueType::kTypeMerge) {
+                    if (!live) saved_value_.clear();
+                    live = true;
+                    saved_key_.assign(e.user_key);
+                    operands_.emplace_back(iter_->value());
                 } else {
+                    live = true;
+                    has_base = true;
+                    operands_.clear();
                     saved_key_.assign(e.user_key);
                     saved_value_.assign(iter_->value());
                 }
             }
             iter_->Prev();
         }
-        if (value_type == ValueType::kTypeDeletion) {
+        if (!live) {
             Invalidate();
-        } else {
-            valid_ = true;
-            direction_ = kReverse;
+            return;
         }
+        if (!operands_.empty()) {
+            const std::string base = saved_value_;
+            saved_value_ = ApplyMerge(merge_operator_.get(), saved_key_, has_base ? &base : nullptr, operands_);
+        }
+        valid_ = true;
+        direction_ = kReverse;
     }
 
     std::shared_ptr<const Version> version_;  // declared first: destroyed after iter_
     const sstable::RangeTombstonesRef range_tombstones_;  // of every source, merged
+    const std::shared_ptr<const MergeOperator> merge_operator_;
     std::unique_ptr<sstable::InternalIterator> iter_;
     const SequenceNumber sequence_;
     const std::optional<std::string> lower_;  // the user's bounds
@@ -476,9 +532,11 @@ private:
 
     Direction direction_ = kForward;
     bool valid_ = false;
-    std::string saved_key_;    // reverse: shown key; forward (in Next): key to skip
-    std::string saved_value_;  // reverse: shown value
+    bool merged_ = false;      // forward: the shown entry is a merge result (in saved_*)
+    std::string saved_key_;    // reverse / merged: shown key; forward (in Next): key to skip
+    std::string saved_value_;  // reverse / merged: shown value
     std::string skip_key_;
+    std::vector<std::string> operands_;  // reverse: merge operands of the key being assembled
 };
 
 // Builds the iterator stack over the given memtables (newest first) and
@@ -489,7 +547,8 @@ inline std::unique_ptr<DBIterator> NewDBIterator(const std::vector<std::shared_p
                                                  std::optional<std::string> upper_bound,
                                                  bool fill_cache = true,
                                                  std::shared_ptr<const sstable::PrefixExtractor> prefix_extractor = nullptr,
-                                                 bool prefix_same_as_start = false) {
+                                                 bool prefix_same_as_start = false,
+                                                 std::shared_ptr<const MergeOperator> merge_operator = nullptr) {
     std::vector<std::unique_ptr<sstable::InternalIterator>> children;
     std::vector<sstable::RangeTombstone> tombstones;
     auto collect = [&](const std::vector<sstable::RangeTombstone>& from) {
@@ -535,7 +594,8 @@ inline std::unique_ptr<DBIterator> NewDBIterator(const std::vector<std::shared_p
                                            std::move(prefix_extractor), prefix_same_as_start,
                                            tombstones.empty() ? nullptr
                                                               : std::make_shared<const sstable::FragmentedRangeTombstones>(
-                                                                        tombstones));
+                                                                        tombstones),
+                                           std::move(merge_operator));
     it->PinVersion(version);
     return it;
 }

@@ -106,7 +106,7 @@ public:
             return {};
         }
         const std::string lookup =
-                EncodeInternalKey(user_key, std::min(snapshot, kMaxSequenceNumber), ValueType::kTypeValue);
+                EncodeInternalKey(user_key, std::min(snapshot, kMaxSequenceNumber), kValueTypeForSeek);
 
         Iterator it(this, fill_cache);
         it.Seek(lookup);
@@ -158,7 +158,7 @@ public:
     bool ForEachVersion(std::string_view user_key, SequenceNumber snapshot, bool fill_cache, Fn&& fn) const {
         if (!KeyMayMatch(user_key)) return false;
         Iterator it(this, fill_cache);
-        it.Seek(EncodeInternalKey(user_key, std::min(snapshot, kMaxSequenceNumber), ValueType::kTypeValue));
+        it.Seek(EncodeInternalKey(user_key, std::min(snapshot, kMaxSequenceNumber), kValueTypeForSeek));
         for (; it.Valid(); it.Next()) {
             const ParsedInternalKey parsed = ParseInternalKey(it.key());
             if (parsed.user_key != user_key) return false;
@@ -199,8 +199,11 @@ public:
     // Two-level iterator over all entries (encoded internal keys) in order.
     class Iterator {
     public:
-        explicit Iterator(const Table* table, bool fill_cache = true)
-            : table_(table), index_iter_(table->index_block_->NewIterator()), fill_cache_(fill_cache) {}
+        // `limiter`, when set, is charged for every data block read from
+        // disk (not for cache hits).
+        explicit Iterator(const Table* table, bool fill_cache = true, RateLimiter* limiter = nullptr)
+            : table_(table), index_iter_(table->index_block_->NewIterator()), fill_cache_(fill_cache),
+              limiter_(limiter) {}
 
         [[nodiscard]] bool Valid() const noexcept { return data_iter_ && data_iter_->Valid(); }
         [[nodiscard]] std::string_view key() const { return data_iter_->key(); }
@@ -247,7 +250,7 @@ public:
             }
             std::string_view handle_input = index_iter_.value();
             const BlockHandle handle = BlockHandle::DecodeFrom(handle_input);
-            data_block_ = table_->ReadDataBlock(handle, fill_cache_);
+            data_block_ = table_->ReadDataBlock(handle, fill_cache_, limiter_);
             data_iter_.emplace(data_block_->NewIterator());
         }
 
@@ -274,11 +277,14 @@ public:
         const Table* table_;
         Block::Iterator index_iter_;
         bool fill_cache_;
+        RateLimiter* limiter_;
         std::shared_ptr<const Block> data_block_;
         std::optional<Block::Iterator> data_iter_;
     };
 
-    [[nodiscard]] Iterator NewIterator(bool fill_cache = true) const { return Iterator(this, fill_cache); }
+    [[nodiscard]] Iterator NewIterator(bool fill_cache = true, RateLimiter* limiter = nullptr) const {
+        return Iterator(this, fill_cache, limiter);
+    }
 
 private:
     Table(std::unique_ptr<RandomAccessFile> file, Options options)
@@ -319,13 +325,15 @@ private:
     }
 
     // A data block from the cache, or read from disk (and cached if asked).
-    std::shared_ptr<const Block> ReadDataBlock(const BlockHandle& handle, bool fill_cache) const {
+    std::shared_ptr<const Block> ReadDataBlock(const BlockHandle& handle, bool fill_cache,
+                                               RateLimiter* limiter = nullptr) const {
         BlockCache* cache = options_.block_cache.get();
         if (cache != nullptr) {
             if (auto block = cache->Lookup(cache_id_, handle.offset)) {
                 return block;
             }
         }
+        if (limiter != nullptr) limiter->Request(handle.size + kBlockTrailerSize);
         auto block = std::make_shared<const Block>(ReadBlock(handle, options_.verify_checksums));
         if (cache != nullptr && fill_cache) {
             cache->Insert(cache_id_, handle.offset, block, block->size());

@@ -122,7 +122,7 @@ public:
     // Returns the newest version of `key` with sequence number <= snapshot.
     [[nodiscard]] GetResult Get(std::string_view key,
                                 SequenceNumber snapshot = kMaxSequenceNumber) const {
-        const InternalKey lookup_key(key, snapshot, ValueType::kTypeValue);
+        const InternalKey lookup_key(key, snapshot, kValueTypeForSeek);
 
         auto it = table_.lower_bound(lookup_key);
         if (it.Valid() && it.key().user_key() == key) {

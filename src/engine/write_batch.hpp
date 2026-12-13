@@ -30,6 +30,8 @@ public:
 
     void Put(std::string_view key, std::string_view value) { Add(ValueType::kTypeValue, key, value); }
     void Delete(std::string_view key) { Add(ValueType::kTypeDeletion, key, {}); }
+    // A merge operand for `key` (see DB::Merge).
+    void Merge(std::string_view key, std::string_view operand) { Add(ValueType::kTypeMerge, key, operand); }
     // Deletes every key in [begin, end). Throws std::invalid_argument if
     // begin > end; an empty range (begin == end) deletes nothing.
     void DeleteRange(std::string_view begin, std::string_view end) {
