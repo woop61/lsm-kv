@@ -21,7 +21,11 @@
 //   * Name() identifies the semantics; keep using the same operator for a
 //     database that holds merge operands;
 //   * FullMerge returns false only for operands it can't interpret: the
-//     read (or compaction) then throws MergeError.
+//     read then throws MergeError, and so does every compaction that
+//     includes the key, so the tables above it can't be compacted and
+//     writes eventually stall with DbWriteError. Treat a failure as data
+//     corruption: never merge an operator's operands into values it can't
+//     read (e.g. UInt64AddOperator onto a 100-byte string).
 
 #include "engine/coding.hpp"
 

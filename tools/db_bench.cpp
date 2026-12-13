@@ -3,7 +3,20 @@
 //   db_bench [--benchmarks=fillseq,fillrandom,overwrite,readrandom,readseq,readreverse,seekrandom]
 //            [--num=200000] [--reads=N] [--value_size=100] [--compression=default|none|snappy|zstd]
 //            [--cache_size=8388608] [--write_buffer_size=4194304] [--threads=1] [--sync=false]
-//            [--db=DIR] [--use_existing_db=false]
+//            [--db=DIR] [--use_existing_db=false] [--batch_size=32] [--prefix_len=0]
+//            [--prefix_bloom=true] [--compaction_rate=0]
+//
+// More benchmarks (not in the default list):
+//   multireadrandom      MultiGet of --batch_size random keys per call
+//   prefixscan           Seek to a random --prefix_len prefix and read every
+//                        key with it (ReadOptions::prefix_same_as_start)
+//   prefixmiss           Seek to prefixes that fall between existing keys
+//                        and so match nothing: what prefix bloom filters skip
+//   mergerandom          Merge (uint64 add) into num/10 random counters
+//   readwhilecompacting  readrandom while a full CompactRange runs in another
+//                        thread; with --compaction_rate the compaction is
+//                        throttled by a RateLimiter (bytes/s)
+//   compact              full CompactRange
 //
 // fillseq and fillrandom start from an empty database; the other benchmarks
 // use what the previous ones left. Values are half random, half repeated
@@ -11,6 +24,7 @@
 
 #include "engine/db.hpp"
 #include "table/compression.hpp"
+#include "table/rate_limiter.hpp"
 #include "flags.hpp"
 
 #include <algorithm>
@@ -42,6 +56,10 @@ struct Config {
     int threads = 1;
     bool sync = false;
     bool use_existing_db = false;
+    size_t batch_size = 32;
+    size_t prefix_len = 0;          // 0 = no prefix extractor
+    bool prefix_bloom = true;       // false: same prefix seeks, no extractor (baseline)
+    uint64_t compaction_rate = 0;   // bytes/s; 0 = no limiter
 };
 
 std::string Key(uint64_t k) {
@@ -108,6 +126,16 @@ public:
                 r = Scan(/*forward=*/false);
             } else if (name == "seekrandom") {
                 r = Parallel([&](int t) { return SeekRandom(t); });
+            } else if (name == "multireadrandom") {
+                r = Parallel([&](int t) { return MultiReadRandom(t); });
+            } else if (name == "prefixscan") {
+                r = Parallel([&](int t) { return PrefixSeek(t, /*miss=*/false); });
+            } else if (name == "prefixmiss") {
+                r = Parallel([&](int t) { return PrefixSeek(t, /*miss=*/true); });
+            } else if (name == "mergerandom") {
+                r = MergeRandom();
+            } else if (name == "readwhilecompacting") {
+                r = ReadWhileCompacting();
             } else if (name == "compact") {
                 db_->CompactRange(std::nullopt, std::nullopt);
                 r.ops = 1;
@@ -130,6 +158,12 @@ private:
         o.write_buffer_size = c_.write_buffer_size;
         o.block_cache_size = c_.cache_size;
         o.table_options.compression = c_.compression;
+        o.merge_operator = std::make_shared<UInt64AddOperator>();
+        if (c_.prefix_len > 0 && c_.prefix_bloom) o.prefix_extractor = sstable::NewFixedPrefixExtractor(c_.prefix_len);
+        if (c_.compaction_rate > 0) {
+            limiter_ = std::make_shared<sstable::RateLimiter>(c_.compaction_rate);
+            o.rate_limiter = limiter_;
+        }
         db_ = DB::Open(o, c_.db);
     }
 
@@ -197,6 +231,107 @@ private:
         return r;
     }
 
+    Result MultiReadRandom(int t) {
+        std::mt19937_64 rng(2000 + static_cast<uint64_t>(t));
+        Result r;
+        const uint64_t n = (c_.reads ? c_.reads : c_.num) / static_cast<uint64_t>(c_.threads);
+        std::vector<std::string> keys(c_.batch_size);
+        std::vector<std::string_view> views(c_.batch_size);
+        for (uint64_t i = 0; i < n; i += c_.batch_size) {
+            for (size_t j = 0; j < c_.batch_size; ++j) {
+                keys[j] = Key(rng() % c_.num);
+                views[j] = keys[j];
+            }
+            const auto got = db_->MultiGet({}, views);
+            for (size_t j = 0; j < got.size(); ++j) {
+                if (got[j]) {
+                    ++r.found;
+                    r.bytes += keys[j].size() + got[j]->size();
+                }
+            }
+            r.ops += c_.batch_size;
+        }
+        return r;
+    }
+
+    // One op = one prefix seek (plus reading what it finds).
+    Result PrefixSeek(int t, bool miss) {
+        if (c_.prefix_len == 0 || c_.prefix_len >= 16) {
+            throw std::invalid_argument("prefixscan/prefixmiss need 0 < --prefix_len < 16");
+        }
+        std::mt19937_64 rng(4000 + static_cast<uint64_t>(t));
+        Result r;
+        const uint64_t n = (c_.reads ? c_.reads : c_.num / 10) / static_cast<uint64_t>(c_.threads);
+        ReadOptions ro;
+        ro.prefix_same_as_start = c_.prefix_bloom;
+        auto it = db_->NewIterator(ro);
+        for (uint64_t i = 0; i < n; ++i) {
+            std::string target = Key(rng() % c_.num).substr(0, c_.prefix_len);
+            // A letter sorts after every digit: "...12a" lies between the
+            // keys of prefix "...12" and "...13" and matches none.
+            if (miss) target.back() = 'a';
+            it->Seek(target);
+            // Without the extractor the iterator doesn't stop at the end of
+            // the prefix: check by hand, as an application would.
+            const std::string_view prefix = std::string_view(target).substr(0, c_.prefix_len);
+            if (it->Valid() && !it->key().starts_with(prefix)) continue;
+            if (it->Valid()) ++r.found;
+            for (; it->Valid() && it->key().starts_with(prefix); it->Next()) {
+                r.bytes += it->key().size() + it->value().size();
+            }
+        }
+        r.ops = n;
+        return r;
+    }
+
+    Result MergeRandom() {
+        std::mt19937_64 rng(5000);
+        const WriteOptions wo{.sync = c_.sync};
+        const std::string one = UInt64AddOperator::Encode(1);
+        Result r;
+        // Counters live under their own "c" keys: adding to the fill
+        // benchmarks' values would make the uint64 operator fail.
+        for (uint64_t i = 0; i < c_.num; ++i) {
+            const std::string key = "c" + Key(rng() % (c_.num / 10 + 1));
+            db_->Merge(wo, key, one);
+            r.bytes += key.size() + one.size();
+        }
+        r.ops = c_.num;
+        return r;
+    }
+
+    Result ReadWhileCompacting() {
+        std::atomic<bool> done{false};
+        const auto start = std::chrono::steady_clock::now();
+        double compact_secs = 0;
+        std::thread compactor([&] {
+            db_->CompactRange(std::nullopt, std::nullopt);
+            compact_secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+            done = true;
+        });
+        std::mt19937_64 rng(6000);
+        Result r;
+        std::vector<double> latencies;
+        while (!done) {
+            const auto t0 = std::chrono::steady_clock::now();
+            const std::string key = Key(rng() % c_.num);
+            if (auto v = db_->Get({}, key)) {
+                ++r.found;
+                r.bytes += key.size() + v->size();
+            }
+            latencies.push_back(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count());
+            ++r.ops;
+        }
+        compactor.join();
+        std::sort(latencies.begin(), latencies.end());
+        auto pct = [&](double p) {
+            return latencies.empty() ? 0.0 : latencies[static_cast<size_t>(p * static_cast<double>(latencies.size() - 1))];
+        };
+        std::printf("    compaction took %.2f s%s; read latency p50 %.1f us, p99 %.1f us, p99.9 %.1f us\n",
+                    compact_secs, limiter_ ? " (rate limited)" : "", pct(0.5), pct(0.99), pct(0.999));
+        return r;
+    }
+
     Result Scan(bool forward) {
         Result r;
         auto it = db_->NewIterator({});
@@ -217,10 +352,11 @@ private:
 
     void Report(const std::string& name, const Result& r, double secs, const sstable::BlockCacheStats& before) {
         std::ostringstream extra;
-        if (name == "readrandom" || name == "seekrandom") {
+        if (name == "readrandom" || name == "seekrandom" || name == "multireadrandom" || name == "prefixscan" ||
+            name == "prefixmiss" || name == "readwhilecompacting") {
             extra << " (" << r.found << " of " << r.ops << " found)";
         }
-        if (name.rfind("fill", 0) == 0 || name == "overwrite") {
+        if (name.rfind("fill", 0) == 0 || name == "overwrite" || name == "mergerandom") {
             const auto bg_start = std::chrono::steady_clock::now();
             db_->WaitForBackgroundWork();
             const double bg = std::chrono::duration<double>(std::chrono::steady_clock::now() - bg_start).count();
@@ -262,11 +398,20 @@ private:
 #ifndef NDEBUG
         std::printf("WARNING:     assertions are enabled; build with -DCMAKE_BUILD_TYPE=Release for real numbers\n");
 #endif
+        if (c_.prefix_len > 0) {
+            std::printf("Prefix:      first %zu bytes (%s)\n", c_.prefix_len,
+                        c_.prefix_bloom ? "prefix extractor + prefix bloom filters" : "no extractor, checked by hand");
+        }
+        if (c_.compaction_rate > 0) {
+            std::printf("Compaction:  rate limited to %llu KB/s\n",
+                        static_cast<unsigned long long>(c_.compaction_rate / 1024));
+        }
         std::printf("------------------------------------------------\n");
     }
 
     Config c_;
     std::unique_ptr<DB> db_;
+    std::shared_ptr<sstable::RateLimiter> limiter_;
 
 public:
     bool temp_dir_ = false;
@@ -295,8 +440,10 @@ int main(int argc, char** argv) {
                     "         [--num=200000] [--reads=N] [--value_size=100]\n"
                     "         [--compression=default|none|snappy|zstd] [--cache_size=8388608]\n"
                     "         [--write_buffer_size=4194304] [--threads=1] [--sync=false]\n"
-                    "         [--db=DIR] [--use_existing_db=false]\n"
-                    "Other benchmark names: compact (full CompactRange).\n");
+                    "         [--db=DIR] [--use_existing_db=false] [--batch_size=32] [--prefix_len=0]\n"
+                    "         [--prefix_bloom=true] [--compaction_rate=0]\n"
+                    "Other benchmark names: multireadrandom, prefixscan, prefixmiss, mergerandom,\n"
+                    "readwhilecompacting, compact (see the top of tools/db_bench.cpp).\n");
             return 0;
         }
         Config c;
@@ -314,6 +461,11 @@ int main(int argc, char** argv) {
         c.threads = static_cast<int>(flags.Int("threads", 1));
         c.sync = flags.Bool("sync", false);
         c.use_existing_db = flags.Bool("use_existing_db", false);
+        c.batch_size = static_cast<size_t>(flags.Int("batch_size", 32));
+        c.prefix_len = static_cast<size_t>(flags.Int("prefix_len", 0));
+        c.prefix_bloom = flags.Bool("prefix_bloom", true);
+        c.compaction_rate = static_cast<uint64_t>(flags.Int("compaction_rate", 0));
+        if (c.batch_size == 0) throw std::invalid_argument("--batch_size must be positive");
         std::string db = flags.Str("db", "");
         flags.CheckAllUsed();
         if (c.num == 0 || c.threads < 1) throw std::invalid_argument("need num > 0 and threads >= 1");

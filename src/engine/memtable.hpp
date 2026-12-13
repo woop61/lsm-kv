@@ -99,7 +99,8 @@ public:
         return out;
     }
 
-    [[nodiscard]] bool HasRangeTombstones() const noexcept { return !range_dels_.empty(); }
+    // Reader-safe (unlike the size counters): looks at the skiplist itself.
+    [[nodiscard]] bool HasRangeTombstones() const noexcept { return range_dels_.begin().Valid(); }
 
     // Calls fn(type, sequence, value) for the point versions of `key` with
     // sequence <= `snapshot`, newest first, until fn returns true. Returns

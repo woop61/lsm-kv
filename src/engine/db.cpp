@@ -1056,7 +1056,10 @@ void DB::BackgroundLoop() {
             if (error) {
                 // Stays until a flush succeeds; stalled writers and
                 // WaitForBackgroundWork() report it.
-                bg_error_ = error;
+                // Moved, not copied: this thread must hold no reference to
+                // the exception once it lets go of mutex_ (the refcount is
+                // invisible to TSan, and a stalled writer may be reading it).
+                bg_error_ = std::move(error);
                 ++stall_stats_.background_errors;
             }
         }

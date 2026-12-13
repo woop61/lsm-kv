@@ -52,7 +52,7 @@ inline void SyncDirectory(const std::filesystem::path& dir) {
 }
 
 inline void SyncFile(const std::filesystem::path& path) {
-    Fd fd(path, O_RDONLY | O_CLOEXEC);
+    Fd fd(path, O_WRONLY | O_CLOEXEC);  // Windows can only flush a writable handle
     if (io::Fsync(fd.get(), path) < 0) ThrowErrno(errno, "Failed to fsync " + path.string());
 }
 
