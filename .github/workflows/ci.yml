@@ -50,7 +50,7 @@ jobs:
     # Apple clang + libc++, with ASan/UBSan: fsync instead of fdatasync,
     # /dev/fd instead of /proc, BSD flock.
     name: test (macOS, clang, ASan)
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - name: Install compression libraries

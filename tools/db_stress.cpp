@@ -6,7 +6,7 @@
 // Stress mode: keys come in blocks of kBlock consecutive keys, and each
 // thread owns the blocks b with b % threads == thread, so a thread's private
 // model of its keys is exact even while other threads write. Threads mix
-// puts, deletes, range deletes (inside one owned block), point reads,
+// puts, merges (string append), deletes, range deletes (inside one owned block), point reads,
 // MultiGets, scans (in both directions) and snapshot reads, and verify every
 // result they get. Thread 0 also
 // compacts now and then. The run is split into rounds; between rounds the
@@ -82,8 +82,8 @@ std::string Show(const std::optional<std::string>& v) {
 }
 
 struct Counters {
-    std::atomic<uint64_t> puts{0}, deletes{0}, range_deletes{0}, gets{0}, multi_gets{0}, scans{0}, snapshot_reads{0},
-            compactions{0};
+    std::atomic<uint64_t> puts{0}, merges{0}, deletes{0}, range_deletes{0}, gets{0}, multi_gets{0}, scans{0},
+            snapshot_reads{0}, compactions{0};
 };
 
 // Keys per ownership block (see the file comment).
@@ -101,6 +101,7 @@ Options MakeOptions(const Config& c, sstable::CompressionType codec) {
     o.block_cache_size = c.cache_size;
     o.use_background_thread = c.background;
     o.table_options.compression = codec;
+    o.merge_operator = std::make_shared<StringAppendOperator>(",");
     o.table_options.block_size = 1024;
     o.table_options.sync = c.sync;
     o.compaction.target_file_size = 4 * c.write_buffer_size;
@@ -137,12 +138,21 @@ void Worker(DB& db, const Config& c, int t, Model& model, Failures& failures, Co
     while (std::chrono::steady_clock::now() < deadline && !failures.failed()) {
         const uint64_t dice = rng() % 100;
         try {
-            if (dice < 45) {
+            if (dice < 37) {
                 const int k = own_key();
                 std::string v = new_value(k);
                 db.Put(wo, Key(k), v);
                 model[static_cast<size_t>(k)] = std::move(v);
                 ++counters.puts;
+            } else if (dice < 45) {
+                // Merge: append a short operand. Long chains are reset by
+                // the puts and deletes above.
+                const int k = own_key();
+                const std::string op = "m" + std::to_string(counter++) + "k" + std::to_string(k);
+                auto& cur = model[static_cast<size_t>(k)];
+                db.Merge(wo, Key(k), op);
+                cur = cur ? *cur + "," + op : op;
+                ++counters.merges;
             } else if (dice < 57) {
                 const int k = own_key();
                 db.Delete(wo, Key(k));
@@ -344,12 +354,13 @@ int RunStress(const Config& c) {
         std::fflush(stdout);
     }
     const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-    const uint64_t total = counters.puts + counters.deletes + counters.range_deletes + counters.gets +
+    const uint64_t total = counters.puts + counters.merges + counters.deletes + counters.range_deletes + counters.gets +
                            counters.multi_gets + counters.scans + counters.snapshot_reads;
-    std::printf("%s: %llu ops in %.1fs (%.0f ops/s): %llu puts, %llu deletes, %llu range deletes, %llu gets, "
+    std::printf("%s: %llu ops in %.1fs (%.0f ops/s): %llu puts, %llu merges, %llu deletes, %llu range deletes, %llu gets, "
                 "%llu multigets, %llu scans, %llu snapshot checks, %llu compact ranges\n",
                 failures.failed() ? "FAILED" : "OK", static_cast<unsigned long long>(total), secs,
                 static_cast<double>(total) / secs, static_cast<unsigned long long>(counters.puts.load()),
+                static_cast<unsigned long long>(counters.merges.load()),
                 static_cast<unsigned long long>(counters.deletes.load()),
                 static_cast<unsigned long long>(counters.range_deletes.load()),
                 static_cast<unsigned long long>(counters.gets.load()),
