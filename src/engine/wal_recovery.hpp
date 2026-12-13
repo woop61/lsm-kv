@@ -1,6 +1,7 @@
 #pragma once
 
 #include "engine/memtable.hpp"
+#include "engine/posix_io.hpp"
 #include "engine/wal_reader.hpp"
 
 #include <cerrno>
@@ -54,11 +55,11 @@ private:
 namespace wal_detail {
 
 inline void TruncateAndSync(const std::filesystem::path& path, uint64_t size) {
-    const int fd = ::open(path.c_str(), O_WRONLY | O_CLOEXEC);
+    const int fd = io::Open(path, O_WRONLY | O_CLOEXEC);
     if (fd < 0) {
         throw std::system_error(errno, std::generic_category(), "Failed to open WAL for truncation: " + path.string());
     }
-    if (::ftruncate(fd, static_cast<off_t>(size)) < 0 || ::fsync(fd) < 0) {
+    if (io::Ftruncate(fd, static_cast<off_t>(size), path) < 0 || io::Fsync(fd, path) < 0) {
         const int err = errno;
         ::close(fd);
         throw std::system_error(err, std::generic_category(), "Failed to truncate WAL: " + path.string());

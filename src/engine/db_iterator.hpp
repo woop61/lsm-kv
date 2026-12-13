@@ -131,7 +131,7 @@ private:
             return;
         }
         if (!table_ || index_ != index) {
-            table_ = std::make_unique<sstable::TableIterator>(files_[index]->table, fill_cache_);
+            table_ = std::make_unique<sstable::TableIterator>(files_[index]->table(), fill_cache_);
             index_ = index;
         }
     }
@@ -186,6 +186,10 @@ public:
           sequence_(sequence),
           lower_(std::move(lower_bound)),
           upper_(std::move(upper_bound)) {}
+
+    // Keeps `version` alive as long as the iterator: its table files are not
+    // deleted (and can be reopened by the table cache) while it is in use.
+    void PinVersion(std::shared_ptr<const Version> version) { version_ = std::move(version); }
 
     DBIterator(const DBIterator&) = delete;
     DBIterator& operator=(const DBIterator&) = delete;
@@ -363,6 +367,7 @@ private:
         }
     }
 
+    std::shared_ptr<const Version> version_;  // declared first: destroyed after iter_
     std::unique_ptr<sstable::InternalIterator> iter_;
     const SequenceNumber sequence_;
     const std::optional<std::string> lower_;
@@ -392,7 +397,7 @@ inline std::unique_ptr<DBIterator> NewDBIterator(const std::vector<std::shared_p
         return true;
     };
     for (const FileRef& f : version->levels[0]) {
-        if (in_bounds(f)) children.push_back(std::make_unique<sstable::TableIterator>(f->table, fill_cache));
+        if (in_bounds(f)) children.push_back(std::make_unique<sstable::TableIterator>(f->table(), fill_cache));
     }
     for (int level = 1; level < kNumLevels; ++level) {
         std::vector<FileRef> files;
@@ -401,6 +406,8 @@ inline std::unique_ptr<DBIterator> NewDBIterator(const std::vector<std::shared_p
         }
         if (!files.empty()) children.push_back(std::make_unique<LevelIterator>(std::move(files), fill_cache));
     }
-    return std::make_unique<DBIterator>(std::make_unique<sstable::MergingIterator>(std::move(children)), sequence,
-                                        std::move(lower_bound), std::move(upper_bound));
+    auto it = std::make_unique<DBIterator>(std::make_unique<sstable::MergingIterator>(std::move(children)), sequence,
+                                           std::move(lower_bound), std::move(upper_bound));
+    it->PinVersion(version);
+    return it;
 }

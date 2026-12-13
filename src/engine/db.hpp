@@ -3,10 +3,13 @@
 #include "engine/compaction.hpp"
 #include "engine/db_iterator.hpp"
 #include "engine/internal_key.hpp"
+#include "engine/logger.hpp"
 #include "engine/manifest.hpp"
 #include "engine/memtable.hpp"
+#include "engine/table_cache.hpp"
 #include "engine/wal_recovery.hpp"
 #include "engine/wal_writer.hpp"
+#include "engine/write_batch.hpp"
 #include "table/format.hpp"
 #include "table/table.hpp"
 
@@ -49,6 +52,12 @@ struct Options {
     // Size of the cache of uncompressed data blocks Open() creates when
     // table_options.block_cache is null. 0 disables the cache.
     size_t block_cache_size = 8 * 1024 * 1024;
+    // Upper bound on the files the DB keeps open. Tables are opened on
+    // demand and the least recently used one is closed once more than
+    // max_open_files - 10 are open (the 10 cover the WAL, the manifest, the
+    // LOG and files being written). At least 1 table always stays open.
+    // Keep it below the process limit (ulimit -n).
+    int max_open_files = 1000;
     // Level sizes, L0 trigger and output file size for compaction.
     CompactionOptions compaction{};
     // Don't compact after flushes / on Open(). CompactRange() still works.
@@ -66,6 +75,22 @@ struct Options {
     int level0_slowdown_writes_trigger = 8;
     // ...and writes stop until compaction brings it below this many.
     int level0_stop_writes_trigger = 12;
+
+    // Where the DB logs what it does (recovery, flushes, compactions,
+    // stalls, errors). Null (the default): a FileLogger on <dir>/LOG, with
+    // the previous LOG renamed to LOG.old. Pass a NullLogger to log nothing.
+    std::shared_ptr<Logger> info_log;
+
+    // Extra verification, at some cost:
+    //   * Open() reads every block of every live table and checks its
+    //     checksum and key order (time proportional to the database size);
+    //   * every table written by a flush or compaction is read back and
+    //     verified the same way before it is committed.
+    // Corruption found at Open() fails the Open; in a new table it fails
+    // that flush or compaction (the DB stays as it was). Block checksums on
+    // ordinary reads are controlled by table_options.verify_checksums
+    // (default on).
+    bool paranoid_checks = false;
 
     // Testing only. Called with the name of each step of the flush and
     // recovery protocols (see db.cpp, "FaultPoint"). Throwing from it
@@ -120,6 +145,15 @@ struct WriteStallStats {
     uint64_t stops = 0;              // waits for a flush or compaction
     uint64_t stall_micros = 0;       // total time spent in both
     uint64_t background_errors = 0;  // background rounds that failed
+};
+
+// Write path counters since Open().
+struct WriteStats {
+    uint64_t writes = 0;        // Put / Delete / Write calls that succeeded
+    uint64_t updates = 0;       // keys written (a batch counts each update)
+    uint64_t groups = 0;        // WAL records written: one per commit group
+    uint64_t wal_syncs = 0;     // fdatasync calls on the WAL by writers
+    uint64_t wal_bytes = 0;     // payload bytes of updates appended to the WAL
 };
 
 // Counters since Open(), for tests and metrics.
@@ -179,8 +213,12 @@ public:
 // then runs compactions. Writers stall only when it falls behind: too many
 // memtables waiting, or too many L0 tables (slowdown, then stop).
 //
-// Thread-safe: concurrent readers and writers; writers are serialized,
-// background work runs in parallel with them. Readers hold mutex_ only to
+// Thread-safe: concurrent readers and writers; background work runs in
+// parallel with them. Writers queue up; the one at the head of the queue
+// (the leader) commits its own batch together with the batches queued
+// behind it (group commit): one WAL record, at most one fdatasync, one
+// memtable update for the whole group. Each write still gets its own
+// consecutive sequence numbers and is atomic on its own. Readers hold mutex_ only to
 // take references to the memtables and the Version, then read lock-free.
 //
 // I/O failures throw std::system_error. Damaged WAL data that recovery can't
@@ -197,6 +235,12 @@ public:
 
     void Put(const WriteOptions& options, std::string_view key, std::string_view value);
     void Delete(const WriteOptions& options, std::string_view key);
+
+    // Applies every update in `batch` atomically: readers see all of them or
+    // none, and after a crash recovery replays all of them or none. An empty
+    // batch is a no-op. Throws std::invalid_argument for a batch too large
+    // for one WAL record (256 MiB).
+    void Write(const WriteOptions& options, const WriteBatch& batch);
 
     // Returns the value, or std::nullopt if the key does not exist or was deleted.
     [[nodiscard]] std::optional<std::string> Get(const ReadOptions& options, std::string_view key) const;
@@ -265,6 +309,32 @@ public:
     // Block cache counters (all zero without a cache). A cache shared by
     // several DBs reports their combined use.
     [[nodiscard]] sstable::BlockCacheStats GetBlockCacheStats() const;
+    // True once a failed WAL or manifest write (or WAL sync) made the DB
+    // read-only. Reads keep working; every write, Flush() and compaction
+    // throws DbWriteError. Close the DB, fix the cause (e.g. free disk
+    // space), and reopen: recovery replays the WAL up to the last complete
+    // record, so every write that returned successfully is kept.
+    [[nodiscard]] bool IsReadOnly() const;
+    // Why the DB became read-only (empty while it is writable).
+    [[nodiscard]] std::string ReadOnlyReason() const;
+
+    // Text about the DB's state, or nullopt for an unknown name:
+    //   "kv.stats"                       everything below plus counters, as a report
+    //   "kv.levels"                      files and bytes per level
+    //   "kv.sstables"                    every live table: level, number, size, key range
+    //   "kv.num-files-at-level<N>"       number of tables in level N
+    //   "kv.approximate-memory-usage"    bytes in memtables + block cache
+    //   "kv.last-sequence"               sequence number of the latest write
+    //   "kv.read-only"                   "0", or "1: <reason>"
+    [[nodiscard]] std::optional<std::string> GetProperty(std::string_view name) const;
+
+    // Reads every block of every live table, verifying checksums and key
+    // order (see Options::paranoid_checks). Throws sstable::CorruptionError
+    // naming the first damaged table, or std::system_error on an I/O error.
+    void VerifyChecksums() const;
+
+    [[nodiscard]] TableCacheStats GetTableCacheStats() const;
+    [[nodiscard]] WriteStats GetWriteStats() const;
     [[nodiscard]] size_t NumLiveSnapshots() const;
     [[nodiscard]] uint64_t ManifestFileNumber() const;
 
@@ -278,11 +348,25 @@ private:
 
     DB(Options options, std::filesystem::path dir);
 
+    // A writer waiting in writers_ (lives on the writer's stack).
+    struct PendingWrite {
+        PendingWrite(const WriteBatch* b, bool s) : batch(b), sync(s) {}
+        const WriteBatch* batch;
+        bool sync;
+        bool done = false;
+        std::exception_ptr error;
+        std::condition_variable cv;
+    };
+
     void Recover();
-    void Write(const WriteOptions& options, ValueType type, std::string_view key, std::string_view value);
+    // Leader side of group commit: requires writer_mutex_; `self` is at the
+    // head of writers_. Returns the writers committed with it (self first).
+    std::vector<PendingWrite*> CommitGroupLocked(PendingWrite* self);
 
     // The *Locked helpers require writer_mutex_.
     void ThrowIfWriteFailedLocked() const;
+    // Makes the DB read-only (first reason wins) and wakes stalled writers.
+    void MarkReadOnly(const std::string& why);
     void MakeRoomForWrite();
     void RecordStall(uint64_t WriteStallStats::*counter, std::chrono::steady_clock::time_point start);
     void StartBackgroundThread();
@@ -306,9 +390,14 @@ private:
     std::vector<SequenceNumber> LiveSnapshotSequences() const;
     void FaultPoint(std::string_view point) const;
     void LockDirectory();
+    void OpenInfoLog();
+    [[nodiscard]] Logger* log() const noexcept { return logger_.get(); }
 
     const Options options_;
     const std::filesystem::path dir_;
+    // Open tables, at most max_open_files - 10 (see Options).
+    const std::shared_ptr<TableCache> table_cache_;
+    std::shared_ptr<Logger> logger_;  // set by Open() before anything else runs
     int lock_fd_{-1};
 
     // Lock order: writer_mutex_, then work_mutex_, then mutex_.
@@ -341,6 +430,13 @@ private:
 
     // Writer-only state (writer_mutex_).
     std::optional<WalWriter> wal_;
+    WriteStats write_stats_{};  // also read under mutex_ (written with both held)
+
+    // Queue of writers for group commit. queue_mutex_ is a leaf lock: it is
+    // taken after writer_mutex_ (never before) and nothing is acquired while
+    // holding it.
+    std::mutex queue_mutex_;
+    std::deque<PendingWrite*> writers_;
 
     // Work state (work_mutex_).
     std::optional<manifest::Writer> manifest_;
@@ -351,6 +447,8 @@ private:
     std::atomic<uint64_t> next_file_number_{1};
     // Set by a failed WAL or manifest write: the DB becomes read-only.
     std::atomic<bool> write_failed_{false};
+    mutable std::mutex read_only_mutex_;  // leaf lock
+    std::string read_only_reason_;
     mutable std::atomic<bool> simulated_crash_{false};  // a fault_injection_hook threw
 
     // Background thread state (mutex_).

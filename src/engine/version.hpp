@@ -18,8 +18,13 @@
 // view, and the tables it references stay open until the last reader drops it.
 
 #include "engine/internal_key.hpp"
+#include "engine/table_cache.hpp"
 #include "engine/version_edit.hpp"
 #include "table/table.hpp"
+
+#include <atomic>
+#include <filesystem>
+#include <system_error>
 
 #include <algorithm>
 #include <array>
@@ -33,10 +38,54 @@
 
 inline constexpr int kNumLevels = VersionEdit::kNumLevels;
 
-// A live table: what the manifest knows about it plus the open file.
+// Owns the file of one live table. Shared by every FileMeta that names the
+// table (a trivial move to another level makes a second FileMeta), and so
+// by every Version that contains it. Once compaction has committed a table's
+// deletion it calls MarkObsolete(); the file is unlinked when the last
+// Version (or iterator, or lookup) that may still read it lets go. Until
+// then a reader of an old Version can still (re)open the table through the
+// table cache, even after the cache evicted it.
+class TableFileLifetime {
+public:
+    TableFileLifetime(std::filesystem::path path, uint64_t number, std::weak_ptr<TableCache> cache)
+        : path_(std::move(path)), number_(number), cache_(std::move(cache)) {}
+
+    ~TableFileLifetime() {
+        if (!obsolete_.load()) return;
+        if (auto cache = cache_.lock()) cache->Evict(number_);
+        std::error_code ec;
+        std::filesystem::remove(path_, ec);  // a leftover file is removed on the next Open()
+    }
+
+    TableFileLifetime(const TableFileLifetime&) = delete;
+    TableFileLifetime& operator=(const TableFileLifetime&) = delete;
+
+    void MarkObsolete() noexcept { obsolete_ = true; }
+
+private:
+    const std::filesystem::path path_;
+    const uint64_t number_;
+    const std::weak_ptr<TableCache> cache_;
+    std::atomic<bool> obsolete_{false};
+};
+
+// A live table: what the manifest knows about it, plus how to read it.
+//
+// The DB fills in table_cache and lifetime: table() then opens the file on
+// demand through the cache (which bounds the number of open files). Tests
+// and tools may instead pass an already open table as pinned_table.
 struct FileMeta {
     TableFileInfo info;
-    std::shared_ptr<const sstable::Table> table;
+    std::shared_ptr<const sstable::Table> pinned_table{};
+    std::shared_ptr<TableCache> table_cache{};
+    std::shared_ptr<TableFileLifetime> lifetime{};
+
+    // The open table. Hold on to the result while reading from it: the
+    // cache may close its own reference at any time.
+    [[nodiscard]] std::shared_ptr<const sstable::Table> table() const {
+        if (pinned_table) return pinned_table;
+        return table_cache->Get(info.number);
+    }
 
     [[nodiscard]] std::string_view smallest_user_key() const { return info.smallest.user_key(); }
     [[nodiscard]] std::string_view largest_user_key() const { return info.largest.user_key(); }
@@ -162,7 +211,7 @@ public:
 private:
     static LookupResult Probe(const FileMeta& f, std::string_view key, SequenceNumber snapshot,
                               bool fill_cache) {
-        auto r = f.table->Get(key, snapshot, fill_cache);
+        auto r = f.table()->Get(key, snapshot, fill_cache);
         if (!r.found) return std::nullopt;
         if (r.is_deleted) return std::optional<std::string>{};
         return std::optional<std::string>{std::move(r.value)};

@@ -252,7 +252,7 @@ inline CompactionResult RunCompaction(const Compaction& c, const Version& versio
         // Compaction reads each input block once: don't let it flush the
         // block cache of the blocks readers actually use.
         for (const FileRef& f : which) {
-            children.push_back(std::make_unique<sstable::TableIterator>(f->table, /*fill_cache=*/false));
+            children.push_back(std::make_unique<sstable::TableIterator>(f->table(), /*fill_cache=*/false));
         }
     }
     sstable::MergingIterator input(std::move(children));

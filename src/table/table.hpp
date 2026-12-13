@@ -29,7 +29,11 @@ namespace sstable {
 
 class Table {
 public:
-    static std::unique_ptr<Table> Open(const std::filesystem::path& path, Options options = {}) {
+    // `cache_id` names this table's blocks in options.block_cache. 0 asks for
+    // a fresh id; a table cache that reopens an evicted table passes the id
+    // it got the first time, so blocks cached before the eviction still hit.
+    static std::unique_ptr<Table> Open(const std::filesystem::path& path, Options options = {},
+                                       uint64_t cache_id = 0) {
         auto file = std::make_unique<RandomAccessFile>(path);
         if (file->size() < Footer::kEncodedLength) {
             throw CorruptionError("file is too short to be an sstable: " + path.string());
@@ -40,7 +44,7 @@ public:
 
         std::unique_ptr<Table> table(new Table(std::move(file), options));
         if (table->options_.block_cache) {
-            table->cache_id_ = table->options_.block_cache->NewId();
+            table->cache_id_ = cache_id != 0 ? cache_id : table->options_.block_cache->NewId();
         }
         // The index and filter are always checksum-verified, regardless of options.
         table->index_block_ = std::make_unique<Block>(table->ReadBlock(footer.index_handle, true));
@@ -87,12 +91,39 @@ public:
         return GetResult{.found = true, .is_deleted = false, .value = std::string(it.value())};
     }
 
+    // Reads every data block with its checksum verified (whatever
+    // Options::verify_checksums says), bypassing the block cache, and checks
+    // that every entry is a valid internal key in strictly increasing order.
+    // Returns the number of entries. Throws CorruptionError (or
+    // std::system_error) on the first problem.
+    uint64_t VerifyChecksums() const {
+        uint64_t entries = 0;
+        std::string previous;
+        auto index = index_block_->NewIterator();
+        for (index.SeekToFirst(); index.Valid(); index.Next()) {
+            std::string_view handle_input = index.value();
+            const BlockHandle handle = BlockHandle::DecodeFrom(handle_input);
+            const Block block(ReadBlock(handle, /*verify=*/true));
+            auto it = block.NewIterator();
+            for (it.SeekToFirst(); it.Valid(); it.Next()) {
+                (void)ParseInternalKey(it.key());  // throws on a malformed key
+                if (entries > 0 && CompareInternalKeys(previous, it.key()) >= 0) {
+                    throw CorruptionError("keys out of order in " + file_->path().string());
+                }
+                previous.assign(it.key());
+                ++entries;
+            }
+        }
+        return entries;
+    }
+
     // Bloom filter probe only. False means the key is definitely absent.
     [[nodiscard]] bool KeyMayMatch(std::string_view user_key) const {
         return filter_.empty() || bloom::BloomFilterPolicy::KeyMayMatch(user_key, filter_);
     }
 
     [[nodiscard]] uint64_t FileSize() const noexcept { return file_->size(); }
+    [[nodiscard]] uint64_t CacheId() const noexcept { return cache_id_; }
     [[nodiscard]] const std::filesystem::path& path() const noexcept { return file_->path(); }
 
     // Two-level iterator over all entries (encoded internal keys) in order.

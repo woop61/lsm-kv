@@ -121,18 +121,29 @@ inline ParsedInternalKey ParseInternalKey(std::string_view encoded) {
     return ParsedInternalKey{encoded.substr(0, n), packed >> 8, static_cast<ValueType>(raw_type)};
 }
 
+// The user key part of an encoded internal key. A key too short to have a
+// trailer (only possible in damaged data) is all user key.
 inline std::string_view ExtractUserKey(std::string_view encoded) {
+    if (encoded.size() < kInternalKeyTrailerSize) return encoded;
     return encoded.substr(0, encoded.size() - kInternalKeyTrailerSize);
 }
 
+// The packed (sequence << 8 | type) trailer, 0 for a key too short to have one.
+inline uint64_t ExtractTrailer(std::string_view encoded) {
+    if (encoded.size() < kInternalKeyTrailerSize) return 0;
+    return coding::DecodeFixed64(encoded.data() + encoded.size() - kInternalKeyTrailerSize);
+}
+
 // Three-way comparison of encoded internal keys. Returns <0, 0, >0.
+// Total and memory-safe for any bytes, so a damaged block (read with
+// checksums off) can at worst yield wrong results, never a bad read.
 inline int CompareInternalKeys(std::string_view a, std::string_view b) {
     const int r = ExtractUserKey(a).compare(ExtractUserKey(b));
     if (r != 0) {
         return r;
     }
-    const uint64_t a_num = coding::DecodeFixed64(a.data() + a.size() - kInternalKeyTrailerSize);
-    const uint64_t b_num = coding::DecodeFixed64(b.data() + b.size() - kInternalKeyTrailerSize);
+    const uint64_t a_num = ExtractTrailer(a);
+    const uint64_t b_num = ExtractTrailer(b);
     if (a_num > b_num) return -1;  // newer entries first
     if (a_num < b_num) return 1;
     return 0;

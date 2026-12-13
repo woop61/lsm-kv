@@ -2,6 +2,7 @@
 
 // Thin RAII wrappers over POSIX file descriptors used by the SSTable code.
 
+#include "engine/posix_io.hpp"
 #include <cerrno>
 #include <cstdint>
 #include <filesystem>
@@ -27,7 +28,7 @@ namespace detail {
 class WritableFile {
 public:
     explicit WritableFile(const std::filesystem::path& path) : path_(path) {
-        fd_ = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        fd_ = io::Open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
         if (fd_ < 0) {
             detail::ThrowErrno("Failed to create file: " + path.string());
         }
@@ -42,7 +43,7 @@ public:
         const char* ptr = data.data();
         size_t left = data.size();
         while (left > 0) {
-            const ssize_t n = ::write(fd_, ptr, left);
+            const ssize_t n = io::Write(fd_, ptr, left, path_);
             if (n < 0) {
                 if (errno == EINTR) continue;
                 detail::ThrowErrno("Write failed: " + path_.string());
@@ -53,7 +54,7 @@ public:
     }
 
     void Sync() {
-        if (::fsync(fd_) < 0) {
+        if (io::Fsync(fd_, path_) < 0) {
             detail::ThrowErrno("fsync failed: " + path_.string());
         }
     }
@@ -76,7 +77,7 @@ private:
 class RandomAccessFile {
 public:
     explicit RandomAccessFile(const std::filesystem::path& path) : path_(path) {
-        fd_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        fd_ = io::Open(path, O_RDONLY | O_CLOEXEC);
         if (fd_ < 0) {
             detail::ThrowErrno("Failed to open file: " + path.string());
         }
@@ -102,8 +103,8 @@ public:
         std::string result(n, '\0');
         size_t done = 0;
         while (done < n) {
-            const ssize_t r = ::pread(fd_, result.data() + done, n - done,
-                                      static_cast<off_t>(offset + done));
+            const ssize_t r = io::PRead(fd_, result.data() + done, n - done,
+                                        static_cast<off_t>(offset + done), path_);
             if (r < 0) {
                 if (errno == EINTR) continue;
                 detail::ThrowErrno("pread failed: " + path_.string());
@@ -127,11 +128,11 @@ private:
 
 // fsync a directory so that a newly created / renamed entry is durable.
 inline void SyncDirectory(const std::filesystem::path& dir) {
-    const int fd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    const int fd = io::Open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (fd < 0) {
         detail::ThrowErrno("Failed to open directory: " + dir.string());
     }
-    if (::fsync(fd) < 0) {
+    if (io::Fsync(fd, dir) < 0) {
         const int saved = errno;
         ::close(fd);
         errno = saved;

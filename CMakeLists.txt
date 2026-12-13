@@ -1,5 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
-project(KVStore VERSION 0.1.0 LANGUAGES CXX)
+project(KVStore VERSION 0.2.0 LANGUAGES CXX)
+include(GNUInstallDirs)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -20,22 +21,29 @@ elseif(ENABLE_TSAN)
     add_link_options(-fsanitize=thread)
 endif()
 
-include(FetchContent)
-FetchContent_Declare(
-        googletest
-        GIT_REPOSITORY https://github.com/google/googletest.git
-        GIT_TAG        v1.14.0
-)
-set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
-FetchContent_MakeAvailable(googletest)
+# Tests, tools and examples are built by default only when this is the
+# top-level project (not when pulled in with add_subdirectory/FetchContent).
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+    set(KVSTORE_IS_TOP_LEVEL ON)
+else()
+    set(KVSTORE_IS_TOP_LEVEL OFF)
+endif()
+option(KVSTORE_BUILD_TESTS "Build the GoogleTest suite" ${KVSTORE_IS_TOP_LEVEL})
+option(KVSTORE_BUILD_TOOLS "Build db_bench, db_stress and the examples" ${KVSTORE_IS_TOP_LEVEL})
+option(KVSTORE_INSTALL "Generate install rules and a CMake package" ON)
 
-# Core library
+# Core library. Consumers link kvstore::kvstore and include "engine/db.hpp".
 add_library(kvstore_core STATIC
         src/engine/db.cpp
 )
+add_library(kvstore::kvstore ALIAS kvstore_core)
+set_target_properties(kvstore_core PROPERTIES OUTPUT_NAME kvstore EXPORT_NAME kvstore
+        POSITION_INDEPENDENT_CODE ON)
+target_compile_features(kvstore_core PUBLIC cxx_std_20)
 target_include_directories(kvstore_core
         PUBLIC
-        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src>
+        $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/kvstore>
 )
 find_package(Threads REQUIRED)
 target_link_libraries(kvstore_core PUBLIC Threads::Threads)
@@ -70,44 +78,108 @@ endfunction()
 kvstore_optional_codec(SNAPPY "${KVSTORE_WITH_SNAPPY}" snappy.h snappy KVSTORE_HAVE_SNAPPY)
 kvstore_optional_codec(ZSTD "${KVSTORE_WITH_ZSTD}" zstd.h zstd KVSTORE_HAVE_ZSTD)
 
-# Tools: randomized stress test (also the crash test's writer) and benchmark.
-add_executable(db_stress tools/db_stress.cpp)
-target_link_libraries(db_stress PRIVATE kvstore_core)
-add_executable(db_bench tools/db_bench.cpp)
-target_link_libraries(db_bench PRIVATE kvstore_core)
+if(KVSTORE_BUILD_TOOLS)
+    # Randomized stress test (also the crash test's writer), benchmark, example.
+    add_executable(db_stress tools/db_stress.cpp)
+    target_link_libraries(db_stress PRIVATE kvstore_core)
+    add_executable(db_bench tools/db_bench.cpp)
+    target_link_libraries(db_bench PRIVATE kvstore_core)
+    add_executable(example_basic examples/basic.cpp)
+    target_link_libraries(example_basic PRIVATE kvstore_core)
+endif()
 
-enable_testing()
-add_executable(unit_tests
-        tests/test_smoke.cpp
-        tests/test_skiplist.cpp
-        tests/test_memtable.cpp
-        tests/test_wal.cpp
-        tests/test_coding.cpp
-        tests/test_bloom_filter.cpp
-        tests/test_internal_key_format.cpp
-        tests/test_block.cpp
-        tests/test_sstable.cpp
-        tests/test_flush.cpp
-        tests/test_db.cpp
-        tests/test_manifest.cpp
-        tests/test_db_recovery.cpp
-        tests/test_compaction.cpp
-        tests/test_db_compaction.cpp
-        tests/test_iterators.cpp
-        tests/test_db_iterator.cpp
-        tests/test_db_background.cpp
-        tests/test_block_cache.cpp
-        tests/test_compression.cpp
-        tests/test_crash.cpp
-)
-target_link_libraries(unit_tests PRIVATE kvstore_core GTest::gtest_main)
-target_include_directories(unit_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests ${CMAKE_CURRENT_SOURCE_DIR}/tools)
-# The crash test spawns db_stress as the writer process it kills.
-add_dependencies(unit_tests db_stress)
-target_compile_definitions(unit_tests PRIVATE KVSTORE_DB_STRESS_PATH="$<TARGET_FILE:db_stress>")
+if(KVSTORE_BUILD_TESTS)
+    if(NOT KVSTORE_BUILD_TOOLS)
+        message(FATAL_ERROR "KVSTORE_BUILD_TESTS needs KVSTORE_BUILD_TOOLS (the crash test runs db_stress)")
+    endif()
+    include(FetchContent)
+    FetchContent_Declare(
+            googletest
+            GIT_REPOSITORY https://github.com/google/googletest.git
+            GIT_TAG        v1.14.0
+    )
+    set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
+    FetchContent_MakeAvailable(googletest)
 
-include(GoogleTest)
-gtest_discover_tests(unit_tests)
+    enable_testing()
+    add_executable(unit_tests
+            tests/test_smoke.cpp
+            tests/test_skiplist.cpp
+            tests/test_memtable.cpp
+            tests/test_wal.cpp
+            tests/test_coding.cpp
+            tests/test_bloom_filter.cpp
+            tests/test_internal_key_format.cpp
+            tests/test_block.cpp
+            tests/test_sstable.cpp
+            tests/test_flush.cpp
+            tests/test_db.cpp
+            tests/test_manifest.cpp
+            tests/test_db_recovery.cpp
+            tests/test_compaction.cpp
+            tests/test_db_compaction.cpp
+            tests/test_iterators.cpp
+            tests/test_db_iterator.cpp
+            tests/test_db_background.cpp
+            tests/test_block_cache.cpp
+            tests/test_compression.cpp
+            tests/test_crash.cpp
+            tests/test_table_cache.cpp
+            tests/test_write_batch.cpp
+            tests/test_disk_errors.cpp
+            tests/test_fuzz_regression.cpp
+            tests/test_observability.cpp
+    )
+    target_link_libraries(unit_tests PRIVATE kvstore_core GTest::gtest_main)
+    target_include_directories(unit_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests ${CMAKE_CURRENT_SOURCE_DIR}/tools
+            ${CMAKE_CURRENT_SOURCE_DIR}/fuzz)
+    target_compile_definitions(unit_tests PRIVATE KVSTORE_FUZZ_CORPUS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fuzz/corpus")
+    # The crash test spawns db_stress as the writer process it kills.
+    add_dependencies(unit_tests db_stress)
+    target_compile_definitions(unit_tests PRIVATE KVSTORE_DB_STRESS_PATH="$<TARGET_FILE:db_stress>")
 
-# A short multi-threaded stress run (several reopens, all codecs) as a test.
-add_test(NAME db_stress_short COMMAND db_stress --seconds=6 --rounds=3 --threads=4 --keys=4000 --seed=1)
+    include(GoogleTest)
+    gtest_discover_tests(unit_tests)
+
+    # A short multi-threaded stress run (several reopens, all codecs) as a test.
+    add_test(NAME db_stress_short COMMAND db_stress --seconds=6 --rounds=3 --threads=4 --keys=4000 --seed=1)
+    add_test(NAME example_basic COMMAND example_basic ${CMAKE_CURRENT_BINARY_DIR}/example_basic_db)
+endif()
+
+if(KVSTORE_INSTALL)
+    include(CMakePackageConfigHelpers)
+    install(TARGETS kvstore_core EXPORT kvstoreTargets
+            ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+            LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR})
+    install(DIRECTORY src/engine src/table
+            DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/kvstore
+            FILES_MATCHING PATTERN "*.hpp")
+    install(EXPORT kvstoreTargets NAMESPACE kvstore::
+            DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/kvstore)
+    configure_package_config_file(cmake/kvstoreConfig.cmake.in
+            ${CMAKE_CURRENT_BINARY_DIR}/kvstoreConfig.cmake
+            INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/kvstore)
+    write_basic_package_version_file(${CMAKE_CURRENT_BINARY_DIR}/kvstoreConfigVersion.cmake
+            COMPATIBILITY SameMinorVersion)
+    install(FILES ${CMAKE_CURRENT_BINARY_DIR}/kvstoreConfig.cmake
+            ${CMAKE_CURRENT_BINARY_DIR}/kvstoreConfigVersion.cmake
+            DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/kvstore)
+endif()
+
+# Fuzzers (clang only): one libFuzzer binary per target, plus a tool that
+# writes the seed corpus. See fuzz/fuzz_targets.hpp.
+option(KVSTORE_BUILD_FUZZERS "Build libFuzzer targets (requires clang)" OFF)
+if(KVSTORE_BUILD_FUZZERS)
+    if(NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        message(FATAL_ERROR "KVSTORE_BUILD_FUZZERS requires clang (libFuzzer)")
+    endif()
+    add_executable(fuzz_make_seed_corpus fuzz/make_seed_corpus.cpp)
+    target_link_libraries(fuzz_make_seed_corpus PRIVATE kvstore_core)
+    foreach(target wal table block manifest)
+        add_executable(fuzz_${target} fuzz/fuzz_main.cpp)
+        target_link_libraries(fuzz_${target} PRIVATE kvstore_core)
+        target_compile_definitions(fuzz_${target} PRIVATE KVFUZZ_TARGET="${target}")
+        target_compile_options(fuzz_${target} PRIVATE -fsanitize=fuzzer,address,undefined)
+        target_link_options(fuzz_${target} PRIVATE -fsanitize=fuzzer,address,undefined)
+    endforeach()
+endif()

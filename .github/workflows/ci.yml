@@ -45,3 +45,52 @@ jobs:
         run: ./build/db_stress --seconds=30 --rounds=6 --threads=8 --keys=20000
       - name: Benchmark
         run: ./build/db_bench --num=300000
+
+  fuzz:
+    # Each libFuzzer target for a short run from the seed corpus plus the
+    # saved crash inputs. A crash fails the job and uploads the input:
+    # add it to fuzz/corpus/<target>/ with the fix.
+    name: fuzz (libFuzzer, 60 s per target)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install compression libraries
+        run: sudo apt-get update && sudo apt-get install -y libsnappy-dev libzstd-dev
+      - name: Configure
+        run: >
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo
+          -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
+          -DKVSTORE_BUILD_FUZZERS=ON -DKVSTORE_BUILD_TESTS=OFF -DKVSTORE_BUILD_TOOLS=OFF
+      - name: Build
+        run: cmake --build build -j"$(nproc)"
+      - name: Fuzz
+        run: |
+          ./build/fuzz_make_seed_corpus corpus
+          mkdir -p artifacts
+          for t in wal table block manifest; do
+            if [ -d "fuzz/corpus/$t" ]; then cp fuzz/corpus/$t/* corpus/$t/; fi
+            ./build/fuzz_$t -max_total_time=60 -close_fd_mask=3 -artifact_prefix=artifacts/$t- corpus/$t
+          done
+      - name: Upload crashing inputs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-artifacts
+          path: artifacts/
+
+  install:
+    # The installed package works for a find_package() consumer.
+    name: install + find_package consumer
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and install the library only
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DKVSTORE_BUILD_TESTS=OFF -DKVSTORE_BUILD_TOOLS=OFF
+          cmake --build build -j"$(nproc)"
+          cmake --install build --prefix "$RUNNER_TEMP/kvstore"
+      - name: Build and run the consumer
+        run: |
+          cmake -S examples/consumer -B build-consumer -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/kvstore"
+          cmake --build build-consumer -j"$(nproc)"
+          ./build-consumer/consumer "$RUNNER_TEMP/consumer-db"
