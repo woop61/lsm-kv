@@ -17,7 +17,7 @@ int main(int argc, char** argv) {
         int n = 0;
         for (const std::string& seed : kvfuzz::Seeds(t.name)) {
             const auto path = out / t.name / ("seed-" + std::to_string(n++));
-            std::FILE* f = std::fopen(path.c_str(), "wb");
+            std::FILE* f = std::fopen(path.string().c_str(), "wb");
             if (f == nullptr) return 1;
             std::fwrite(seed.data(), 1, seed.size(), f);
             std::fclose(f);

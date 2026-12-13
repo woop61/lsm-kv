@@ -24,7 +24,7 @@
 #include <thread>
 #include <vector>
 
-#include <unistd.h>
+#include "engine/posix_io.hpp"
 
 namespace fs = std::filesystem;
 
@@ -318,7 +318,7 @@ int main(int argc, char** argv) {
         flags.CheckAllUsed();
         if (c.num == 0 || c.threads < 1) throw std::invalid_argument("need num > 0 and threads >= 1");
         const bool temp = db.empty();
-        c.db = temp ? fs::temp_directory_path() / ("db_bench_" + std::to_string(::getpid())) : fs::path(db);
+        c.db = temp ? fs::temp_directory_path() / ("db_bench_" + std::to_string(io::ProcessId())) : fs::path(db);
         Benchmark bench(std::move(c));
         bench.temp_dir_ = temp;
         bench.Run();

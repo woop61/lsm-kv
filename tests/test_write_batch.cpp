@@ -132,13 +132,13 @@ TEST(WalBatchTest, TornBatchIsDroppedAsAWhole) {
     const uint64_t full = fs::file_size(path);
     std::string bytes(full, '\0');
     {
-        std::FILE* f = std::fopen(path.c_str(), "rb");
+        std::FILE* f = std::fopen(path.string().c_str(), "rb");
         ASSERT_EQ(std::fread(bytes.data(), 1, full, f), full);
         std::fclose(f);
     }
     for (uint64_t cut = good + 1; cut < full; cut += 37) {
         {
-            std::FILE* f = std::fopen(path.c_str(), "wb");
+            std::FILE* f = std::fopen(path.string().c_str(), "wb");
             std::fwrite(bytes.data(), 1, cut, f);
             std::fclose(f);
         }
@@ -162,7 +162,7 @@ TEST(WalBatchTest, CorruptBatchIsRejected) {
     }
     // Flip a byte inside the entries: the CRC catches it.
     {
-        std::FILE* f = std::fopen(path.c_str(), "r+b");
+        std::FILE* f = std::fopen(path.string().c_str(), "r+b");
         std::fseek(f, static_cast<long>(wal::kHeaderSize + wal::kBatchHeaderSize + 2), SEEK_SET);
         std::fputc('Z', f);
         std::fclose(f);

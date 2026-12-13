@@ -48,12 +48,7 @@ private:
 // fsync a directory so that entries created or renamed in it are durable.
 // (Windows has no directory fsync; NTFS metadata is journaled.)
 inline void SyncDirectory(const std::filesystem::path& dir) {
-#ifdef _WIN32
-    (void)dir;
-#else
-    Fd fd(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (io::Fsync(fd.get(), dir) < 0) ThrowErrno(errno, "Failed to fsync directory: " + dir.string());
-#endif
+    if (io::SyncDirectory(dir) < 0) ThrowErrno(errno, "Failed to fsync directory: " + dir.string());
 }
 
 inline void SyncFile(const std::filesystem::path& path) {

@@ -16,8 +16,6 @@
 #include <utility>
 
 #include <fcntl.h>
-#include <sys/file.h>
-#include <unistd.h>
 
 namespace {
 
@@ -25,15 +23,8 @@ constexpr std::string_view kLockFileName = "LOCK";
 constexpr std::string_view kLogSuffix = ".log";
 
 void SyncDirectory(const std::filesystem::path& dir) {
-    const int fd = io::Open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (fd < 0) {
-        throw std::system_error(errno, std::generic_category(), "Failed to open directory: " + dir.string());
-    }
-    const int rc = io::Fsync(fd, dir);
-    const int err = errno;
-    ::close(fd);
-    if (rc < 0) {
-        throw std::system_error(err, std::generic_category(), "Failed to fsync directory: " + dir.string());
+    if (io::SyncDirectory(dir) < 0) {
+        throw std::system_error(errno, std::generic_category(), "Failed to fsync directory: " + dir.string());
     }
 }
 
@@ -219,7 +210,7 @@ std::unique_ptr<DB> DB::Open(const Options& options, const std::filesystem::path
     Logf(db->log(),
          "Opening %s: write_buffer_size=%zu max_open_files=%d block_cache_size=%zu compression=%s "
          "background_thread=%d paranoid_checks=%d",
-         dir.c_str(), options.write_buffer_size, options.max_open_files, options.block_cache_size,
+         dir.string().c_str(), options.write_buffer_size, options.max_open_files, options.block_cache_size,
          sstable::CompressionName(options.table_options.compression), options.use_background_thread ? 1 : 0,
          options.paranoid_checks ? 1 : 0);
     try {
@@ -1510,7 +1501,9 @@ uint64_t DB::ManifestFileNumber() const {
 namespace {
 
 
+#if defined(__GNUC__) || defined(__clang__)
 std::string Printf(const char* format, ...) __attribute__((format(printf, 1, 2)));
+#endif
 std::string Printf(const char* format, ...) {
     char buf[512];
     va_list args;

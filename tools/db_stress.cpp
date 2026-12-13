@@ -35,7 +35,7 @@
 #include <thread>
 #include <vector>
 
-#include <unistd.h>
+#include "engine/posix_io.hpp"
 
 namespace fs = std::filesystem;
 
@@ -306,7 +306,7 @@ int RunStress(const Config& c) {
     fs::path dir = c.db;
     const bool temp_dir = dir.empty();
     if (temp_dir) {
-        dir = fs::temp_directory_path() / ("db_stress_" + std::to_string(::getpid()));
+        dir = fs::temp_directory_path() / ("db_stress_" + std::to_string(io::ProcessId()));
     }
     fs::remove_all(dir);
 
@@ -358,7 +358,7 @@ int RunStress(const Config& c) {
                 static_cast<unsigned long long>(counters.snapshot_reads.load()),
                 static_cast<unsigned long long>(counters.compactions.load()));
     if (temp_dir && !failures.failed()) fs::remove_all(dir);
-    if (failures.failed() && temp_dir) std::fprintf(stderr, "database kept in %s\n", dir.c_str());
+    if (failures.failed() && temp_dir) std::fprintf(stderr, "database kept in %s\n", dir.string().c_str());
     return failures.failed() ? 1 : 0;
 }
 
@@ -379,7 +379,7 @@ int RunCrashWriter(const Config& c, uint64_t start, uint64_t num_keys) {
         }
         // Unbuffered: the line must be out the moment the op is acknowledged.
         const std::string line = std::to_string(i) + "\n";
-        if (::write(STDOUT_FILENO, line.data(), line.size()) != static_cast<ssize_t>(line.size())) return 1;
+        if (std::fwrite(line.data(), 1, line.size(), stdout) != line.size() || std::fflush(stdout) != 0) return 1;
     }
 }
 

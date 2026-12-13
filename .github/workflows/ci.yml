@@ -46,6 +46,39 @@ jobs:
       - name: Benchmark
         run: ./build/db_bench --num=300000
 
+  macos:
+    # Apple clang + libc++, with ASan/UBSan: fsync instead of fdatasync,
+    # /dev/fd instead of /proc, BSD flock.
+    name: test (macOS, clang, ASan)
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install compression libraries
+        run: brew install snappy zstd
+      - name: Configure
+        run: >
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DENABLE_ASAN=ON
+          -DCMAKE_PREFIX_PATH="$(brew --prefix)"
+      - name: Build
+        run: cmake --build build -j"$(sysctl -n hw.ncpu)"
+      - name: Test
+        run: ctest --test-dir build --output-on-failure -j"$(sysctl -n hw.ncpu)" --timeout 300
+
+  windows:
+    # MSVC: the Win32 file layer (CreateFileW + FILE_SHARE_DELETE, ReadFile
+    # with offsets, FlushFileBuffers, LockFileEx). No codecs; the crash test
+    # (fork/SIGKILL) is POSIX-only.
+    name: test (Windows, MSVC)
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+      - name: Build
+        run: cmake --build build --config Release --parallel
+      - name: Test
+        run: ctest --test-dir build -C Release --output-on-failure -j 4 --timeout 300
+
   fuzz:
     # Each libFuzzer target for a short run from the seed corpus plus the
     # saved crash inputs. A crash fails the job and uploads the input:

@@ -8,6 +8,9 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     add_compile_options(-Wall -Wextra -Wpedantic -Wshadow -Wconversion)
+elseif(MSVC)
+    # /Zc:__cplusplus so __cplusplus is honest; /utf-8 for the sources.
+    add_compile_options(/W3 /permissive- /Zc:__cplusplus /utf-8 /EHsc /bigobj)
 endif()
 
 option(ENABLE_ASAN "Enable Address/Undefined Sanitizer" OFF)
@@ -48,6 +51,11 @@ target_include_directories(kvstore_core
 )
 find_package(Threads REQUIRED)
 target_link_libraries(kvstore_core PUBLIC Threads::Threads)
+if(WIN32)
+    # <windows.h> without min/max macros; the CRT's POSIX names without warnings.
+    target_compile_definitions(kvstore_core PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS
+            _CRT_NONSTDC_NO_WARNINGS)
+endif()
 
 # Optional block compression libraries. AUTO uses a library when it is
 # installed; ON fails the configure step without it; OFF never uses it.
@@ -100,6 +108,7 @@ if(KVSTORE_BUILD_TESTS)
             GIT_TAG        v1.14.0
     )
     set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
+    set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)  # MSVC: same runtime as the tests
     FetchContent_MakeAvailable(googletest)
 
     enable_testing()

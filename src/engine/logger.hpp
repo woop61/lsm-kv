@@ -36,7 +36,11 @@ class FileLogger final : public Logger {
 public:
     // Opens `path` for appending; throws std::system_error on failure.
     explicit FileLogger(const std::filesystem::path& path) {
-        file_ = std::fopen(path.c_str(), "ae");
+#if defined(__linux__)
+        file_ = std::fopen(path.string().c_str(), "ae");  // e = O_CLOEXEC
+#else
+        file_ = std::fopen(path.string().c_str(), "a");
+#endif
         if (file_ == nullptr) {
             throw std::system_error(errno, std::generic_category(), "Failed to open info log " + path.string());
         }
@@ -53,7 +57,11 @@ public:
         const auto micros =
                 std::chrono::duration_cast<std::chrono::microseconds>(now.time_since_epoch()).count() % 1000000;
         std::tm tm{};
+#ifdef _WIN32
+        ::localtime_s(&tm, &secs);
+#else
         ::localtime_r(&secs, &tm);
+#endif
         char stamp[64];
         std::snprintf(stamp, sizeof(stamp), "%04d-%02d-%02dT%02d:%02d:%02d.%06lld %zx ", tm.tm_year + 1900,
                       tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec, static_cast<long long>(micros),

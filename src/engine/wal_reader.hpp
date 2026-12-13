@@ -17,7 +17,6 @@
 #include <utility>
 
 #include <fcntl.h>
-#include <unistd.h>
 
 struct WalRecord {
     ValueType type{ValueType::kTypeValue};
@@ -55,7 +54,7 @@ public:
 
     ~WalReader() {
         if (fd_ >= 0) {
-            ::close(fd_);
+            io::Close(fd_);
         }
     }
 
