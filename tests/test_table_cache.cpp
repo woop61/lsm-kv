@@ -8,6 +8,7 @@
 #include <atomic>
 #include <filesystem>
 #include <map>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -27,10 +28,17 @@ void WriteTable(const fs::path& dir, uint64_t number, const std::string& prefix,
     ASSERT_TRUE(sstable::FlushMemTable(mem, dir, number, options).has_value());
 }
 
-size_t OpenFdCount() {
-    size_t n = 0;
-    for ([[maybe_unused]] const auto& e : fs::directory_iterator("/proc/self/fd")) ++n;
-    return n;
+// Open descriptors of this process, where the platform lists them
+// (/proc/self/fd on Linux, /dev/fd on macOS); nullopt elsewhere.
+std::optional<size_t> OpenFdCount() {
+    for (const char* dir : {"/proc/self/fd", "/dev/fd"}) {
+        std::error_code ec;
+        if (!fs::is_directory(dir, ec)) continue;
+        size_t n = 0;
+        for ([[maybe_unused]] const auto& e : fs::directory_iterator(dir)) ++n;
+        return n;
+    }
+    return std::nullopt;
 }
 
 TEST(OpenTableCacheTest, OpensOnDemandAndEvictsLeastRecentlyUsed) {
@@ -187,11 +195,12 @@ TEST(DBTableCacheTest, OpenFileDescriptorsStayBounded) {
         auto db = DB::Open(ManyTablesOptions(1000), dir.path());
         FillTables(*db, model, 60);
     }
-    const size_t baseline = OpenFdCount();
+    const std::optional<size_t> baseline = OpenFdCount();
+    if (!baseline) GTEST_SKIP() << "this platform doesn't list open descriptors";
     auto db = DB::Open(ManyTablesOptions(15), dir.path());  // 5 tables
     for (const auto& [k, v] : model) ASSERT_EQ(db->Get(ReadOptions{}, k), v);
-    // 5 tables + WAL + manifest + LOCK (+ slack for the test runner).
-    EXPECT_LE(OpenFdCount(), baseline + 5 + 3 + 2);
+    // 5 tables + WAL + manifest + LOCK + LOG (+ slack for the test runner).
+    EXPECT_LE(*OpenFdCount(), *baseline + 5 + 4 + 2);
     EXPECT_LE(db->GetTableCacheStats().open_tables, 5u);
 }
 

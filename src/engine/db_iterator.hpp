@@ -7,7 +7,8 @@
 // DBIterator on top that turns it into what a user expects: each live user
 // key once, with its newest value visible at the iterator's snapshot.
 //
-//   DBIterator                    user keys, snapshot filtering, bounds
+//   DBIterator                    user keys, snapshot filtering, bounds,
+//                                 range tombstones of every source
 //     MergingIterator
 //       MemTableIterator          active memtable
 //       MemTableIterator ...      immutable memtables
@@ -21,13 +22,17 @@
 // open until the iterator lets go of them.
 
 #include "engine/memtable.hpp"
+#include "engine/merge_operator.hpp"
 #include "engine/version.hpp"
 #include "table/format.hpp"
 #include "table/iterator.hpp"
+#include "table/prefix_extractor.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -73,9 +78,26 @@ private:
 class LevelIterator final : public sstable::InternalIterator {
 public:
     explicit LevelIterator(std::vector<FileRef> files, bool fill_cache = true)
-        : files_(std::move(files)), fill_cache_(fill_cache) {
-        largest_.reserve(files_.size());
-        for (const FileRef& f : files_) largest_.push_back(sstable::EncodeInternalKey(f->info.largest));
+        : all_files_(std::move(files)), fill_cache_(fill_cache) {
+        SetView(all_files_);
+    }
+
+    // Prefix mode: the level shrinks to the tables that overlap the keys
+    // with this prefix ([prefix, PrefixSuccessor(prefix))) and whose bloom
+    // filter may hold it.
+    void SetPrefix(const std::optional<std::string>& prefix) override {
+        if (!prefix) {
+            SetView(all_files_);
+            return;
+        }
+        const std::optional<std::string> end = sstable::PrefixSuccessor(*prefix);
+        std::vector<FileRef> view;
+        for (const FileRef& f : all_files_) {
+            if (f->EndsBefore(*prefix)) continue;
+            if (end && f->smallest_user_key() >= *end) break;
+            if (f->table()->PrefixMayMatch(*prefix)) view.push_back(f);
+        }
+        SetView(std::move(view));
     }
 
     [[nodiscard]] bool Valid() const override { return table_ && table_->Valid(); }
@@ -154,8 +176,18 @@ private:
         }
     }
 
-    std::vector<FileRef> files_;
-    std::vector<std::string> largest_;  // encoded largest key per table
+    void SetView(std::vector<FileRef> files) {
+        files_ = std::move(files);
+        largest_.clear();
+        largest_.reserve(files_.size());
+        for (const FileRef& f : files_) largest_.push_back(sstable::EncodeInternalKey(f->info.largest));
+        table_.reset();
+        index_ = files_.size();
+    }
+
+    std::vector<FileRef> all_files_;
+    std::vector<FileRef> files_;        // the tables in view (all, or the prefix's)
+    std::vector<std::string> largest_;  // encoded largest key per table in view
     bool fill_cache_;
     std::unique_ptr<sstable::TableIterator> table_;
     size_t index_ = 0;
@@ -180,12 +212,21 @@ private:
 // or std::system_error on a damaged or unreadable table.
 class DBIterator {
 public:
+    // `prefix_extractor` with `prefix_same_as_start`: prefix mode, see Seek().
     DBIterator(std::unique_ptr<sstable::InternalIterator> iter, SequenceNumber sequence,
-               std::optional<std::string> lower_bound, std::optional<std::string> upper_bound)
-        : iter_(std::move(iter)),
+               std::optional<std::string> lower_bound, std::optional<std::string> upper_bound,
+               std::shared_ptr<const sstable::PrefixExtractor> prefix_extractor = nullptr,
+               bool prefix_same_as_start = false, sstable::RangeTombstonesRef range_tombstones = nullptr,
+               std::shared_ptr<const MergeOperator> merge_operator = nullptr)
+        : range_tombstones_(std::move(range_tombstones)),
+          merge_operator_(std::move(merge_operator)),
+          iter_(std::move(iter)),
           sequence_(sequence),
           lower_(std::move(lower_bound)),
-          upper_(std::move(upper_bound)) {}
+          upper_(std::move(upper_bound)),
+          prefix_extractor_(prefix_same_as_start ? std::move(prefix_extractor) : nullptr),
+          lo_(lower_),
+          hi_(upper_) {}
 
     // Keeps `version` alive as long as the iterator: its table files are not
     // deleted (and can be reopened by the table cache) while it is in use.
@@ -198,66 +239,75 @@ public:
 
     // Requires Valid(). Views stay valid until the iterator moves.
     [[nodiscard]] std::string_view key() const {
-        return direction_ == kForward ? sstable::ExtractUserKey(iter_->key()) : std::string_view(saved_key_);
+        return OnIterEntry() ? sstable::ExtractUserKey(iter_->key()) : std::string_view(saved_key_);
     }
     [[nodiscard]] std::string_view value() const {
-        return direction_ == kForward ? iter_->value() : std::string_view(saved_value_);
+        return OnIterEntry() ? iter_->value() : std::string_view(saved_value_);
     }
 
     // The sequence number the iterator reads at.
     [[nodiscard]] SequenceNumber sequence() const noexcept { return sequence_; }
 
+    // The prefix the iterator is confined to (prefix mode, after a Seek or
+    // SeekForPrev to a key in the extractor's domain).
+    [[nodiscard]] const std::optional<std::string>& prefix() const noexcept { return prefix_; }
+
+    // Total order: SeekToFirst and SeekToLast leave prefix mode.
     void SeekToFirst() {
-        if (lower_) {
-            Seek(*lower_);
-            return;
-        }
+        SetPrefix(std::nullopt);
         direction_ = kForward;
         ClearSaved();
-        iter_->SeekToFirst();
+        if (lo_) {
+            iter_->Seek(sstable::EncodeInternalKey(*lo_, sequence_, kValueTypeForSeek));
+        } else {
+            iter_->SeekToFirst();
+        }
         FindNextUserEntry(false);
     }
 
     void SeekToLast() {
+        SetPrefix(std::nullopt);
+        PositionAtLast();
+    }
+
+    // First key >= target (and within bounds).
+    //
+    // Prefix mode (ReadOptions::prefix_same_as_start): if `target` is in the
+    // extractor's domain, the iterator then only shows keys with target's
+    // prefix, in both directions, and stops at the end of the prefix. Tables
+    // whose bloom filter says they lack the prefix are not read at all.
+    void Seek(std::string_view target) {
+        SetPrefixFor(target);
+        direction_ = kForward;
+        ClearSaved();
+        if (lo_ && target < *lo_) target = *lo_;
+        // Versions newer than the snapshot sort first; skip them right away.
+        iter_->Seek(sstable::EncodeInternalKey(target, sequence_, kValueTypeForSeek));
+        FindNextUserEntry(false);
+    }
+
+    // Last key <= target (and within bounds). Prefix mode as for Seek().
+    void SeekForPrev(std::string_view target) {
+        SetPrefixFor(target);
+        if (hi_ && target >= *hi_) {
+            PositionAtLast();
+            return;
+        }
         direction_ = kReverse;
         ClearSaved();
-        if (upper_) {
-            // The first internal key of `upper` sorts before every version of
-            // it; the entry before that is the last one below the bound.
-            iter_->Seek(sstable::EncodeInternalKey(*upper_, kMaxSequenceNumber, ValueType::kTypeValue));
-            if (iter_->Valid()) {
-                iter_->Prev();
-            } else {
-                iter_->SeekToLast();
-            }
+        if (lo_ && target < *lo_) {
+            Invalidate();
+            return;
+        }
+        // (target, 0, deletion) sorts after every version of target: step
+        // back from the first entry after it.
+        iter_->Seek(sstable::EncodeInternalKey(target, 0, ValueType::kTypeDeletion));
+        if (iter_->Valid()) {
+            iter_->Prev();
         } else {
             iter_->SeekToLast();
         }
         FindPrevUserEntry();
-    }
-
-    // First key >= target (and within bounds).
-    void Seek(std::string_view target) {
-        direction_ = kForward;
-        ClearSaved();
-        if (lower_ && target < *lower_) target = *lower_;
-        // Versions newer than the snapshot sort first; skip them right away.
-        iter_->Seek(sstable::EncodeInternalKey(target, sequence_, ValueType::kTypeValue));
-        FindNextUserEntry(false);
-    }
-
-    // Last key <= target (and within bounds).
-    void SeekForPrev(std::string_view target) {
-        if (upper_ && target >= *upper_) {
-            SeekToLast();
-            return;
-        }
-        Seek(target);
-        if (!Valid()) {
-            SeekToLast();
-        } else if (key() != target) {
-            Prev();
-        }
     }
 
     void Next() {
@@ -271,11 +321,11 @@ public:
             } else {
                 iter_->Next();
             }
-            saved_value_.clear();
-        } else {
+        } else if (!merged_) {
             saved_key_.assign(sstable::ExtractUserKey(iter_->key()));
             iter_->Next();
         }
+        // (After a merge iter_ is already past the operands it combined.)
         // Skip the remaining (older) versions of saved_key_.
         skip_key_ = saved_key_;
         FindNextUserEntry(true);
@@ -284,15 +334,15 @@ public:
     void Prev() {
         if (!valid_) return;
         if (direction_ == kForward) {
-            // iter_ is on the shown entry: walk back past every version of
-            // this key, so iter_ ends before its first entry.
-            saved_key_.assign(sstable::ExtractUserKey(iter_->key()));
-            for (;;) {
-                iter_->Prev();
-                if (!iter_->Valid()) break;
-                if (sstable::ExtractUserKey(iter_->key()) < saved_key_) break;
-            }
+            // Walk back past every version of the shown key, so iter_ ends
+            // before its first entry. (iter_ is on the shown entry, or after
+            // a merge somewhere past the key, possibly at the end.)
+            std::string shown(key());  // key() may view saved_key_ itself
+            saved_key_ = std::move(shown);
+            if (!iter_->Valid()) iter_->SeekToLast();
+            while (iter_->Valid() && sstable::ExtractUserKey(iter_->key()) >= saved_key_) iter_->Prev();
             direction_ = kReverse;
+            merged_ = false;
             if (!iter_->Valid()) {
                 Invalidate();
                 return;
@@ -304,9 +354,63 @@ public:
 private:
     enum Direction { kForward, kReverse };
 
+    // Last visible key below hi_.
+    void PositionAtLast() {
+        direction_ = kReverse;
+        ClearSaved();
+        if (hi_) {
+            // The first internal key of `hi_` sorts before every version of
+            // it; the entry before that is the last one below the bound.
+            iter_->Seek(sstable::EncodeInternalKey(*hi_, kMaxSequenceNumber, ValueType::kTypeRangeDeletion));
+            if (iter_->Valid()) {
+                iter_->Prev();
+            } else {
+                iter_->SeekToLast();
+            }
+        } else {
+            iter_->SeekToLast();
+        }
+        FindPrevUserEntry();
+    }
+
+    void SetPrefixFor(std::string_view target) {
+        if (!prefix_extractor_ || !prefix_extractor_->InDomain(target)) {
+            SetPrefix(std::nullopt);
+            return;
+        }
+        const std::string_view prefix = prefix_extractor_->Transform(target);
+        if (!target.starts_with(prefix)) {
+            throw std::logic_error("PrefixExtractor::Transform must return leading bytes of the key");
+        }
+        if (!prefix_ || *prefix_ != prefix) SetPrefix(std::string(prefix));
+    }
+
+    // Enters (or, with nullopt, leaves) prefix mode: the effective bounds
+    // become the user's bounds intersected with the prefix's key range.
+    void SetPrefix(std::optional<std::string> prefix) {
+        if (!prefix && !prefix_) return;
+        prefix_ = std::move(prefix);
+        lo_ = lower_;
+        hi_ = upper_;
+        if (prefix_) {
+            if (!lo_ || *lo_ < *prefix_) lo_ = *prefix_;
+            if (auto end = sstable::PrefixSuccessor(*prefix_); end && (!hi_ || *end < *hi_)) hi_ = std::move(end);
+        }
+        iter_->SetPrefix(prefix_);
+    }
+
+    // Hidden by a range tombstone the iterator's snapshot can see.
+    bool RangeDeleted(const sstable::ParsedInternalKey& e) const {
+        return range_tombstones_ && range_tombstones_->Covers(e.user_key, e.sequence, sequence_);
+    }
+
+    // Whether key()/value() come straight from iter_ (forward, no merge).
+    bool OnIterEntry() const { return direction_ == kForward && !merged_; }
+
     void ClearSaved() {
         saved_key_.clear();
         saved_value_.clear();
+        merged_ = false;
     }
 
     void Invalidate() {
@@ -315,21 +419,51 @@ private:
         ClearSaved();
     }
 
+    // Forward, iter_ on a visible merge operand: combines it with the
+    // older versions of its key up to a base (value, tombstone, range
+    // tombstone, or none), leaving iter_ just past what it consumed.
+    void MergeForward() {
+        saved_key_.assign(sstable::ExtractUserKey(iter_->key()));
+        std::vector<std::string> operands{std::string(iter_->value())};  // newest first
+        std::optional<std::string> base;
+        for (iter_->Next(); iter_->Valid(); iter_->Next()) {
+            const sstable::ParsedInternalKey e = sstable::ParseInternalKey(iter_->key());
+            if (e.user_key != saved_key_) break;
+            if (e.sequence > sequence_) continue;  // can't happen (older versions follow), but harmless
+            if (e.type == ValueType::kTypeMerge && !RangeDeleted(e)) {
+                operands.emplace_back(iter_->value());
+                continue;
+            }
+            if (e.type == ValueType::kTypeValue && !RangeDeleted(e)) base.emplace(iter_->value());
+            iter_->Next();
+            break;
+        }
+        std::reverse(operands.begin(), operands.end());
+        saved_value_ = ApplyMerge(merge_operator_.get(), saved_key_, base ? &*base : nullptr, operands);
+        merged_ = true;
+        valid_ = true;
+    }
+
     // Forward: from the current internal entry, find the first visible live
     // entry. With `skipping`, entries of user keys <= skip_key_ are hidden.
     void FindNextUserEntry(bool skipping) {
         for (; iter_->Valid(); iter_->Next()) {
             const sstable::ParsedInternalKey e = sstable::ParseInternalKey(iter_->key());
-            if (upper_ && e.user_key >= *upper_) break;
+            if (hi_ && e.user_key >= *hi_) break;
             if (e.sequence > sequence_) continue;  // newer than our snapshot
             if (skipping && e.user_key <= skip_key_) continue;  // older version of a handled key
-            if (e.type == ValueType::kTypeDeletion) {
+            if (e.type == ValueType::kTypeDeletion || RangeDeleted(e)) {
                 // Hide this key's older versions too.
                 skip_key_.assign(e.user_key);
                 skipping = true;
                 continue;
             }
+            if (e.type == ValueType::kTypeMerge) {
+                MergeForward();
+                return;
+            }
             valid_ = true;
+            merged_ = false;
             saved_key_.clear();
             return;
         }
@@ -337,47 +471,72 @@ private:
     }
 
     // Backward: iter_ is at (or before) the last entry of the key to show.
-    // Walk back through that key's versions; the newest visible one is the
-    // last met. Stop at the first entry of a smaller key once a live value
-    // has been found.
+    // Walk back through that key's versions, oldest to newest, keeping the
+    // state they add up to: nothing (deleted), a value, plus the merge
+    // operands written after it. Stop at the first entry of a smaller key
+    // once the state is live.
     void FindPrevUserEntry() {
-        ValueType value_type = ValueType::kTypeDeletion;
+        bool live = false;
+        bool has_base = false;
+        operands_.clear();  // oldest first
+        ClearSaved();
         while (iter_->Valid()) {
             const sstable::ParsedInternalKey e = sstable::ParseInternalKey(iter_->key());
-            if (lower_ && e.user_key < *lower_) break;
+            if (lo_ && e.user_key < *lo_) break;
             if (e.sequence <= sequence_) {
-                if (value_type != ValueType::kTypeDeletion && e.user_key < saved_key_) {
-                    break;  // saved_key_ holds a live value; e belongs to an earlier key
+                if (live && e.user_key < saved_key_) {
+                    break;  // saved_key_ is live; e belongs to an earlier key
                 }
-                value_type = e.type;
-                if (e.type == ValueType::kTypeDeletion) {
-                    ClearSaved();
+                if (e.type == ValueType::kTypeDeletion || RangeDeleted(e)) {
+                    live = false;
+                    has_base = false;
+                    operands_.clear();
+                } else if (e.type == ValueType::kTypeMerge) {
+                    if (!live) saved_value_.clear();
+                    live = true;
+                    saved_key_.assign(e.user_key);
+                    operands_.emplace_back(iter_->value());
                 } else {
+                    live = true;
+                    has_base = true;
+                    operands_.clear();
                     saved_key_.assign(e.user_key);
                     saved_value_.assign(iter_->value());
                 }
             }
             iter_->Prev();
         }
-        if (value_type == ValueType::kTypeDeletion) {
+        if (!live) {
             Invalidate();
-        } else {
-            valid_ = true;
-            direction_ = kReverse;
+            return;
         }
+        if (!operands_.empty()) {
+            const std::string base = saved_value_;
+            saved_value_ = ApplyMerge(merge_operator_.get(), saved_key_, has_base ? &base : nullptr, operands_);
+        }
+        valid_ = true;
+        direction_ = kReverse;
     }
 
     std::shared_ptr<const Version> version_;  // declared first: destroyed after iter_
+    const sstable::RangeTombstonesRef range_tombstones_;  // of every source, merged
+    const std::shared_ptr<const MergeOperator> merge_operator_;
     std::unique_ptr<sstable::InternalIterator> iter_;
     const SequenceNumber sequence_;
-    const std::optional<std::string> lower_;
+    const std::optional<std::string> lower_;  // the user's bounds
     const std::optional<std::string> upper_;
+    const std::shared_ptr<const sstable::PrefixExtractor> prefix_extractor_;  // null unless prefix mode
+    std::optional<std::string> prefix_;  // current prefix (prefix mode)
+    std::optional<std::string> lo_;      // effective bounds: user's, narrowed to prefix_
+    std::optional<std::string> hi_;
 
     Direction direction_ = kForward;
     bool valid_ = false;
-    std::string saved_key_;    // reverse: shown key; forward (in Next): key to skip
-    std::string saved_value_;  // reverse: shown value
+    bool merged_ = false;      // forward: the shown entry is a merge result (in saved_*)
+    std::string saved_key_;    // reverse / merged: shown key; forward (in Next): key to skip
+    std::string saved_value_;  // reverse / merged: shown value
     std::string skip_key_;
+    std::vector<std::string> operands_;  // reverse: merge operands of the key being assembled
 };
 
 // Builds the iterator stack over the given memtables (newest first) and
@@ -386,28 +545,57 @@ inline std::unique_ptr<DBIterator> NewDBIterator(const std::vector<std::shared_p
                                                  const std::shared_ptr<const Version>& version,
                                                  SequenceNumber sequence, std::optional<std::string> lower_bound,
                                                  std::optional<std::string> upper_bound,
-                                                 bool fill_cache = true) {
+                                                 bool fill_cache = true,
+                                                 std::shared_ptr<const sstable::PrefixExtractor> prefix_extractor = nullptr,
+                                                 bool prefix_same_as_start = false,
+                                                 std::shared_ptr<const MergeOperator> merge_operator = nullptr) {
     std::vector<std::unique_ptr<sstable::InternalIterator>> children;
-    for (const auto& mem : memtables) children.push_back(std::make_unique<MemTableIterator>(mem));
+    std::vector<sstable::RangeTombstone> tombstones;
+    auto collect = [&](const std::vector<sstable::RangeTombstone>& from) {
+        for (const auto& t : from) {
+            if (t.seq <= sequence) tombstones.push_back(t);  // newer ones never apply
+        }
+    };
+    for (const auto& mem : memtables) {
+        children.push_back(std::make_unique<MemTableIterator>(mem));
+        if (mem->HasRangeTombstones()) collect(mem->RangeTombstones());
+    }
+    auto collect_table = [&](const FileRef& f) {
+        if (f->info.num_range_deletions == 0) return;  // don't open tables without any
+        if (const auto& t = f->table()->RangeTombstones()) {
+            std::vector<sstable::RangeTombstone> from;
+            t->AppendTo(from);
+            collect(from);
+        }
+    };
 
     // Tables entirely outside [lower, upper) can't contribute.
     auto in_bounds = [&](const FileRef& f) {
-        if (lower_bound && f->largest_user_key() < *lower_bound) return false;
+        if (lower_bound && f->EndsBefore(*lower_bound)) return false;
         if (upper_bound && f->smallest_user_key() >= *upper_bound) return false;
         return true;
     };
     for (const FileRef& f : version->levels[0]) {
-        if (in_bounds(f)) children.push_back(std::make_unique<sstable::TableIterator>(f->table(), fill_cache));
+        if (!in_bounds(f)) continue;
+        children.push_back(std::make_unique<sstable::TableIterator>(f->table(), fill_cache));
+        collect_table(f);
     }
     for (int level = 1; level < kNumLevels; ++level) {
         std::vector<FileRef> files;
         for (const FileRef& f : version->levels[static_cast<size_t>(level)]) {
-            if (in_bounds(f)) files.push_back(f);
+            if (!in_bounds(f)) continue;
+            files.push_back(f);
+            collect_table(f);
         }
         if (!files.empty()) children.push_back(std::make_unique<LevelIterator>(std::move(files), fill_cache));
     }
     auto it = std::make_unique<DBIterator>(std::make_unique<sstable::MergingIterator>(std::move(children)), sequence,
-                                           std::move(lower_bound), std::move(upper_bound));
+                                           std::move(lower_bound), std::move(upper_bound),
+                                           std::move(prefix_extractor), prefix_same_as_start,
+                                           tombstones.empty() ? nullptr
+                                                              : std::make_shared<const sstable::FragmentedRangeTombstones>(
+                                                                        tombstones),
+                                           std::move(merge_operator));
     it->PinVersion(version);
     return it;
 }

@@ -15,7 +15,7 @@
 #include <thread>
 #include <vector>
 
-#include <unistd.h>
+#include "engine/posix_io.hpp"
 
 namespace fs = std::filesystem;
 
@@ -26,7 +26,7 @@ protected:
     void SetUp() override {
         const auto* info = ::testing::UnitTest::GetInstance()->current_test_info();
         dir_ = fs::temp_directory_path() /
-               ("lsm_db_" + std::string(info->name()) + "_" + std::to_string(::getpid()));
+               ("lsm_db_" + std::string(info->name()) + "_" + std::to_string(io::ProcessId()));
         fs::remove_all(dir_);
     }
     void TearDown() override {

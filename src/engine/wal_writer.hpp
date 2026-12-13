@@ -19,8 +19,6 @@
 #include <utility>
 
 #include <fcntl.h>
-#include <sys/stat.h>
-#include <unistd.h>
 
 class WalWriter {
 public:
@@ -126,7 +124,7 @@ public:
 
     void Close() noexcept {
         if (fd_ >= 0) {
-            ::close(fd_);
+            io::Close(fd_);
             fd_ = -1;
         }
     }

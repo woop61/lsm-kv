@@ -13,7 +13,20 @@ An embedded key-value store for C++20, built as a log-structured merge tree
 - **Leveled compaction in the background.** Writes slow down, then stop,
   when compaction falls behind, instead of letting reads degrade.
 - **Bloom filters, a block cache, and a cap on open files.** Optional Snappy
-  or zstd block compression.
+  or zstd block compression. Prefix bloom filters let prefix seeks skip
+  tables that don't have the prefix.
+- **Range deletes, batched reads and merges.** `DeleteRange` removes a key
+  range with one tombstone. `MultiGet` reads many keys from one consistent
+  view. `Merge` does read-modify-write (counters, appends) without reading
+  first.
+- **Compaction hooks and throttling.** A compaction filter can drop or
+  rewrite values as compaction passes them; a TTL filter is included. A rate
+  limiter caps compaction's disk bandwidth.
+- **Checkpoints and incremental backups.** `CreateCheckpoint` makes an
+  openable copy with hard links. `BackupEngine` keeps verified, deduplicated
+  backups and restores them.
+- **Linux, macOS and Windows.** POSIX I/O, plus a Win32 layer for Windows
+  (MSVC). All three are tested in CI.
 - **Crash safety you can check.** Recovery handles a torn WAL tail. A failed
   disk write makes the DB read-only instead of corrupting it. All of this is
   covered by fault-injection, SIGKILL crash, stress and fuzz tests.
@@ -50,8 +63,14 @@ snapshots and `GetProperty("kv.stats")`.
 
 ## Building
 
-You need CMake 3.20 or newer and a C++20 compiler (GCC 12+ or Clang 16+).
-It runs on Linux and other POSIX systems.
+You need CMake 3.20 or newer and a C++20 compiler: GCC 12+, Clang 16+ (or
+Apple clang 15+), or MSVC 2022. It runs on Linux, macOS and other POSIX
+systems, and on Windows 10 or later.
+
+On Windows, build with the Visual Studio generator
+(`cmake -S . -B build -A x64`, then `cmake --build build --config Release`).
+Directory fsyncs are no-ops there, since NTFS journals its metadata, and the
+SIGKILL crash test is skipped.
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
@@ -99,12 +118,17 @@ every option and method.
 
 | Call | What it does |
 |---|---|
-| `DB::Open(options, dir)` | Opens or creates a database. Recovers from the WAL and manifest after a crash. Holds a `flock` on `dir/LOCK`. |
+| `DB::Open(options, dir)` | Opens or creates a database. Recovers from the WAL and manifest after a crash. Holds an exclusive lock on `dir/LOCK` (`flock`, or `LockFileEx` on Windows). |
 | `Put` / `Delete` / `Write(batch)` | Writes. `WriteOptions::sync` waits for `fdatasync`. |
+| `DeleteRange(begin, end)` | Deletes every key in `[begin, end)` with one range tombstone, whatever the range's size. |
+| `Merge(key, operand)` | Stores an operand. Readers and compaction combine operands through `Options::merge_operator`. See [`merge_operator.hpp`](src/engine/merge_operator.hpp). |
 | `Get(read_options, key)` | Point lookup. Returns `std::nullopt` if the key is missing or deleted. |
+| `MultiGet(read_options, keys)` | Many lookups from one consistent view, in one call. |
 | `NewIterator(read_options)` | Ordered iterator: `Seek`, `SeekForPrev`, `Next`, `Prev`, optional `[lower_bound, upper_bound)`. |
 | `GetSnapshot()` | Pins a consistent view. Read it with `ReadOptions::snapshot = s->sequence()`. |
 | `Flush()`, `CompactRange(begin, end)` | Manual flush and compaction. |
+| `CreateCheckpoint(dir)` | Writes an openable copy of the DB: tables are hard-linked, the WALs copied. Writers pause only while the WALs are copied. |
+| `BackupEngine` | Incremental backups in a directory: `CreateNewBackup`, `VerifyBackup`, `RestoreDBFromBackup`, `PurgeOldBackups`. See [`backup_engine.hpp`](src/engine/backup_engine.hpp). |
 | `GetProperty(name)` | `"kv.stats"`, `"kv.levels"`, `"kv.sstables"`, `"kv.num-files-at-level<N>"`, `"kv.approximate-memory-usage"`, `"kv.read-only"`, ... |
 | `VerifyChecksums()` | Reads every block of every table and checks it. |
 | `IsReadOnly()`, `ReadOnlyReason()` | See [errors](#errors-and-durability). |
@@ -122,6 +146,10 @@ every option and method.
 | `level0_slowdown_writes_trigger` / `level0_stop_writes_trigger` | 8 / 12 | Write throttling when L0 piles up. |
 | `info_log` | `dir/LOG` | Human-readable event log. The previous run's log is kept as `LOG.old`. Pass a `NullLogger` to turn it off. |
 | `paranoid_checks` | off | Verify every table on `Open`, and read back every new table before it is committed. |
+| `prefix_extractor` | none | E.g. `sstable::NewFixedPrefixExtractor(8)`. Adds key prefixes to the bloom filters. With `ReadOptions::prefix_same_as_start`, a seek stays within the target's prefix and skips tables without it. |
+| `merge_operator` | none | Needed for `Merge`. `UInt64AddOperator` and `StringAppendOperator` are included. |
+| `compaction_filter` | none | Sees the newest value of each key that no snapshot can see, and may keep, drop or rewrite it. `TtlCompactionFilter` drops expired values (see [`compaction_filter.hpp`](src/engine/compaction_filter.hpp)). |
+| `rate_limiter` | none | `std::make_shared<sstable::RateLimiter>(bytes_per_sec)`. Charged for compaction reads and writes only. Adjustable at runtime, and can be shared between DBs. |
 
 ## Errors and durability
 
@@ -161,7 +189,7 @@ work is retried. If flushes keep failing, writers stall and then throw
 | File | Contents |
 |---|---|
 | `NNNNNN.log` | WAL for one memtable. CRC32-framed records; a batch is one record. |
-| `NNNNNN.sst` | Sorted table: data blocks, bloom filter, index, footer. Each block is checksummed and optionally compressed. |
+| `NNNNNN.sst` | Sorted table: data blocks, index, then meta blocks found through a metaindex (bloom filter, range tombstones, properties such as the prefix extractor's name), and a footer. Each block is checksummed; data blocks may be compressed. Format v1 tables (no metaindex) are still read. |
 | `MANIFEST-NNNNNN` | Log of version edits: live tables per level, WAL number, sequence. |
 | `CURRENT` | Name of the live manifest, replaced atomically. |
 | `LOCK`, `LOG`, `LOG.old` | Process lock, info log. |
@@ -174,7 +202,7 @@ The format comments are at the top of
 ## Testing
 
 ```sh
-ctest --test-dir build -j                          # everything (about 450 tests)
+ctest --test-dir build -j                          # everything (about 530 tests)
 ./build/unit_tests --gtest_filter='DiskError*'     # one area
 ```
 
@@ -192,8 +220,12 @@ What the suite covers:
     soak that checks no acknowledged write is ever lost.
 - **Crash test.** `tests/test_crash.cpp` SIGKILLs a writer process at random
   points and checks the recovered state against the writes it acknowledged.
-- **Stress.** `db_stress` runs concurrent puts, deletes, reads, scans,
-  snapshots and compactions against an exact model, with reopens.
+- **Stress.** `db_stress` runs concurrent puts, deletes, range deletes,
+  reads, MultiGets, scans, snapshots and compactions against an exact
+  model, with reopens.
+- **Model tests.** Randomized operation sequences (including merges, range
+  deletes, snapshots, flushes, compactions and reopens) are checked against
+  an in-memory model in `test_delete_range.cpp` and `test_merge.cpp`.
 - **Fuzzing.** [`fuzz/fuzz_targets.hpp`](fuzz/fuzz_targets.hpp) fuzzes the
   WAL, SSTable, block and manifest parsers.
   - Every build runs them on thousands of deterministic mutations
@@ -211,6 +243,7 @@ What the suite covers:
 CI runs on every pull request:
 
 - the suite under ASan+UBSan and under TSan, with Snappy and zstd;
+- the suite on macOS (Apple clang, ASan) and Windows (MSVC);
 - a Release build without codecs, a longer stress run and the benchmark;
 - each fuzzer for a short run;
 - an install plus `find_package` consumer build.
@@ -223,7 +256,15 @@ CI runs on every pull request:
 ```
 
 `db_bench --help` lists the workloads: `fillseq`, `fillrandom`, `overwrite`,
-`readrandom`, `readseq`, `readreverse` and `seekrandom`.
+`readrandom`, `readseq`, `readreverse` and `seekrandom`. Others cover the newer
+features: `multireadrandom`, `prefixscan` and `prefixmiss` (with
+`--prefix_len`), `mergerandom`, and `readwhilecompacting` (with
+`--compaction_rate`).
+
+[docs/BENCHMARKS.md](docs/BENCHMARKS.md) has measured numbers and what they
+mean: MultiGet, prefix bloom filters (seeks to absent prefixes are 4.5x
+faster), merge throughput, and how accurately the compaction rate limiter
+holds its rate.
 
 ## License
 

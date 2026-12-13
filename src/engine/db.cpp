@@ -1,4 +1,5 @@
 #include "engine/db.hpp"
+#include "engine/file_util.hpp"
 #include "engine/posix_io.hpp"
 #include "table/compression.hpp"
 
@@ -15,8 +16,6 @@
 #include <utility>
 
 #include <fcntl.h>
-#include <sys/file.h>
-#include <unistd.h>
 
 namespace {
 
@@ -24,15 +23,8 @@ constexpr std::string_view kLockFileName = "LOCK";
 constexpr std::string_view kLogSuffix = ".log";
 
 void SyncDirectory(const std::filesystem::path& dir) {
-    const int fd = io::Open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (fd < 0) {
-        throw std::system_error(errno, std::generic_category(), "Failed to open directory: " + dir.string());
-    }
-    const int rc = io::Fsync(fd, dir);
-    const int err = errno;
-    ::close(fd);
-    if (rc < 0) {
-        throw std::system_error(err, std::generic_category(), "Failed to fsync directory: " + dir.string());
+    if (io::SyncDirectory(dir) < 0) {
+        throw std::system_error(errno, std::generic_category(), "Failed to fsync directory: " + dir.string());
     }
 }
 
@@ -88,19 +80,6 @@ std::vector<std::pair<ParsedFileName, std::filesystem::path>> ListDbFiles(const 
     return out;
 }
 
-// Result of a lookup in one memtable or table: nullopt = not there, keep
-// looking in older data; otherwise the final answer (nullopt inside = deleted).
-template <typename R>
-std::optional<std::optional<std::string>> Resolve(R&& r) {
-    if (!r.found) {
-        return std::nullopt;
-    }
-    if (r.is_deleted) {
-        return std::optional<std::string>{};
-    }
-    return std::optional<std::string>{std::move(r.value)};
-}
-
 // Reject oversized records before touching the WAL, so a bad argument is
 // never mistaken for a WAL failure.
 void CheckSizes(std::string_view key, std::string_view value) {
@@ -119,6 +98,20 @@ std::string DescribeCurrentException() {
     } catch (...) {
         return "unknown error";
     }
+}
+
+std::string FormatBytes(uint64_t bytes) {
+    char buf[32];
+    if (bytes >= (uint64_t{1} << 30)) {
+        std::snprintf(buf, sizeof(buf), "%.2f GiB", static_cast<double>(bytes) / static_cast<double>(1 << 30));
+    } else if (bytes >= (uint64_t{1} << 20)) {
+        std::snprintf(buf, sizeof(buf), "%.2f MiB", static_cast<double>(bytes) / static_cast<double>(1 << 20));
+    } else if (bytes >= 1024) {
+        std::snprintf(buf, sizeof(buf), "%.2f KiB", static_cast<double>(bytes) / 1024.0);
+    } else {
+        std::snprintf(buf, sizeof(buf), "%llu B", static_cast<unsigned long long>(bytes));
+    }
+    return buf;
 }
 
 // A batch must fit in one WAL record (with room for the batch header).
@@ -143,6 +136,12 @@ Options WithBlockCache(Options options) {
     if (!options.table_options.block_cache && options.block_cache_size > 0) {
         options.table_options.block_cache = std::make_shared<sstable::BlockCache>(options.block_cache_size);
     }
+    if (!options.table_options.prefix_extractor) {
+        options.table_options.prefix_extractor = options.prefix_extractor;
+    }
+    // Flushes use table_options: the limiter only belongs to compaction.
+    if (!options.rate_limiter) options.rate_limiter = options.table_options.rate_limiter;
+    options.table_options.rate_limiter.reset();
     return options;
 }
 
@@ -175,10 +174,7 @@ DB::~DB() {
     }
     wal_.reset();
     manifest_.reset();
-    if (lock_fd_ >= 0) {
-        ::flock(lock_fd_, LOCK_UN);
-        ::close(lock_fd_);
-    }
+    dir_lock_.reset();
 }
 
 std::unique_ptr<DB> DB::Open(const Options& options, const std::filesystem::path& dir) {
@@ -214,7 +210,7 @@ std::unique_ptr<DB> DB::Open(const Options& options, const std::filesystem::path
     Logf(db->log(),
          "Opening %s: write_buffer_size=%zu max_open_files=%d block_cache_size=%zu compression=%s "
          "background_thread=%d paranoid_checks=%d",
-         dir.c_str(), options.write_buffer_size, options.max_open_files, options.block_cache_size,
+         dir.string().c_str(), options.write_buffer_size, options.max_open_files, options.block_cache_size,
          sstable::CompressionName(options.table_options.compression), options.use_background_thread ? 1 : 0,
          options.paranoid_checks ? 1 : 0);
     try {
@@ -229,15 +225,10 @@ std::unique_ptr<DB> DB::Open(const Options& options, const std::filesystem::path
 
 void DB::LockDirectory() {
     const auto path = dir_ / kLockFileName;
-    lock_fd_ = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
-    if (lock_fd_ < 0) {
-        throw std::system_error(errno, std::generic_category(), "Failed to open lock file: " + path.string());
-    }
-    if (::flock(lock_fd_, LOCK_EX | LOCK_NB) < 0) {
-        const int err = errno;
-        ::close(lock_fd_);
-        lock_fd_ = -1;
-        throw std::system_error(err, std::generic_category(),
+    try {
+        dir_lock_ = std::make_unique<fileutil::FileLock>(path);
+    } catch (const fileutil::FileLockBusy& e) {
+        throw std::system_error(e.code(),
                                 "Database is already open by another process or DB instance: " + dir_.string());
     }
 }
@@ -516,6 +507,72 @@ void DB::DeleteObsoleteFiles() {
             std::error_code ec;
             std::filesystem::remove(path, ec);
         }
+    }
+}
+
+CheckpointInfo DB::CreateCheckpoint(const std::filesystem::path& target) {
+    if (std::filesystem::exists(target)) {
+        throw std::invalid_argument("checkpoint directory already exists: " + target.string());
+    }
+    std::filesystem::path tmp = target;
+    tmp += ".tmp";
+    std::filesystem::remove_all(tmp);
+    std::filesystem::create_directory(tmp);
+    try {
+        CheckpointInfo info;
+        manifest::VersionState state;
+        std::shared_ptr<const Version> pinned;  // keeps the tables on disk until linked
+        {
+            std::lock_guard writer(writer_mutex_);
+            std::lock_guard work(work_mutex_);
+            ThrowIfWriteFailedLocked();
+            if (wal_) {
+                try {
+                    wal_->Sync();
+                } catch (...) {
+                    MarkReadOnly("WAL sync failed: " + DescribeCurrentException());
+                    throw;
+                }
+            }
+            state = version_;
+            {
+                std::shared_lock lock(mutex_);
+                pinned = current_;
+                info.sequence = last_sequence_;
+            }
+            // Every WAL the manifest still needs (immutable memtables' and
+            // the active one). No writer and no flush can run: their sizes
+            // are final for this checkpoint.
+            for (const auto& [parsed, path] : ListDbFiles(dir_)) {
+                if (parsed.type != FileType::kLog || parsed.number < state.log_number) continue;
+                info.wal_bytes += fileutil::CopyFile(path, tmp / path.filename()).bytes;
+                ++info.wal_files;
+            }
+            const uint64_t manifest_number = next_file_number_++;
+            state.next_file_number = next_file_number_.load();
+            state.last_sequence = std::max(state.last_sequence, info.sequence);
+            {
+                manifest::Writer writer_file(manifest::ManifestFileName(tmp, manifest_number));
+                writer_file.AddRecord(state.Snapshot());
+            }
+            manifest::SetCurrentFile(tmp, manifest_number);
+        }
+        for (const auto& [number, table] : state.files) {
+            const auto from = sstable::TableFileName(dir_, number);
+            if (fileutil::LinkOrCopyFile(from, tmp / from.filename())) ++info.linked_table_files;
+            ++info.table_files;
+        }
+        fileutil::SyncDirectory(tmp);
+        io::Rename(tmp, target);
+        fileutil::SyncDirectory(target.parent_path().empty() ? std::filesystem::path(".") : target.parent_path());
+        Logf(log(), "Checkpoint %s: sequence %llu, %zu tables (%zu linked), %zu WALs (%s)", target.string().c_str(),
+             static_cast<unsigned long long>(info.sequence), info.table_files, info.linked_table_files,
+             info.wal_files, FormatBytes(info.wal_bytes).c_str());
+        return info;
+    } catch (...) {
+        std::error_code ec;
+        std::filesystem::remove_all(tmp, ec);
+        throw;
     }
 }
 
@@ -999,7 +1056,10 @@ void DB::BackgroundLoop() {
             if (error) {
                 // Stays until a flush succeeds; stalled writers and
                 // WaitForBackgroundWork() report it.
-                bg_error_ = error;
+                // Moved, not copied: this thread must hold no reference to
+                // the exception once it lets go of mutex_ (the refcount is
+                // invisible to TSan, and a stalled writer may be reading it).
+                bg_error_ = std::move(error);
                 ++stall_stats_.background_errors;
             }
         }
@@ -1058,44 +1118,79 @@ void DB::Delete(const WriteOptions& options, std::string_view key) {
     Write(options, batch);
 }
 
+void DB::Merge(const WriteOptions& options, std::string_view key, std::string_view operand) {
+    if (!options_.merge_operator) throw std::logic_error("DB::Merge needs Options::merge_operator");
+    CheckSizes(key, operand);
+    WriteBatch batch;
+    batch.Merge(key, operand);
+    Write(options, batch);
+}
+
+void DB::DeleteRange(const WriteOptions& options, std::string_view begin, std::string_view end) {
+    CheckSizes(begin, end);
+    if (begin > end) throw std::invalid_argument("DeleteRange: begin > end");
+    if (begin == end) return;
+    WriteBatch batch;
+    batch.DeleteRange(begin, end);
+    Write(options, batch);
+}
+
+// Takes references under mutex_; reads then go on without it: memtables are
+// safe for lock-free readers and the Version is immutable, so a slow table
+// read never holds up a writer.
+DB::ReadView DB::GetReadView(const ReadOptions& options) const {
+    ReadView view;
+    std::shared_lock lock(mutex_);
+    view.snapshot = options.snapshot.value_or(last_sequence_);
+    view.memtables.reserve(1 + imm_.size());
+    view.memtables.push_back(mem_);
+    for (auto it = imm_.rbegin(); it != imm_.rend(); ++it) view.memtables.push_back(it->mem);
+    view.version = current_;
+    return view;
+}
+
+std::optional<std::string> DB::LookupKey(const ReadView& view, std::string_view key, bool fill_cache) const {
+    LookupState state(key, view.snapshot, options_.merge_operator.get());
+    for (const auto& mem : view.memtables) {
+        state.AddCoveringTombstone(mem->MaxCoveringTombstone(key, view.snapshot));
+        mem->ForEachVersion(key, view.snapshot, [&](ValueType type, SequenceNumber seq, std::string_view value) {
+            return state.AddVersion(type, seq, value);
+        });
+        if (state.EndSource()) return state.Result();
+    }
+    view.version->Lookup(state, fill_cache);
+    state.Finalize();
+    return state.Result();
+}
+
 std::optional<std::string> DB::Get(const ReadOptions& options, std::string_view key) const {
-    // Take references under mutex_, then read without it: memtables are
-    // safe for lock-free readers and the Version is immutable, so a slow
-    // table read never holds up a writer.
-    SequenceNumber snapshot = 0;
-    std::vector<std::shared_ptr<const MemTable>> memtables;
-    std::shared_ptr<const Version> version;
-    {
-        std::shared_lock lock(mutex_);
-        snapshot = options.snapshot.value_or(last_sequence_);
-        memtables.reserve(1 + imm_.size());
-        memtables.push_back(mem_);
-        for (auto it = imm_.rbegin(); it != imm_.rend(); ++it) memtables.push_back(it->mem);
-        version = current_;
-    }
-    for (const auto& mem : memtables) {
-        if (auto r = Resolve(mem->Get(key, snapshot))) {
-            return std::move(*r);
+    return LookupKey(GetReadView(options), key, options.fill_cache);
+}
+
+std::vector<std::optional<std::string>> DB::MultiGet(const ReadOptions& options,
+                                                     const std::vector<std::string_view>& keys) const {
+    std::vector<std::optional<std::string>> out(keys.size());
+    if (keys.empty()) return out;
+    const ReadView view = GetReadView(options);
+    std::vector<size_t> order(keys.size());
+    for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return keys[a] < keys[b]; });
+    for (size_t n = 0; n < order.size(); ++n) {
+        const size_t i = order[n];
+        if (n > 0 && keys[order[n - 1]] == keys[i]) {
+            out[i] = out[order[n - 1]];
+            continue;
         }
+        out[i] = LookupKey(view, keys[i], options.fill_cache);
     }
-    if (auto r = version->Get(key, snapshot, options.fill_cache)) {
-        return std::move(*r);
-    }
-    return std::nullopt;
+    return out;
 }
 
 std::unique_ptr<DBIterator> DB::NewIterator(const ReadOptions& options) const {
-    SequenceNumber snapshot = 0;
-    std::vector<std::shared_ptr<const MemTable>> memtables;
-    std::shared_ptr<const Version> version;
-    {
-        std::shared_lock lock(mutex_);
-        snapshot = options.snapshot.value_or(last_sequence_);
-        memtables.push_back(mem_);
-        for (auto it = imm_.rbegin(); it != imm_.rend(); ++it) memtables.push_back(it->mem);
-        version = current_;
-    }
-    return NewDBIterator(memtables, version, snapshot, options.lower_bound, options.upper_bound, options.fill_cache);
+    ReadView view = GetReadView(options);
+    return NewDBIterator(view.memtables, view.version, view.snapshot, options.lower_bound, options.upper_bound,
+                         options.fill_cache, options_.table_options.prefix_extractor, options.prefix_same_as_start,
+                         options_.merge_operator);
 }
 
 SequenceNumber DB::LastSequence() const {
@@ -1279,7 +1374,9 @@ void DB::CompactLocked(const Compaction& c) {
         // Step 1.
         result = RunCompaction(c, *current_, LiveSnapshotSequences(), dir_, options_.table_options,
                                options_.compaction.target_file_size, [this] { return next_file_number_++; },
-                               [this] { return ShuttingDown(); });
+                               [this] { return ShuttingDown(); },
+                               CompactionHooks{options_.merge_operator.get(), options_.compaction_filter.get(),
+                                               options_.rate_limiter});
         FaultPoint("compaction:after_tables_written");
         try {
             for (const auto& which : c.inputs) {
@@ -1319,6 +1416,7 @@ void DB::CompactLocked(const Compaction& c) {
             stats_.bytes_read += c.InputBytes();
             stats_.bytes_written += result.bytes_written;
             stats_.entries_dropped += result.entries_dropped;
+            stats_.entries_filtered += result.entries_filtered;
         }
     }
     state_changed_.notify_all();  // writers stalled on L0 may continue
@@ -1405,21 +1503,10 @@ uint64_t DB::ManifestFileNumber() const {
 
 namespace {
 
-std::string FormatBytes(uint64_t bytes) {
-    char buf[32];
-    if (bytes >= (uint64_t{1} << 30)) {
-        std::snprintf(buf, sizeof(buf), "%.2f GiB", static_cast<double>(bytes) / static_cast<double>(1 << 30));
-    } else if (bytes >= (uint64_t{1} << 20)) {
-        std::snprintf(buf, sizeof(buf), "%.2f MiB", static_cast<double>(bytes) / static_cast<double>(1 << 20));
-    } else if (bytes >= 1024) {
-        std::snprintf(buf, sizeof(buf), "%.2f KiB", static_cast<double>(bytes) / 1024.0);
-    } else {
-        std::snprintf(buf, sizeof(buf), "%llu B", static_cast<unsigned long long>(bytes));
-    }
-    return buf;
-}
 
+#if defined(__GNUC__) || defined(__clang__)
 std::string Printf(const char* format, ...) __attribute__((format(printf, 1, 2)));
+#endif
 std::string Printf(const char* format, ...) {
     char buf[512];
     va_list args;
@@ -1521,6 +1608,14 @@ std::optional<std::string> DB::GetProperty(std::string_view name) const {
                       static_cast<unsigned long long>(compaction.failed), FormatBytes(compaction.bytes_read).c_str(),
                       FormatBytes(compaction.bytes_written).c_str(),
                       static_cast<unsigned long long>(compaction.entries_dropped));
+        if (options_.rate_limiter) {
+            const auto rl = options_.rate_limiter->GetStats();
+            out += Printf("Rate limiter: %s/s, %s charged, %llu of %llu requests waited (%.3f s)\n",
+                          FormatBytes(options_.rate_limiter->GetBytesPerSecond()).c_str(),
+                          FormatBytes(rl.bytes).c_str(), static_cast<unsigned long long>(rl.waits),
+                          static_cast<unsigned long long>(rl.requests),
+                          std::chrono::duration<double>(rl.wait_time).count());
+        }
         const uint64_t lookups = cache.hits + cache.misses;
         out += Printf("Block cache: %s / %s, hit rate %.1f%% (%llu hits, %llu misses), %llu evictions\n",
                       FormatBytes(cache.usage).c_str(), FormatBytes(cache.capacity).c_str(),

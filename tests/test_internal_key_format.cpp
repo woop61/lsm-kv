@@ -66,15 +66,15 @@ TEST(InternalKeyFormatTest, NewerVersionSortsFirst) {
 
 TEST(FooterTest, RoundTrip) {
     Footer footer;
-    footer.filter_handle = {123, 456};
+    footer.meta_handle = {123, 456};
     footer.index_handle = {uint64_t{1} << 40, 789};
     std::string encoded;
     footer.EncodeTo(encoded);
     ASSERT_EQ(encoded.size(), Footer::kEncodedLength);
 
     const Footer decoded = Footer::DecodeFrom(encoded);
-    EXPECT_EQ(decoded.filter_handle.offset, 123u);
-    EXPECT_EQ(decoded.filter_handle.size, 456u);
+    EXPECT_EQ(decoded.meta_handle.offset, 123u);
+    EXPECT_EQ(decoded.meta_handle.size, 456u);
     EXPECT_EQ(decoded.index_handle.offset, uint64_t{1} << 40);
     EXPECT_EQ(decoded.index_handle.size, 789u);
 }

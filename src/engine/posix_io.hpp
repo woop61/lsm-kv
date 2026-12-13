@@ -11,7 +11,9 @@
 // installed. Every file the DB reads or writes goes through here: WAL,
 // SSTables, manifest, CURRENT and directory fsyncs.
 
+#include <algorithm>
 #include <atomic>
+#include <climits>
 #include <cerrno>
 #include <cstddef>
 #include <filesystem>
@@ -21,9 +23,36 @@
 #include <system_error>
 #include <utility>
 
+#include <cstdint>
+#include <limits>
+
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <sys/types.h>
+
+#ifdef _WIN32
+// Windows: files are opened with CreateFileW and FILE_SHARE_DELETE (so, as on
+// POSIX, a file can be renamed over or deleted while open), then wrapped in
+// a CRT descriptor; pread is ReadFile with an OVERLAPPED offset, fsync is
+// FlushFileBuffers, directories need no fsync.
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <io.h>
+#include <windows.h>
+#ifdef _MSC_VER
+using ssize_t = std::ptrdiff_t;
+using mode_t = int;
+#endif
+#ifndef O_CLOEXEC
+#define O_CLOEXEC 0
+#endif
+#else
 #include <unistd.h>
+#endif
 
 namespace io {
 
@@ -95,23 +124,93 @@ public:
     ScopedFaultHook& operator=(const ScopedFaultHook&) = delete;
 };
 
+#ifdef _WIN32
+namespace win {
+inline int ErrnoFromWin32(DWORD err) {
+    switch (err) {
+        case ERROR_FILE_NOT_FOUND:
+        case ERROR_PATH_NOT_FOUND: return ENOENT;
+        case ERROR_ACCESS_DENIED:
+        case ERROR_SHARING_VIOLATION: return EACCES;
+        case ERROR_FILE_EXISTS:
+        case ERROR_ALREADY_EXISTS: return EEXIST;
+        case ERROR_DISK_FULL:
+        case ERROR_HANDLE_DISK_FULL: return ENOSPC;
+        case ERROR_HANDLE_EOF: return 0;
+        default: return EIO;
+    }
+}
+inline HANDLE Handle(int fd) { return reinterpret_cast<HANDLE>(::_get_osfhandle(fd)); }
+}  // namespace win
+#endif
+
 inline int Open(const std::filesystem::path& path, int flags, mode_t mode = 0) {
     if (const Fault f = CheckFault(Op::kOpen, path)) {
         errno = f.error;
         return -1;
     }
+#ifdef _WIN32
+    (void)mode;
+    DWORD access = 0;
+    switch (flags & (_O_RDONLY | _O_WRONLY | _O_RDWR)) {
+        case _O_WRONLY: access = GENERIC_WRITE; break;
+        case _O_RDWR: access = GENERIC_READ | GENERIC_WRITE; break;
+        default: access = GENERIC_READ; break;
+    }
+    DWORD disposition = OPEN_EXISTING;
+    if ((flags & _O_CREAT) && (flags & _O_TRUNC)) {
+        disposition = CREATE_ALWAYS;
+    } else if (flags & _O_CREAT) {
+        disposition = OPEN_ALWAYS;
+    } else if (flags & _O_TRUNC) {
+        disposition = TRUNCATE_EXISTING;
+    }
+    const HANDLE h = ::CreateFileW(path.c_str(), access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                   nullptr, disposition, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        errno = win::ErrnoFromWin32(::GetLastError());
+        return -1;
+    }
+    int crt_flags = _O_BINARY;
+    if (flags & _O_APPEND) crt_flags |= _O_APPEND;
+    if ((flags & (_O_WRONLY | _O_RDWR)) == 0) crt_flags |= _O_RDONLY;
+    const int fd = ::_open_osfhandle(reinterpret_cast<intptr_t>(h), crt_flags);
+    if (fd < 0) {
+        ::CloseHandle(h);
+        errno = EMFILE;
+    }
+    return fd;
+#else
     return ::open(path.c_str(), flags, mode);
+#endif
+}
+
+inline int Close(int fd) noexcept {
+    if (fd < 0) return 0;
+#ifdef _WIN32
+    return ::_close(fd);
+#else
+    return ::close(fd);
+#endif
 }
 
 inline ssize_t Write(int fd, const void* data, size_t n, const std::filesystem::path& path) {
     if (const Fault f = CheckFault(Op::kWrite, path)) {
         if (f.partial && n > 1) {
+#ifdef _WIN32
+            (void)::_write(fd, data, static_cast<unsigned>(std::min<size_t>(n / 2, INT_MAX)));
+#else
             (void)!::write(fd, data, n / 2);
+#endif
         }
         errno = f.error;
         return -1;
     }
+#ifdef _WIN32
+    return ::_write(fd, data, static_cast<unsigned>(std::min<size_t>(n, 1u << 30)));
+#else
     return ::write(fd, data, n);
+#endif
 }
 
 inline ssize_t Read(int fd, void* buf, size_t n, const std::filesystem::path& path) {
@@ -119,15 +218,33 @@ inline ssize_t Read(int fd, void* buf, size_t n, const std::filesystem::path& pa
         errno = f.error;
         return -1;
     }
+#ifdef _WIN32
+    return ::_read(fd, buf, static_cast<unsigned>(std::min<size_t>(n, 1u << 30)));
+#else
     return ::read(fd, buf, n);
+#endif
 }
 
-inline ssize_t PRead(int fd, void* buf, size_t n, off_t offset, const std::filesystem::path& path) {
+inline ssize_t PRead(int fd, void* buf, size_t n, uint64_t offset, const std::filesystem::path& path) {
     if (const Fault f = CheckFault(Op::kRead, path)) {
         errno = f.error;
         return -1;
     }
-    return ::pread(fd, buf, n, offset);
+#ifdef _WIN32
+    OVERLAPPED ov{};
+    ov.Offset = static_cast<DWORD>(offset & 0xFFFFFFFFu);
+    ov.OffsetHigh = static_cast<DWORD>(offset >> 32);
+    DWORD got = 0;
+    if (!::ReadFile(win::Handle(fd), buf, static_cast<DWORD>(std::min<size_t>(n, 1u << 30)), &got, &ov)) {
+        const DWORD err = ::GetLastError();
+        if (err == ERROR_HANDLE_EOF) return 0;
+        errno = win::ErrnoFromWin32(err);
+        return -1;
+    }
+    return static_cast<ssize_t>(got);
+#else
+    return ::pread(fd, buf, n, static_cast<off_t>(offset));
+#endif
 }
 
 inline int Fsync(int fd, const std::filesystem::path& path) {
@@ -135,23 +252,86 @@ inline int Fsync(int fd, const std::filesystem::path& path) {
         errno = f.error;
         return -1;
     }
+#ifdef _WIN32
+    return ::_commit(fd);
+#else
     return ::fsync(fd);
+#endif
 }
 
+// Data-only sync where the platform has it (Linux); a full fsync elsewhere.
 inline int Fdatasync(int fd, const std::filesystem::path& path) {
     if (const Fault f = CheckFault(Op::kSync, path)) {
         errno = f.error;
         return -1;
     }
+#if defined(_WIN32)
+    return ::_commit(fd);
+#elif defined(__APPLE__)
+    return ::fsync(fd);
+#else
     return ::fdatasync(fd);
+#endif
 }
 
-inline int Ftruncate(int fd, off_t size, const std::filesystem::path& path) {
+inline int Ftruncate(int fd, uint64_t size, const std::filesystem::path& path) {
     if (const Fault f = CheckFault(Op::kTruncate, path)) {
         errno = f.error;
         return -1;
     }
-    return ::ftruncate(fd, size);
+#ifdef _WIN32
+    const errno_t err = ::_chsize_s(fd, static_cast<long long>(size));
+    if (err != 0) {
+        errno = err;
+        return -1;
+    }
+    return 0;
+#else
+    return ::ftruncate(fd, static_cast<off_t>(size));
+#endif
+}
+
+// Size of an open file, or -1 (errno set).
+inline int64_t FileSize(int fd) {
+#ifdef _WIN32
+    LARGE_INTEGER size{};
+    if (!::GetFileSizeEx(win::Handle(fd), &size)) {
+        errno = win::ErrnoFromWin32(::GetLastError());
+        return -1;
+    }
+    return static_cast<int64_t>(size.QuadPart);
+#else
+    struct stat st {};
+    if (::fstat(fd, &st) < 0) return -1;
+    return static_cast<int64_t>(st.st_size);
+#endif
+}
+
+// fsync a directory, so entries created or renamed in it are durable.
+// Returns 0 or -1 (errno set). No-op on Windows (NTFS journals metadata and
+// directories can't be fsynced).
+inline int SyncDirectory(const std::filesystem::path& dir) {
+#ifdef _WIN32
+    (void)dir;
+    return 0;
+#else
+    const int fd = Open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    const int rc = Fsync(fd, dir);
+    const int err = errno;
+    ::close(fd);
+    errno = err;
+    return rc;
+#endif
+}
+
+// Id of this process (for unique temporary names).
+inline long ProcessId() {
+#ifdef _WIN32
+    return static_cast<long>(::GetCurrentProcessId());
+#else
+    return static_cast<long>(::getpid());
+#endif
 }
 
 // Throws std::filesystem::filesystem_error (a std::system_error) on failure.

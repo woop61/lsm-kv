@@ -459,7 +459,7 @@ TEST_F(DBRecoveryTest, MissingCurrentWithTablesFailsOpen) {
 TEST_F(DBRecoveryTest, CurrentPointingNowhereFailsOpen) {
     Open();
     Close();
-    std::ofstream(dir() / "CURRENT", std::ios::trunc) << "MANIFEST-424242\n";
+    std::ofstream(dir() / "CURRENT", std::ios::trunc | std::ios::binary) << "MANIFEST-424242\n";
     EXPECT_THROW(Open(), std::system_error);
 }
 

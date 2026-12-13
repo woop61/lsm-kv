@@ -35,7 +35,6 @@
 #include <vector>
 
 #include <fcntl.h>
-#include <unistd.h>
 
 namespace manifest {
 
@@ -88,12 +87,7 @@ inline void WriteAll(int fd, const char* data, size_t n, const std::filesystem::
 }
 
 inline void SyncDir(const std::filesystem::path& dir) {
-    const int fd = io::Open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (fd < 0) ThrowErrno(errno, "Failed to open directory: " + dir.string());
-    const int rc = io::Fsync(fd, dir);
-    const int err = errno;
-    ::close(fd);
-    if (rc < 0) ThrowErrno(err, "Failed to fsync directory: " + dir.string());
+    if (io::SyncDirectory(dir) < 0) ThrowErrno(errno, "Failed to fsync directory: " + dir.string());
 }
 
 } // namespace detail
@@ -107,7 +101,7 @@ public:
         if (fd_ < 0) detail::ThrowErrno(errno, "Failed to create manifest: " + path_.string());
     }
     ~Writer() {
-        if (fd_ >= 0) ::close(fd_);
+        if (fd_ >= 0) io::Close(fd_);
     }
     Writer(const Writer&) = delete;
     Writer& operator=(const Writer&) = delete;
@@ -115,7 +109,7 @@ public:
         : path_(std::move(other.path_)), fd_(std::exchange(other.fd_, -1)), size_(other.size_) {}
     Writer& operator=(Writer&& other) noexcept {
         if (this != &other) {
-            if (fd_ >= 0) ::close(fd_);
+            if (fd_ >= 0) io::Close(fd_);
             path_ = std::move(other.path_);
             fd_ = std::exchange(other.fd_, -1);
             size_ = other.size_;
@@ -211,13 +205,13 @@ inline ReadResult ReadManifest(const std::filesystem::path& path) {
             if (r < 0) {
                 if (errno == EINTR) continue;
                 const int err = errno;
-                ::close(fd);
+                io::Close(fd);
                 detail::ThrowErrno(err, "Failed to read manifest: " + path.string());
             }
             if (r == 0) break;
             data.append(buf, static_cast<size_t>(r));
         }
-        ::close(fd);
+        io::Close(fd);
     }
 
     ReadResult result;
@@ -270,14 +264,14 @@ inline std::optional<std::string> ReadCurrentFile(const std::filesystem::path& d
         if (r < 0) {
             if (errno == EINTR) continue;
             const int err = errno;
-            ::close(fd);
+            io::Close(fd);
             detail::ThrowErrno(err, "Failed to read " + path.string());
         }
         if (r == 0) break;
         content.append(buf, static_cast<size_t>(r));
         if (content.size() > 1024) break;
     }
-    ::close(fd);
+    io::Close(fd);
     if (content.empty() || content.back() != '\n') {
         throw ManifestCorruptionError("CURRENT file is malformed");
     }
@@ -298,12 +292,12 @@ inline void SetCurrentFile(const std::filesystem::path& dir, uint64_t manifest_n
         detail::WriteAll(fd, content.data(), content.size(), tmp);
         if (io::Fsync(fd, tmp) < 0) detail::ThrowErrno(errno, "fsync failed: " + tmp.string());
     } catch (...) {
-        ::close(fd);
+        io::Close(fd);
         std::error_code ec;
         std::filesystem::remove(tmp, ec);
         throw;
     }
-    ::close(fd);
+    io::Close(fd);
     io::Rename(tmp, dir / kCurrentFileName);
     detail::SyncDir(dir);
 }

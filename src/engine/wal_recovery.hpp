@@ -12,7 +12,6 @@
 #include <system_error>
 
 #include <fcntl.h>
-#include <unistd.h>
 
 enum class WalRecoveryMode {
     // A torn record at the very end of the log (crash mid-append) is expected
@@ -59,12 +58,12 @@ inline void TruncateAndSync(const std::filesystem::path& path, uint64_t size) {
     if (fd < 0) {
         throw std::system_error(errno, std::generic_category(), "Failed to open WAL for truncation: " + path.string());
     }
-    if (io::Ftruncate(fd, static_cast<off_t>(size), path) < 0 || io::Fsync(fd, path) < 0) {
+    if (io::Ftruncate(fd, size, path) < 0 || io::Fsync(fd, path) < 0) {
         const int err = errno;
-        ::close(fd);
+        io::Close(fd);
         throw std::system_error(err, std::generic_category(), "Failed to truncate WAL: " + path.string());
     }
-    ::close(fd);
+    io::Close(fd);
 }
 
 } // namespace wal_detail

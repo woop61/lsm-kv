@@ -41,7 +41,7 @@
 #include <system_error>
 #include <vector>
 
-#include <unistd.h>
+#include "engine/posix_io.hpp"
 
 namespace kvfuzz {
 
@@ -51,7 +51,7 @@ namespace detail {
 class ScratchDir {
 public:
     ScratchDir() {
-        path_ = std::filesystem::temp_directory_path() / ("kvstore_fuzz_" + std::to_string(::getpid()));
+        path_ = std::filesystem::temp_directory_path() / ("kvstore_fuzz_" + std::to_string(io::ProcessId()));
         std::filesystem::create_directories(path_);
     }
     ~ScratchDir() {
@@ -71,7 +71,7 @@ inline const std::filesystem::path& Scratch() {
 
 inline std::filesystem::path WriteScratchFile(std::string_view name, std::string_view data) {
     const auto path = Scratch() / std::string(name);
-    std::FILE* f = std::fopen(path.c_str(), "wb");
+    std::FILE* f = std::fopen(path.string().c_str(), "wb");
     if (f == nullptr) throw std::system_error(errno, std::generic_category(), "fuzz scratch file");
     if (!data.empty() && std::fwrite(data.data(), 1, data.size(), f) != data.size()) {
         std::fclose(f);
@@ -83,7 +83,7 @@ inline std::filesystem::path WriteScratchFile(std::string_view name, std::string
 
 inline std::string ReadFile(const std::filesystem::path& path) {
     std::string out;
-    std::FILE* f = std::fopen(path.c_str(), "rb");
+    std::FILE* f = std::fopen(path.string().c_str(), "rb");
     if (f == nullptr) return out;
     char buf[4096];
     size_t n;

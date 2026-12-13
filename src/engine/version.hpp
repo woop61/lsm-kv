@@ -18,6 +18,7 @@
 // view, and the tables it references stay open until the last reader drops it.
 
 #include "engine/internal_key.hpp"
+#include "engine/lookup.hpp"
 #include "engine/table_cache.hpp"
 #include "engine/version_edit.hpp"
 #include "table/table.hpp"
@@ -89,6 +90,14 @@ struct FileMeta {
 
     [[nodiscard]] std::string_view smallest_user_key() const { return info.smallest.user_key(); }
     [[nodiscard]] std::string_view largest_user_key() const { return info.largest.user_key(); }
+    // The table's largest key is a range tombstone's exclusive end: the
+    // table covers keys < largest_user_key(), not that key itself.
+    [[nodiscard]] bool largest_is_exclusive() const { return sstable::IsRangeTombstoneSentinel(info.largest); }
+    // Whether no key of the table is >= `key` (the table lies before it).
+    [[nodiscard]] bool EndsBefore(std::string_view key) const {
+        const std::string_view largest = largest_user_key();
+        return largest < key || (largest == key && largest_is_exclusive());
+    }
 };
 using FileRef = std::shared_ptr<const FileMeta>;
 
@@ -107,28 +116,38 @@ public:
     // levels[0] newest first; levels[1..] sorted by key, disjoint.
     std::array<std::vector<FileRef>, kNumLevels> levels;
 
-    // Result of a point lookup: nullopt = no entry for the key at or below
-    // the snapshot; otherwise the value (nullopt inside = deleted).
-    using LookupResult = std::optional<std::optional<std::string>>;
-
-    [[nodiscard]] LookupResult Get(std::string_view key, SequenceNumber snapshot, bool fill_cache = true) const {
+    // Feeds `state` from the tables that may hold its key: level 0 newest
+    // first, then the one candidate table of each deeper level, until it has
+    // its answer (see engine/lookup.hpp).
+    void Lookup(LookupState& state, bool fill_cache = true) const {
+        const std::string_view key = state.key();
         for (const FileRef& f : levels[0]) {
-            if (key < f->smallest_user_key() || key > f->largest_user_key()) continue;
-            if (auto r = Probe(*f, key, snapshot, fill_cache)) return r;
+            if (key < f->smallest_user_key() || f->EndsBefore(key)) continue;
+            if (Probe(*f, state, fill_cache)) return;
         }
         for (int level = 1; level < kNumLevels; ++level) {
             const FileRef* f = FindFile(level, key);
             if (f == nullptr) continue;
-            if (auto r = Probe(**f, key, snapshot, fill_cache)) return r;
+            if (Probe(**f, state, fill_cache)) return;
         }
-        return std::nullopt;
+    }
+
+    // Point lookup in the tables alone: nullopt = no entry for the key at or
+    // below the snapshot; otherwise the value (nullopt inside = deleted).
+    using LookupResult = std::optional<std::optional<std::string>>;
+    [[nodiscard]] LookupResult Get(std::string_view key, SequenceNumber snapshot, bool fill_cache = true) const {
+        LookupState state(key, snapshot);
+        Lookup(state, fill_cache);
+        state.Finalize();
+        if (!state.done()) return std::nullopt;
+        return state.Result();
     }
 
     // Level >= 1 only: the file whose range contains `key`, or nullptr.
     [[nodiscard]] const FileRef* FindFile(int level, std::string_view key) const {
         const auto& files = levels[static_cast<size_t>(level)];
         auto it = std::lower_bound(files.begin(), files.end(), key,
-                                   [](const FileRef& f, std::string_view k) { return f->largest_user_key() < k; });
+                                   [](const FileRef& f, std::string_view k) { return f->EndsBefore(k); });
         if (it == files.end() || key < (*it)->smallest_user_key()) return nullptr;
         return &*it;
     }
@@ -140,6 +159,17 @@ public:
             if (RangeOverlaps(f->smallest_user_key(), f->largest_user_key(), begin, end)) out.push_back(f);
         }
         return out;
+    }
+
+    // True if some file in a level deeper than `level` overlaps the user-key
+    // range [begin, end) (end exclusive).
+    [[nodiscard]] bool RangeMayExistBelow(int level, std::string_view begin, std::string_view end) const {
+        for (int l = level + 1; l < kNumLevels; ++l) {
+            for (const FileRef& f : levels[static_cast<size_t>(l)]) {
+                if (!f->EndsBefore(begin) && f->smallest_user_key() < end) return true;
+            }
+        }
+        return false;
     }
 
     // True if some file in a level deeper than `level` may hold `key`.
@@ -199,7 +229,10 @@ public:
                 return a->smallest_user_key() < b->smallest_user_key();
             });
             for (size_t i = 1; i < files.size(); ++i) {
-                if (files[i - 1]->largest_user_key() >= files[i]->smallest_user_key()) {
+                // Disjoint: the previous table ends before this one starts
+                // (it may end exactly at its first key if that end is a
+                // range tombstone's exclusive end).
+                if (!files[i - 1]->EndsBefore(files[i]->smallest_user_key())) {
                     throw ManifestCorruptionError("tables " + std::to_string(files[i - 1]->info.number) + " and " +
                                                   std::to_string(files[i]->info.number) + " overlap in level " +
                                                   std::to_string(level));
@@ -209,11 +242,15 @@ public:
     }
 
 private:
-    static LookupResult Probe(const FileMeta& f, std::string_view key, SequenceNumber snapshot,
-                              bool fill_cache) {
-        auto r = f.table()->Get(key, snapshot, fill_cache);
-        if (!r.found) return std::nullopt;
-        if (r.is_deleted) return std::optional<std::string>{};
-        return std::optional<std::string>{std::move(r.value)};
+    static bool Probe(const FileMeta& f, LookupState& state, bool fill_cache) {
+        const std::shared_ptr<const sstable::Table> table = f.table();
+        if (const auto& tombstones = table->RangeTombstones()) {
+            state.AddCoveringTombstone(tombstones->MaxCoveringSeq(state.key(), state.snapshot()));
+        }
+        table->ForEachVersion(state.key(), state.snapshot(), fill_cache,
+                              [&](ValueType type, SequenceNumber seq, std::string_view value) {
+                                  return state.AddVersion(type, seq, value);
+                              });
+        return state.EndSource();
     }
 };

@@ -8,6 +8,9 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     add_compile_options(-Wall -Wextra -Wpedantic -Wshadow -Wconversion)
+elseif(MSVC)
+    # /Zc:__cplusplus so __cplusplus is honest; /utf-8 for the sources.
+    add_compile_options(/W3 /permissive- /Zc:__cplusplus /utf-8 /EHsc /bigobj)
 endif()
 
 option(ENABLE_ASAN "Enable Address/Undefined Sanitizer" OFF)
@@ -35,6 +38,7 @@ option(KVSTORE_INSTALL "Generate install rules and a CMake package" ON)
 # Core library. Consumers link kvstore::kvstore and include "engine/db.hpp".
 add_library(kvstore_core STATIC
         src/engine/db.cpp
+        src/engine/backup_engine.cpp
 )
 add_library(kvstore::kvstore ALIAS kvstore_core)
 set_target_properties(kvstore_core PROPERTIES OUTPUT_NAME kvstore EXPORT_NAME kvstore
@@ -47,6 +51,11 @@ target_include_directories(kvstore_core
 )
 find_package(Threads REQUIRED)
 target_link_libraries(kvstore_core PUBLIC Threads::Threads)
+if(WIN32)
+    # <windows.h> without min/max macros; the CRT's POSIX names without warnings.
+    target_compile_definitions(kvstore_core PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS
+            _CRT_NONSTDC_NO_WARNINGS)
+endif()
 
 # Optional block compression libraries. AUTO uses a library when it is
 # installed; ON fails the configure step without it; OFF never uses it.
@@ -99,6 +108,7 @@ if(KVSTORE_BUILD_TESTS)
             GIT_TAG        v1.14.0
     )
     set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
+    set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)  # MSVC: same runtime as the tests
     FetchContent_MakeAvailable(googletest)
 
     enable_testing()
@@ -129,6 +139,11 @@ if(KVSTORE_BUILD_TESTS)
             tests/test_disk_errors.cpp
             tests/test_fuzz_regression.cpp
             tests/test_observability.cpp
+            tests/test_prefix_bloom.cpp
+            tests/test_delete_range.cpp
+            tests/test_merge.cpp
+            tests/test_rate_limiter.cpp
+            tests/test_checkpoint.cpp
     )
     target_link_libraries(unit_tests PRIVATE kvstore_core GTest::gtest_main)
     target_include_directories(unit_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests ${CMAKE_CURRENT_SOURCE_DIR}/tools

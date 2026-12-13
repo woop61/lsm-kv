@@ -15,6 +15,9 @@
 #include "engine/coding.hpp"
 #include "table/file.hpp"
 #include "table/format.hpp"
+#include "table/meta_block.hpp"
+#include "table/prefix_extractor.hpp"
+#include "table/range_del.hpp"
 #include "engine/crc32.hpp"
 
 #include <algorithm>
@@ -46,10 +49,39 @@ public:
         if (table->options_.block_cache) {
             table->cache_id_ = cache_id != 0 ? cache_id : table->options_.block_cache->NewId();
         }
-        // The index and filter are always checksum-verified, regardless of options.
+        // The index and meta blocks are always checksum-verified, regardless of options.
         table->index_block_ = std::make_unique<Block>(table->ReadBlock(footer.index_handle, true));
-        if (footer.filter_handle.size > 0) {
-            table->filter_ = table->ReadBlock(footer.filter_handle, true);
+        if (footer.version == kFormatVersionLegacy) {
+            if (footer.meta_handle.size > 0) {
+                table->filter_ = table->ReadBlock(footer.meta_handle, true);
+            }
+            return table;
+        }
+        const MetaMap metaindex = DecodeMetaBlock(table->ReadBlock(footer.meta_handle, true));
+        auto block = [&](std::string_view name) -> std::optional<std::string> {
+            auto it = metaindex.find(name);
+            if (it == metaindex.end()) return std::nullopt;
+            std::string_view input = it->second;
+            const BlockHandle handle = BlockHandle::DecodeFrom(input);
+            return table->ReadBlock(handle, true);
+        };
+        if (auto props = block(kPropertiesBlockName)) {
+            table->properties_ = DecodeMetaBlock(*props);
+        }
+        if (auto filter = block(kFilterBlockName)) {
+            table->filter_ = std::move(*filter);
+            auto whole = table->properties_.find(kPropWholeKeyFiltering);
+            table->filter_whole_keys_ = whole == table->properties_.end() || whole->second != "0";
+            auto prefix = table->properties_.find(kPropPrefixExtractor);
+            table->prefix_filter_matches_ = prefix != table->properties_.end() &&
+                                            table->options_.prefix_extractor &&
+                                            prefix->second == table->options_.prefix_extractor->Name();
+        }
+        if (auto range_del = block(kRangeDelBlockName)) {
+            auto tombstones = FragmentedRangeTombstones::Decode(*range_del);
+            if (!tombstones.empty()) {
+                table->range_tombstones_ = std::make_shared<const FragmentedRangeTombstones>(std::move(tombstones));
+            }
         }
         return table;
     }
@@ -70,11 +102,11 @@ public:
     [[nodiscard]] GetResult Get(std::string_view user_key,
                                 SequenceNumber snapshot = kMaxSequenceNumber,
                                 bool fill_cache = true) const {
-        if (!filter_.empty() && !bloom::BloomFilterPolicy::KeyMayMatch(user_key, filter_)) {
+        if (!KeyMayMatch(user_key)) {
             return {};
         }
         const std::string lookup =
-                EncodeInternalKey(user_key, std::min(snapshot, kMaxSequenceNumber), ValueType::kTypeValue);
+                EncodeInternalKey(user_key, std::min(snapshot, kMaxSequenceNumber), kValueTypeForSeek);
 
         Iterator it(this, fill_cache);
         it.Seek(lookup);
@@ -117,10 +149,48 @@ public:
         return entries;
     }
 
-    // Bloom filter probe only. False means the key is definitely absent.
-    [[nodiscard]] bool KeyMayMatch(std::string_view user_key) const {
-        return filter_.empty() || bloom::BloomFilterPolicy::KeyMayMatch(user_key, filter_);
+    // Calls fn(type, sequence, value) for the versions of `user_key` with
+    // sequence <= `snapshot`, newest first, until fn returns true. Returns
+    // true if fn did (the caller has its answer), false if the versions ran
+    // out first. Point entries only: range tombstones are in
+    // RangeTombstones().
+    template <typename Fn>
+    bool ForEachVersion(std::string_view user_key, SequenceNumber snapshot, bool fill_cache, Fn&& fn) const {
+        if (!KeyMayMatch(user_key)) return false;
+        Iterator it(this, fill_cache);
+        it.Seek(EncodeInternalKey(user_key, std::min(snapshot, kMaxSequenceNumber), kValueTypeForSeek));
+        for (; it.Valid(); it.Next()) {
+            const ParsedInternalKey parsed = ParseInternalKey(it.key());
+            if (parsed.user_key != user_key) return false;
+            if (fn(parsed.type, parsed.sequence, it.value())) return true;
+        }
+        return false;
     }
+
+    // Bloom filter probe only. False means the key is definitely absent.
+    // Uses the whole-key filter if the table has one; otherwise the key's
+    // prefix, if the table's filter was built by the current extractor.
+    [[nodiscard]] bool KeyMayMatch(std::string_view user_key) const {
+        if (filter_.empty()) return true;
+        if (filter_whole_keys_) return bloom::BloomFilterPolicy::KeyMayMatch(user_key, filter_);
+        const PrefixExtractor* extractor = MatchingPrefixExtractor();
+        if (extractor == nullptr || !extractor->InDomain(user_key)) return true;
+        return bloom::BloomFilterPolicy::KeyMayMatch(extractor->Transform(user_key), filter_);
+    }
+
+    // False means no key in this table has prefix `prefix` (a value of the
+    // current Options::prefix_extractor). Always true for a table without a
+    // filter or whose filter was built with another extractor.
+    [[nodiscard]] bool PrefixMayMatch(std::string_view prefix) const {
+        if (filter_.empty() || MatchingPrefixExtractor() == nullptr) return true;
+        return bloom::BloomFilterPolicy::KeyMayMatch(prefix, filter_);
+    }
+
+    // The table's range tombstones, or null if it has none.
+    [[nodiscard]] const RangeTombstonesRef& RangeTombstones() const noexcept { return range_tombstones_; }
+
+    // Properties block (empty for format v1 tables).
+    [[nodiscard]] const MetaMap& Properties() const noexcept { return properties_; }
 
     [[nodiscard]] uint64_t FileSize() const noexcept { return file_->size(); }
     [[nodiscard]] uint64_t CacheId() const noexcept { return cache_id_; }
@@ -129,8 +199,11 @@ public:
     // Two-level iterator over all entries (encoded internal keys) in order.
     class Iterator {
     public:
-        explicit Iterator(const Table* table, bool fill_cache = true)
-            : table_(table), index_iter_(table->index_block_->NewIterator()), fill_cache_(fill_cache) {}
+        // `limiter`, when set, is charged for every data block read from
+        // disk (not for cache hits).
+        explicit Iterator(const Table* table, bool fill_cache = true, RateLimiter* limiter = nullptr)
+            : table_(table), index_iter_(table->index_block_->NewIterator()), fill_cache_(fill_cache),
+              limiter_(limiter) {}
 
         [[nodiscard]] bool Valid() const noexcept { return data_iter_ && data_iter_->Valid(); }
         [[nodiscard]] std::string_view key() const { return data_iter_->key(); }
@@ -177,7 +250,7 @@ public:
             }
             std::string_view handle_input = index_iter_.value();
             const BlockHandle handle = BlockHandle::DecodeFrom(handle_input);
-            data_block_ = table_->ReadDataBlock(handle, fill_cache_);
+            data_block_ = table_->ReadDataBlock(handle, fill_cache_, limiter_);
             data_iter_.emplace(data_block_->NewIterator());
         }
 
@@ -204,15 +277,23 @@ public:
         const Table* table_;
         Block::Iterator index_iter_;
         bool fill_cache_;
+        RateLimiter* limiter_;
         std::shared_ptr<const Block> data_block_;
         std::optional<Block::Iterator> data_iter_;
     };
 
-    [[nodiscard]] Iterator NewIterator(bool fill_cache = true) const { return Iterator(this, fill_cache); }
+    [[nodiscard]] Iterator NewIterator(bool fill_cache = true, RateLimiter* limiter = nullptr) const {
+        return Iterator(this, fill_cache, limiter);
+    }
 
 private:
     Table(std::unique_ptr<RandomAccessFile> file, Options options)
-        : file_(std::move(file)), options_(options) {}
+        : file_(std::move(file)), options_(std::move(options)) {}
+
+    // The current extractor, if this table's filter holds its prefixes.
+    const PrefixExtractor* MatchingPrefixExtractor() const {
+        return prefix_filter_matches_ ? options_.prefix_extractor.get() : nullptr;
+    }
 
     // Reads a block and its trailer; verifies the checksum when asked.
     std::string ReadBlock(const BlockHandle& handle, bool verify) const {
@@ -244,13 +325,15 @@ private:
     }
 
     // A data block from the cache, or read from disk (and cached if asked).
-    std::shared_ptr<const Block> ReadDataBlock(const BlockHandle& handle, bool fill_cache) const {
+    std::shared_ptr<const Block> ReadDataBlock(const BlockHandle& handle, bool fill_cache,
+                                               RateLimiter* limiter = nullptr) const {
         BlockCache* cache = options_.block_cache.get();
         if (cache != nullptr) {
             if (auto block = cache->Lookup(cache_id_, handle.offset)) {
                 return block;
             }
         }
+        if (limiter != nullptr) limiter->Request(handle.size + kBlockTrailerSize);
         auto block = std::make_shared<const Block>(ReadBlock(handle, options_.verify_checksums));
         if (cache != nullptr && fill_cache) {
             cache->Insert(cache_id_, handle.offset, block, block->size());
@@ -262,6 +345,10 @@ private:
     Options options_;
     std::unique_ptr<Block> index_block_;
     std::string filter_;
+    bool filter_whole_keys_ = true;        // v1 filters always hold whole keys
+    bool prefix_filter_matches_ = false;   // filter holds the current extractor's prefixes
+    MetaMap properties_;
+    RangeTombstonesRef range_tombstones_;
     uint64_t cache_id_ = 0;
 };
 

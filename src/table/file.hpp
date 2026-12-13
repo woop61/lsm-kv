@@ -3,6 +3,7 @@
 // Thin RAII wrappers over POSIX file descriptors used by the SSTable code.
 
 #include "engine/posix_io.hpp"
+#include "table/rate_limiter.hpp"
 #include <cerrno>
 #include <cstdint>
 #include <filesystem>
@@ -11,8 +12,6 @@
 #include <system_error>
 
 #include <fcntl.h>
-#include <sys/stat.h>
-#include <unistd.h>
 
 namespace sstable {
 
@@ -27,7 +26,9 @@ namespace detail {
 // Sequential, append-only writer.
 class WritableFile {
 public:
-    explicit WritableFile(const std::filesystem::path& path) : path_(path) {
+    // `limiter`, when set, is charged for every byte appended.
+    explicit WritableFile(const std::filesystem::path& path, RateLimiter* limiter = nullptr)
+        : path_(path), limiter_(limiter) {
         fd_ = io::Open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
         if (fd_ < 0) {
             detail::ThrowErrno("Failed to create file: " + path.string());
@@ -40,6 +41,7 @@ public:
     WritableFile& operator=(const WritableFile&) = delete;
 
     void Append(std::string_view data) {
+        if (limiter_ != nullptr) limiter_->Request(data.size());
         const char* ptr = data.data();
         size_t left = data.size();
         while (left > 0) {
@@ -61,7 +63,7 @@ public:
 
     void Close() noexcept {
         if (fd_ >= 0) {
-            ::close(fd_);
+            io::Close(fd_);
             fd_ = -1;
         }
     }
@@ -70,6 +72,7 @@ public:
 
 private:
     std::filesystem::path path_;
+    RateLimiter* limiter_ = nullptr;
     int fd_ = -1;
 };
 
@@ -81,18 +84,18 @@ public:
         if (fd_ < 0) {
             detail::ThrowErrno("Failed to open file: " + path.string());
         }
-        struct stat st {};
-        if (::fstat(fd_, &st) < 0) {
+        const int64_t size = io::FileSize(fd_);
+        if (size < 0) {
             const int saved = errno;
-            ::close(fd_);
+            io::Close(fd_);
             errno = saved;
             detail::ThrowErrno("fstat failed: " + path.string());
         }
-        size_ = static_cast<uint64_t>(st.st_size);
+        size_ = static_cast<uint64_t>(size);
     }
 
     ~RandomAccessFile() {
-        if (fd_ >= 0) ::close(fd_);
+        if (fd_ >= 0) io::Close(fd_);
     }
 
     RandomAccessFile(const RandomAccessFile&) = delete;
@@ -104,7 +107,7 @@ public:
         size_t done = 0;
         while (done < n) {
             const ssize_t r = io::PRead(fd_, result.data() + done, n - done,
-                                        static_cast<off_t>(offset + done), path_);
+                                        offset + done, path_);
             if (r < 0) {
                 if (errno == EINTR) continue;
                 detail::ThrowErrno("pread failed: " + path_.string());
@@ -128,17 +131,9 @@ private:
 
 // fsync a directory so that a newly created / renamed entry is durable.
 inline void SyncDirectory(const std::filesystem::path& dir) {
-    const int fd = io::Open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (fd < 0) {
-        detail::ThrowErrno("Failed to open directory: " + dir.string());
-    }
-    if (io::Fsync(fd, dir) < 0) {
-        const int saved = errno;
-        ::close(fd);
-        errno = saved;
+    if (io::SyncDirectory(dir) < 0) {
         detail::ThrowErrno("fsync failed on directory: " + dir.string());
     }
-    ::close(fd);
 }
 
 } // namespace sstable

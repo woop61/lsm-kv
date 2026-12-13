@@ -59,7 +59,7 @@ Options SyncOptions() {
 
 // Flips one byte in the middle of the file.
 void CorruptMiddle(const fs::path& path) {
-    std::FILE* f = std::fopen(path.c_str(), "r+b");
+    std::FILE* f = std::fopen(path.string().c_str(), "r+b");
     ASSERT_NE(f, nullptr);
     const long middle = static_cast<long>(fs::file_size(path) / 3);
     std::fseek(f, middle, SEEK_SET);

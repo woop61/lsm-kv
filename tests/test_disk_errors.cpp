@@ -334,6 +334,9 @@ TEST_F(DiskErrorTest, CompactionWriteFailureLeavesTheDbWritable) {
 }
 
 TEST_F(DiskErrorTest, DirectorySyncFailureDuringSwitchChangesNothing) {
+#ifdef _WIN32
+    GTEST_SKIP() << "Windows has no directory fsync to fail";
+#endif
     Open();
     Put("a", "1");
     const uint64_t log = db_->CurrentLogNumber();

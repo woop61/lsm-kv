@@ -6,7 +6,7 @@
 #include <filesystem>
 #include <string>
 
-#include <unistd.h>
+#include "engine/posix_io.hpp"
 
 // A fresh directory per test, named after the test plus pid and a counter so
 // parallel ctest runs and repeated tests never share files. Removed on
@@ -23,7 +23,7 @@ public:
         for (char& c : name) {
             if (c == '/') c = '_';
         }
-        name += "_" + std::to_string(::getpid()) + "_" + std::to_string(counter++);
+        name += "_" + std::to_string(io::ProcessId()) + "_" + std::to_string(counter++);
         path_ = std::filesystem::temp_directory_path() / name;
         std::filesystem::remove_all(path_);
         std::filesystem::create_directories(path_);

@@ -9,7 +9,7 @@
 #include <random>
 #include <string>
 
-#include <unistd.h>
+#include "engine/posix_io.hpp"
 
 using namespace sstable;
 
@@ -17,7 +17,7 @@ class FlushTest : public ::testing::Test {
 protected:
     void SetUp() override {
         dir_ = std::filesystem::temp_directory_path() /
-               ("lsm_flush_test_" + std::to_string(::getpid()) + "_" +
+               ("lsm_flush_test_" + std::to_string(io::ProcessId()) + "_" +
                 ::testing::UnitTest::GetInstance()->current_test_info()->name());
         std::filesystem::remove_all(dir_);
     }

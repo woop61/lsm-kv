@@ -1,16 +1,20 @@
 #pragma once
 
 #include "engine/compaction.hpp"
+#include "engine/compaction_filter.hpp"
+#include "engine/file_util.hpp"
 #include "engine/db_iterator.hpp"
 #include "engine/internal_key.hpp"
 #include "engine/logger.hpp"
 #include "engine/manifest.hpp"
 #include "engine/memtable.hpp"
+#include "engine/merge_operator.hpp"
 #include "engine/table_cache.hpp"
 #include "engine/wal_recovery.hpp"
 #include "engine/wal_writer.hpp"
 #include "engine/write_batch.hpp"
 #include "table/format.hpp"
+#include "table/prefix_extractor.hpp"
 #include "table/table.hpp"
 
 #include <atomic>
@@ -58,6 +62,29 @@ struct Options {
     // LOG and files being written). At least 1 table always stays open.
     // Keep it below the process limit (ulimit -n).
     int max_open_files = 1000;
+    // Prefix bloom filters and prefix seeks (see table/prefix_extractor.hpp
+    // and ReadOptions::prefix_same_as_start). Copied into table_options
+    // unless that already has one. Tables written before an extractor was
+    // set (or with another one) keep working; they just can't be skipped
+    // by prefix.
+    std::shared_ptr<const sstable::PrefixExtractor> prefix_extractor;
+
+    // Combines merge operands (DB::Merge) with the value they apply to, on
+    // reads and in compaction. Required for DB::Merge; keep the same one
+    // for a database that holds merge operands. See engine/merge_operator.hpp.
+    std::shared_ptr<const MergeOperator> merge_operator;
+
+    // Called by compaction for the newest value of each key no snapshot can
+    // see; may drop or rewrite it. See engine/compaction_filter.hpp.
+    std::shared_ptr<const CompactionFilter> compaction_filter;
+
+    // Caps the disk bandwidth of compaction: every input block it reads from
+    // disk and every byte it writes is charged here. Flushes, WAL writes and
+    // user reads are never charged. May be shared by several DBs (one
+    // budget for the disk) and retuned at any time with SetBytesPerSecond.
+    // See table/rate_limiter.hpp.
+    std::shared_ptr<sstable::RateLimiter> rate_limiter;
+
     // Level sizes, L0 trigger and output file size for compaction.
     CompactionOptions compaction{};
     // Don't compact after flushes / on Open(). CompactRange() still works.
@@ -127,6 +154,13 @@ struct ReadOptions {
     // one-off bulk scans so they don't evict the blocks that hot reads use.
     // Blocks already cached are used either way.
     bool fill_cache = true;
+
+    // Iterators only, with Options::prefix_extractor set: a Seek (or
+    // SeekForPrev) to a key in the extractor's domain confines the iterator
+    // to keys with that key's prefix, and tables whose bloom filter lacks
+    // the prefix are skipped without reading them. SeekToFirst/SeekToLast
+    // iterate in total order as usual.
+    bool prefix_same_as_start = false;
 };
 
 // A consistent point-in-time view, see DB::GetSnapshot().
@@ -163,7 +197,17 @@ struct CompactionStats {
     uint64_t failed = 0;            // automatic compactions that threw (retried later)
     uint64_t bytes_read = 0;
     uint64_t bytes_written = 0;
-    uint64_t entries_dropped = 0;   // shadowed versions + obsolete tombstones
+    uint64_t entries_dropped = 0;   // shadowed versions + obsolete tombstones (+ merged operands)
+    uint64_t entries_filtered = 0;  // values the compaction filter removed or changed
+};
+
+// What DB::CreateCheckpoint() wrote.
+struct CheckpointInfo {
+    SequenceNumber sequence = 0;  // every write up to this one is in the checkpoint
+    size_t table_files = 0;
+    size_t linked_table_files = 0;  // hard-linked; the rest were copied
+    size_t wal_files = 0;
+    uint64_t wal_bytes = 0;
 };
 
 // Thrown when writes are rejected because an earlier WAL write failed and
@@ -236,6 +280,19 @@ public:
     void Put(const WriteOptions& options, std::string_view key, std::string_view value);
     void Delete(const WriteOptions& options, std::string_view key);
 
+    // Stores `operand` as a merge operand for `key` without reading it:
+    // reads return Options::merge_operator's FullMerge of the key's value
+    // (or no value) with every operand written since, oldest first.
+    // Throws std::logic_error if no merge operator is configured.
+    void Merge(const WriteOptions& options, std::string_view key, std::string_view operand);
+
+    // Deletes every key in [begin, end) with one range tombstone: O(1) to
+    // write whatever the number of keys. Reads (Get, iterators) stop seeing
+    // the keys at once; compaction drops the covered data and, once nothing
+    // below can hold keys of the range, the tombstone itself. Throws
+    // std::invalid_argument if begin > end; begin == end is a no-op.
+    void DeleteRange(const WriteOptions& options, std::string_view begin, std::string_view end);
+
     // Applies every update in `batch` atomically: readers see all of them or
     // none, and after a crash recovery replays all of them or none. An empty
     // batch is a no-op. Throws std::invalid_argument for a batch too large
@@ -244,6 +301,14 @@ public:
 
     // Returns the value, or std::nullopt if the key does not exist or was deleted.
     [[nodiscard]] std::optional<std::string> Get(const ReadOptions& options, std::string_view key) const;
+
+    // Get() for several keys at once, from one consistent view (one
+    // snapshot, even without options.snapshot): result[i] is keys[i]'s
+    // value. Takes the DB's locks once and visits the keys in sorted order,
+    // so keys that share data blocks read each block once (through the
+    // block cache). Duplicate keys are fine.
+    [[nodiscard]] std::vector<std::optional<std::string>> MultiGet(const ReadOptions& options,
+                                                                   const std::vector<std::string_view>& keys) const;
 
     // Iterator over the whole database (or the bounds in `options`) as of
     // options.snapshot, or the latest write if unset. The view is fixed at
@@ -258,6 +323,23 @@ public:
     // can see until the returned pointer (and all copies) are gone. Read
     // with ReadOptions{.snapshot = s->sequence()}.
     [[nodiscard]] std::shared_ptr<const Snapshot> GetSnapshot();
+
+    // Writes a consistent, openable copy of the database into `dir`, which
+    // must not exist yet (its parent must). The checkpoint holds every write
+    // acknowledged before the call; open it with DB::Open like any database.
+    //
+    // Tables are immutable, so they are hard-linked when `dir` is on the
+    // same filesystem (no extra space until the DB compacts them away) and
+    // copied otherwise. The live WALs are copied, and a fresh manifest is
+    // written that lists exactly the tables of the current version.
+    //
+    // Writers are blocked while the WALs are synced and copied (at most a
+    // few memtables' worth of data) and the manifest is written; the table
+    // links are made afterwards, with writes flowing. If a flush or
+    // compaction is running, the call first waits for it to finish.
+    // The checkpoint appears atomically: it is built in `dir`.tmp and
+    // renamed. Throws (leaving nothing behind) on failure.
+    CheckpointInfo CreateCheckpoint(const std::filesystem::path& dir);
 
     // Flushes the memtables, then compacts every table that overlaps the
     // user-key range [begin, end] (nullopt = unbounded) down level by level
@@ -348,6 +430,16 @@ private:
 
     DB(Options options, std::filesystem::path dir);
 
+    // What a read sees: memtables (newest first) and the Version, at a
+    // fixed sequence number.
+    struct ReadView {
+        SequenceNumber snapshot = 0;
+        std::vector<std::shared_ptr<const MemTable>> memtables;
+        std::shared_ptr<const Version> version;
+    };
+    ReadView GetReadView(const ReadOptions& options) const;
+    std::optional<std::string> LookupKey(const ReadView& view, std::string_view key, bool fill_cache) const;
+
     // A writer waiting in writers_ (lives on the writer's stack).
     struct PendingWrite {
         PendingWrite(const WriteBatch* b, bool s) : batch(b), sync(s) {}
@@ -398,7 +490,7 @@ private:
     // Open tables, at most max_open_files - 10 (see Options).
     const std::shared_ptr<TableCache> table_cache_;
     std::shared_ptr<Logger> logger_;  // set by Open() before anything else runs
-    int lock_fd_{-1};
+    std::unique_ptr<fileutil::FileLock> dir_lock_;  // LOCK, held while open
 
     // Lock order: writer_mutex_, then work_mutex_, then mutex_.
     //

@@ -13,6 +13,8 @@
 
 #include <cstddef>
 #include <memory>
+#include <optional>
+#include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -36,6 +38,15 @@ public:
     // Requires Valid(). The views stay valid until the iterator moves.
     [[nodiscard]] virtual std::string_view key() const = 0;
     [[nodiscard]] virtual std::string_view value() const = 0;
+
+    // Prefix seek hint (ReadOptions::prefix_same_as_start): until the next
+    // call, only user keys that start with `prefix` matter, so the iterator
+    // may hide whole tables whose bloom filter says they hold none. Hiding is
+    // consistent across every positioning call (a hidden table is simply not
+    // there), which keeps a MergingIterator's direction switches correct.
+    // nullopt restores the full view. Invalidates the position: call a
+    // Seek* next.
+    virtual void SetPrefix(const std::optional<std::string>& /*prefix*/) {}
 };
 
 // Iterates one table. Holds a reference to the table, so the table (and its
@@ -44,21 +55,32 @@ public:
 // through the block cache without adding to it (compactions, bulk scans).
 class TableIterator final : public InternalIterator {
 public:
-    explicit TableIterator(std::shared_ptr<const Table> table, bool fill_cache = true)
-        : table_(std::move(table)), it_(table_->NewIterator(fill_cache)) {}
+    explicit TableIterator(std::shared_ptr<const Table> table, bool fill_cache = true,
+                           RateLimiter* limiter = nullptr)
+        : table_(std::move(table)), it_(table_->NewIterator(fill_cache, limiter)) {}
 
-    [[nodiscard]] bool Valid() const override { return it_.Valid(); }
-    void SeekToFirst() override { it_.SeekToFirst(); }
-    void Seek(std::string_view internal_key) override { it_.Seek(internal_key); }
-    void SeekToLast() override { it_.SeekToLast(); }
+    [[nodiscard]] bool Valid() const override { return !hidden_ && it_.Valid(); }
+    void SeekToFirst() override {
+        if (!hidden_) it_.SeekToFirst();
+    }
+    void Seek(std::string_view internal_key) override {
+        if (!hidden_) it_.Seek(internal_key);
+    }
+    void SeekToLast() override {
+        if (!hidden_) it_.SeekToLast();
+    }
     void Next() override { it_.Next(); }
     void Prev() override { it_.Prev(); }
     [[nodiscard]] std::string_view key() const override { return it_.key(); }
     [[nodiscard]] std::string_view value() const override { return it_.value(); }
+    void SetPrefix(const std::optional<std::string>& prefix) override {
+        hidden_ = prefix && !table_->PrefixMayMatch(*prefix);
+    }
 
 private:
     std::shared_ptr<const Table> table_;
     Table::Iterator it_;
+    bool hidden_ = false;  // the prefix filter says this table can't help
 };
 
 // Merges sorted children into one sorted stream.
@@ -136,6 +158,10 @@ public:
 
     [[nodiscard]] std::string_view key() const override { return current_->key(); }
     [[nodiscard]] std::string_view value() const override { return current_->value(); }
+    void SetPrefix(const std::optional<std::string>& prefix) override {
+        for (auto& child : children_) child->SetPrefix(prefix);
+        current_ = nullptr;
+    }
 
 private:
     enum Direction { kForward, kReverse };

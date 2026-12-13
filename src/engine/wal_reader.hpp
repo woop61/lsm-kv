@@ -17,7 +17,6 @@
 #include <utility>
 
 #include <fcntl.h>
-#include <unistd.h>
 
 struct WalRecord {
     ValueType type{ValueType::kTypeValue};
@@ -55,7 +54,7 @@ public:
 
     ~WalReader() {
         if (fd_ >= 0) {
-            ::close(fd_);
+            io::Close(fd_);
         }
     }
 
@@ -169,8 +168,7 @@ private:
         const char* p = data;
 
         const auto raw_type = static_cast<uint8_t>(*p++);
-        if (raw_type != static_cast<uint8_t>(ValueType::kTypeValue) &&
-            raw_type != static_cast<uint8_t>(ValueType::kTypeDeletion)) {
+        if (!IsKnownValueType(raw_type)) {
             return false;
         }
 
@@ -217,10 +215,7 @@ private:
         for (uint32_t i = 0; i < count; ++i) {
             if (end - p < 9) return false;
             const auto raw_type = static_cast<uint8_t>(*p++);
-            if (raw_type != static_cast<uint8_t>(ValueType::kTypeValue) &&
-                raw_type != static_cast<uint8_t>(ValueType::kTypeDeletion)) {
-                return false;
-            }
+            if (!IsKnownValueType(raw_type)) return false;
             const uint32_t key_len = coding::DecodeFixed32(p);
             p += 4;
             if (static_cast<size_t>(end - p) < static_cast<size_t>(key_len) + 4) return false;

@@ -7,6 +7,8 @@
 // the compaction, commit one VersionEdit {delete inputs, add outputs} to the
 // manifest, install the new Version, then delete the input files.
 
+#include "engine/compaction_filter.hpp"
+#include "engine/merge_operator.hpp"
 #include "engine/version.hpp"
 #include "table/flush.hpp"
 #include "table/iterator.hpp"
@@ -180,8 +182,16 @@ inline std::optional<Compaction> PickCompaction(const Version& version, const Co
 //      If a deeper level may still hold the key, the tombstone must stay or
 //      the old value would come back.
 //
+//   3. An entry covered by a range tombstone of the same stripe is hidden
+//      from everyone who can see it: drop it (RunCompaction checks this).
+//
 // With no snapshots there is one stripe: only the newest version of each
 // key survives, and a tombstone survives only if deeper data may need it.
+//
+// Range tombstones themselves follow the same rules (see
+// CompactRangeTombstones): per fragment only the newest tombstone of each
+// stripe matters, and one in the first stripe is dropped once no deeper
+// level overlaps its range.
 class EntryDropper {
 public:
     // `snapshots`: sequence numbers of live snapshots, any order.
@@ -205,10 +215,25 @@ public:
         return false;
     }
 
-private:
-    size_t StripeOf(SequenceNumber seq) const {
+    // Range tombstones: whether a version with sequence `seq` is covered by
+    // one of `tombstone_seqs` (strictly decreasing) in the same stripe: then
+    // every reader that sees the version also sees the tombstone, so nobody
+    // can see the version.
+    [[nodiscard]] bool CoveredInSameStripe(const std::vector<SequenceNumber>& tombstone_seqs,
+                                           SequenceNumber seq) const {
+        const size_t stripe = StripeOf(seq);
+        const SequenceNumber limit = stripe < snapshots_.size() ? snapshots_[stripe] : kMaxSequenceNumber;
+        for (SequenceNumber t : tombstone_seqs) {
+            if (t <= limit) return t > seq;
+        }
+        return false;
+    }
+
+    [[nodiscard]] size_t StripeOf(SequenceNumber seq) const {
         return static_cast<size_t>(std::lower_bound(snapshots_.begin(), snapshots_.end(), seq) - snapshots_.begin());
     }
+
+private:
 
     std::vector<SequenceNumber> snapshots_;
     std::string last_user_key_;
@@ -227,6 +252,249 @@ struct CompactionResult {
     uint64_t entries_read = 0;
     uint64_t entries_dropped = 0;
     uint64_t bytes_written = 0;
+    uint64_t entries_filtered = 0;  // values the compaction filter removed or changed
+};
+
+// The range tombstones a compaction writes: those of its inputs, keeping
+// per fragment only the newest tombstone of each snapshot stripe (it hides
+// everything the older ones hide from the same readers), and dropping one in
+// the first stripe when no level below the output overlaps its range (every
+// version it covered was in this compaction and has been dropped).
+inline sstable::FragmentedRangeTombstones CompactRangeTombstones(const sstable::FragmentedRangeTombstones& input,
+                                                                 const EntryDropper& dropper, const Version& version,
+                                                                 int output_level, uint64_t* dropped = nullptr) {
+    std::vector<sstable::RangeTombstone> kept;
+    for (const auto& f : input.fragments()) {
+        size_t last_stripe = SIZE_MAX;
+        for (SequenceNumber seq : f.seqs) {  // newest first
+            const size_t stripe = dropper.StripeOf(seq);
+            const bool shadowed = stripe == last_stripe;
+            last_stripe = stripe;
+            const bool obsolete = stripe == 0 && !version.RangeMayExistBelow(output_level, f.begin, f.end);
+            if (shadowed || obsolete) {
+                if (dropped != nullptr) ++*dropped;
+                continue;
+            }
+            kept.push_back(sstable::RangeTombstone{f.begin, f.end, seq});
+        }
+    }
+    return sstable::FragmentedRangeTombstones(kept);
+}
+
+// The part of `tombstones` inside [begin, end) (nullopt = unbounded).
+inline sstable::FragmentedRangeTombstones ClipRangeTombstones(const sstable::FragmentedRangeTombstones& tombstones,
+                                                              const std::optional<std::string>& begin,
+                                                              const std::optional<std::string>& end) {
+    std::vector<sstable::FragmentedRangeTombstones::Fragment> out;
+    for (const auto& f : tombstones.fragments()) {
+        std::string b = f.begin;
+        std::string e = f.end;
+        if (begin && b < *begin) b = *begin;
+        if (end && e > *end) e = *end;
+        if (b < e) out.push_back({std::move(b), std::move(e), f.seqs});
+    }
+    return sstable::FragmentedRangeTombstones::FromFragments(std::move(out));
+}
+
+// Merge operator and compaction filter for a compaction (both optional).
+struct CompactionHooks {
+    const MergeOperator* merge_operator = nullptr;
+    const CompactionFilter* compaction_filter = nullptr;
+    // Charged for every input block read from disk and every output byte.
+    std::shared_ptr<sstable::RateLimiter> rate_limiter;
+};
+
+// Decides what survives of one user key's versions in a compaction.
+//
+// The versions (newest first) are split into snapshot stripes (see
+// EntryDropper). Stripes are resolved oldest first, each one starting from
+// the state the older ones leave (no value, a value, or "unknown" when a
+// deeper level may hold the key and this compaction has nothing older):
+//
+//   * a value, a point tombstone or a range tombstone of the same stripe
+//     ends the stripe's chain: everything older in the stripe is hidden;
+//   * merge operands newer than that become one value (FullMerge with the
+//     base); with no base in the stripe, the state from the older stripes is
+//     the base, unless it is unknown: then the operands stay (shortened by
+//     PartialMerge where possible);
+//   * a point tombstone in the first stripe with nothing below is dropped;
+//   * the compaction filter sees the newest stripe's value when no snapshot
+//     can see it.
+//
+// Without a merge operator, merge operands and their base are kept as is.
+class KeyCompactor {
+public:
+    struct KeyVersion {
+        SequenceNumber seq;
+        ValueType type;
+        std::string value;
+    };
+
+    KeyCompactor(const EntryDropper& dropper, size_t num_snapshots, const CompactionHooks& hooks, int output_level)
+        : dropper_(dropper), num_snapshots_(num_snapshots), hooks_(hooks), output_level_(output_level) {}
+
+    // `versions` newest first; `tombstone_seqs`: seqs (newest first) of the
+    // range tombstones covering the key, or null. Returns the versions to
+    // write, newest first.
+    std::vector<KeyVersion> Compact(std::string_view key, const std::vector<KeyVersion>& versions,
+                                  const std::vector<SequenceNumber>* tombstone_seqs,
+                                  const std::function<bool()>& may_exist_below) {
+        // Stripe groups [begin, end), newest first.
+        std::vector<std::pair<size_t, size_t>> groups;
+        for (size_t i = 0; i < versions.size(); ++i) {
+            if (i == 0 || dropper_.StripeOf(versions[i].seq) != dropper_.StripeOf(versions[i - 1].seq)) {
+                groups.emplace_back(i, i + 1);
+            } else {
+                groups.back().second = i + 1;
+            }
+        }
+        enum class State { kUnknown, kNone, kValue };
+        bool below_known = false;
+        bool below = false;
+        auto exists_below = [&] {
+            if (!below_known) {
+                below = may_exist_below();
+                below_known = true;
+            }
+            return below;
+        };
+        State state = State::kUnknown;
+        std::string state_value;
+        bool state_initialized = false;
+
+        std::vector<std::vector<KeyVersion>> outputs(groups.size());
+        size_t older_stripe = 0;  // stripe of the previous (older) group
+        for (size_t g = groups.size(); g-- > 0;) {
+            const auto [first, end] = groups[g];
+            const size_t stripe = dropper_.StripeOf(versions[first].seq);
+            if (!state_initialized) {
+                state = exists_below() ? State::kUnknown : State::kNone;
+                state_initialized = true;
+            }
+            // A range tombstone between the older group and this one (in a
+            // stripe of its own, or in this stripe below every version here)
+            // hides everything older: start over from "no value". One in
+            // this stripe that covers versions here is handled below.
+            if (tombstone_seqs != nullptr &&
+                HasTombstoneInStripes(*tombstone_seqs, g + 1 == groups.size() ? 0 : older_stripe + 1, stripe)) {
+                state = State::kNone;
+            }
+            older_stripe = stripe;
+            // First version that is not a live merge operand.
+            size_t b = end;
+            bool base_covered = false;
+            for (size_t j = first; j < end; ++j) {
+                const KeyVersion& v = versions[j];
+                if (tombstone_seqs != nullptr && dropper_.CoveredInSameStripe(*tombstone_seqs, v.seq)) {
+                    b = j;
+                    base_covered = true;
+                    break;
+                }
+                if (v.type != ValueType::kTypeMerge) {
+                    b = j;
+                    break;
+                }
+            }
+            std::vector<KeyVersion>& out = outputs[g];
+            const MergeOperator* op = hooks_.merge_operator;
+            auto operands_oldest_first = [&](size_t upto) {
+                std::vector<std::string> ops;
+                for (size_t j = upto; j-- > first;) ops.push_back(versions[j].value);
+                return ops;
+            };
+            if (b < end) {
+                const KeyVersion& base = versions[b];
+                const bool base_is_value = !base_covered && base.type == ValueType::kTypeValue;
+                if (b == first) {
+                    if (!base_covered) out.push_back(base);
+                    state = base_is_value ? State::kValue : State::kNone;
+                    if (base_is_value) state_value = base.value;
+                } else if (op != nullptr) {
+                    std::string merged = ApplyMerge(op, key, base_is_value ? &base.value : nullptr,
+                                                    operands_oldest_first(b));
+                    out.push_back(KeyVersion{versions[first].seq, ValueType::kTypeValue, merged});
+                    state = State::kValue;
+                    state_value = std::move(merged);
+                } else {
+                    for (size_t j = first; j < b; ++j) out.push_back(versions[j]);
+                    if (!base_covered) out.push_back(base);
+                    state = State::kUnknown;
+                }
+            } else {
+                // Only operands in this stripe; `state` is what lies under
+                // them (a tombstone below them already reset it above).
+                if (op != nullptr && state != State::kUnknown) {
+                    std::string merged = ApplyMerge(op, key, state == State::kValue ? &state_value : nullptr,
+                                                    operands_oldest_first(end));
+                    out.push_back(KeyVersion{versions[first].seq, ValueType::kTypeValue, merged});
+                    state = State::kValue;
+                    state_value = std::move(merged);
+                } else {
+                    // No base visible to this stripe's readers: keep the
+                    // operands, folding neighbours where the operator allows.
+                    std::vector<KeyVersion> folded;  // oldest first
+                    for (size_t j = end; j-- > first;) {
+                        std::string combined;
+                        if (!folded.empty() && op != nullptr &&
+                            op->PartialMerge(key, folded.back().value, versions[j].value, &combined)) {
+                            folded.back() = KeyVersion{versions[j].seq, ValueType::kTypeMerge, std::move(combined)};
+                        } else {
+                            folded.push_back(versions[j]);
+                        }
+                    }
+                    out.assign(folded.rbegin(), folded.rend());
+                    state = State::kUnknown;
+                }
+            }
+
+            // The compaction filter: newest stripe, beyond every snapshot.
+            if (g == 0 && stripe == num_snapshots_ && hooks_.compaction_filter != nullptr && out.size() == 1 &&
+                out[0].type == ValueType::kTypeValue) {
+                std::string new_value;
+                switch (hooks_.compaction_filter->Filter(output_level_, key, out[0].value, &new_value)) {
+                    case CompactionFilter::Decision::kKeep:
+                        break;
+                    case CompactionFilter::Decision::kRemove:
+                        out[0].type = ValueType::kTypeDeletion;
+                        out[0].value.clear();
+                        ++filtered_;
+                        break;
+                    case CompactionFilter::Decision::kChangeValue:
+                        out[0].value = std::move(new_value);
+                        ++filtered_;
+                        break;
+                }
+            }
+            // A tombstone everyone sees, with nothing older anywhere: gone.
+            if (stripe == 0 && out.size() == 1 && out[0].type == ValueType::kTypeDeletion && !exists_below()) {
+                out.clear();
+            }
+        }
+        std::vector<KeyVersion> result;
+        for (auto& out : outputs) {
+            for (auto& v : out) result.push_back(std::move(v));
+        }
+        return result;
+    }
+
+    // Whether a tombstone lies in a stripe in [lo, hi].
+    bool HasTombstoneInStripes(const std::vector<SequenceNumber>& seqs, size_t lo, size_t hi) const {
+        for (SequenceNumber t : seqs) {
+            const size_t st = dropper_.StripeOf(t);
+            if (st >= lo && st <= hi) return true;
+        }
+        return false;
+    }
+
+    // Values the compaction filter removed or changed so far.
+    [[nodiscard]] uint64_t filtered() const noexcept { return filtered_; }
+
+private:
+    const EntryDropper& dropper_;
+    size_t num_snapshots_;
+    CompactionHooks hooks_;
+    int output_level_;
+    uint64_t filtered_ = 0;
 };
 
 // Merges the inputs of `c` into new tables numbered by `new_file_number()`.
@@ -235,6 +503,12 @@ struct CompactionResult {
 // different user keys: all versions of a key stay in one table, so tables
 // in a level never share a user key and FindFile() needs to look at one
 // table only.
+//
+// Range tombstones are split at the same cut points: output i gets the
+// parts of the kept tombstones in [cut_i, cut_i+1), and its key range
+// covers them (see sstable::RangeTombstoneSentinel), so a level's tables
+// stay disjoint. If every point entry was dropped but tombstones remain,
+// they get a table of their own.
 //
 // `should_stop` is polled every few thousand entries; when it returns true
 // the compaction throws CompactionAborted.
@@ -246,21 +520,68 @@ inline CompactionResult RunCompaction(const Compaction& c, const Version& versio
                                       const std::filesystem::path& dir, const sstable::Options& table_options,
                                       uint64_t target_file_size,
                                       const std::function<uint64_t()>& new_file_number,
-                                      const std::function<bool()>& should_stop = {}) {
+                                      const std::function<bool()>& should_stop = {},
+                                      const CompactionHooks& hooks = {}) {
+    sstable::Options output_options = table_options;
+    output_options.rate_limiter = hooks.rate_limiter;
     std::vector<std::unique_ptr<sstable::InternalIterator>> children;
+    std::vector<sstable::RangeTombstone> input_tombstones;
     for (const auto& which : c.inputs) {
         // Compaction reads each input block once: don't let it flush the
         // block cache of the blocks readers actually use.
         for (const FileRef& f : which) {
-            children.push_back(std::make_unique<sstable::TableIterator>(f->table(), /*fill_cache=*/false));
+            auto table = f->table();
+            if (const auto& t = table->RangeTombstones()) t->AppendTo(input_tombstones);
+            children.push_back(std::make_unique<sstable::TableIterator>(std::move(table), /*fill_cache=*/false,
+                                                                        hooks.rate_limiter.get()));
         }
     }
     sstable::MergingIterator input(std::move(children));
+    const size_t num_snapshots = [&] {
+        std::vector<SequenceNumber> distinct = snapshots;
+        std::sort(distinct.begin(), distinct.end());
+        return static_cast<size_t>(std::unique(distinct.begin(), distinct.end()) - distinct.begin());
+    }();
     EntryDropper dropper(std::move(snapshots));
+    KeyCompactor compactor(dropper, num_snapshots, hooks, c.output_level);
+    const sstable::FragmentedRangeTombstones all_tombstones(input_tombstones);
 
     CompactionResult result;
+    const sstable::FragmentedRangeTombstones kept_tombstones =
+            CompactRangeTombstones(all_tombstones, dropper, version, c.output_level, &result.entries_dropped);
+
     std::optional<sstable::TableFileWriter> out;
+    std::optional<std::string> out_begin;  // cut point where the current output starts
     std::string last_written_user_key;
+    auto finish_output = [&](const std::optional<std::string>& end) {
+        if (!kept_tombstones.empty()) {
+            auto part = ClipRangeTombstones(kept_tombstones, out_begin, end);
+            if (!part.empty()) out->SetRangeTombstones(std::move(part));
+        }
+        result.outputs.push_back(out->Finish());
+        out.reset();
+        out_begin = end;
+    };
+    // One user key at a time: its versions are collected, compacted, then
+    // written (all versions of a key go to the same output table).
+    std::string user_key;
+    std::vector<KeyCompactor::KeyVersion> versions;
+    auto write_key = [&] {
+        if (versions.empty()) return;
+        const auto* fragment = all_tombstones.empty() ? nullptr : all_tombstones.Find(user_key);
+        const std::vector<KeyCompactor::KeyVersion> keep =
+                compactor.Compact(user_key, versions, fragment != nullptr ? &fragment->seqs : nullptr,
+                                  [&] { return version.KeyMayExistBelow(c.output_level, user_key); });
+        result.entries_dropped += versions.size() - std::min(versions.size(), keep.size());
+        versions.clear();
+        if (keep.empty()) return;
+        if (out && out->FileSize() >= target_file_size && user_key != last_written_user_key) {
+            finish_output(user_key);
+        }
+        if (!out) out.emplace(dir, new_file_number(), output_options);
+        for (const auto& v : keep) out->Add(sstable::EncodeInternalKey(user_key, v.seq, v.type), v.value);
+        last_written_user_key = user_key;
+    };
     try {
         for (input.SeekToFirst(); input.Valid(); input.Next()) {
             ++result.entries_read;
@@ -268,25 +589,17 @@ inline CompactionResult RunCompaction(const Compaction& c, const Version& versio
                 throw CompactionAborted();
             }
             const sstable::ParsedInternalKey entry = sstable::ParseInternalKey(input.key());
-            const bool drop = dropper.ShouldDrop(entry, [&] {
-                return version.KeyMayExistBelow(c.output_level, entry.user_key);
-            });
-            if (drop) {
-                ++result.entries_dropped;
-                continue;
+            if (versions.empty() || entry.user_key != user_key) {
+                write_key();
+                user_key.assign(entry.user_key);
             }
-            if (out && out->FileSize() >= target_file_size && entry.user_key != last_written_user_key) {
-                result.outputs.push_back(out->Finish());
-                out.reset();
-            }
-            if (!out) out.emplace(dir, new_file_number(), table_options);
-            out->Add(input.key(), input.value());
-            last_written_user_key.assign(entry.user_key);
+            versions.push_back(KeyCompactor::KeyVersion{entry.sequence, entry.type, std::string(input.value())});
         }
-        if (out) {
-            result.outputs.push_back(out->Finish());
-            out.reset();
+        write_key();
+        if (!out && !kept_tombstones.empty()) {
+            out.emplace(dir, new_file_number(), output_options);  // tombstones only
         }
+        if (out) finish_output(std::nullopt);
     } catch (...) {
         out.reset();  // removes its .tmp file
         for (const auto& meta : result.outputs) {
@@ -296,5 +609,6 @@ inline CompactionResult RunCompaction(const Compaction& c, const Version& versio
         throw;
     }
     for (const auto& meta : result.outputs) result.bytes_written += meta.file_size;
+    result.entries_filtered = compactor.filtered();
     return result;
 }

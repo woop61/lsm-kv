@@ -6,6 +6,9 @@
 // was in flight. A process crash keeps everything already written to the
 // OS, so this holds even without WriteOptions::sync.
 
+// POSIX only: spawns and SIGKILLs a writer process.
+#ifndef _WIN32
+
 #include <gtest/gtest.h>
 #include "crash_ops.hpp"
 #include "engine/db.hpp"
@@ -154,3 +157,5 @@ TEST(CrashTest, SigkillAtRandomPointsLosesNoAcknowledgedWrite) {
     EXPECT_GT(total_acked, 2000u);
     std::printf("crash test: %llu acknowledged writes over 12 kills\n", static_cast<unsigned long long>(total_acked));
 }
+
+#endif  // _WIN32
