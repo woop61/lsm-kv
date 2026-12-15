@@ -95,6 +95,8 @@ if(KVSTORE_BUILD_TOOLS)
     target_link_libraries(db_stress PRIVATE kvstore_core)
     add_executable(db_bench tools/db_bench.cpp)
     target_link_libraries(db_bench PRIVATE kvstore_core)
+    add_executable(kv_tool tools/kv_tool.cpp)
+    target_link_libraries(kv_tool PRIVATE kvstore_core)
     add_executable(example_basic examples/basic.cpp)
     target_link_libraries(example_basic PRIVATE kvstore_core)
 endif()
@@ -149,14 +151,16 @@ if(KVSTORE_BUILD_TESTS)
             tests/test_parallel_compaction.cpp
             tests/test_transaction.cpp
             tests/test_ingest_repair.cpp
+            tests/test_kv_tool.cpp
     )
     target_link_libraries(unit_tests PRIVATE kvstore_core GTest::gtest_main)
     target_include_directories(unit_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests ${CMAKE_CURRENT_SOURCE_DIR}/tools
             ${CMAKE_CURRENT_SOURCE_DIR}/fuzz)
     target_compile_definitions(unit_tests PRIVATE KVSTORE_FUZZ_CORPUS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fuzz/corpus")
     # The crash test spawns db_stress as the writer process it kills.
-    add_dependencies(unit_tests db_stress)
-    target_compile_definitions(unit_tests PRIVATE KVSTORE_DB_STRESS_PATH="$<TARGET_FILE:db_stress>")
+    add_dependencies(unit_tests db_stress kv_tool)
+    target_compile_definitions(unit_tests PRIVATE KVSTORE_DB_STRESS_PATH="$<TARGET_FILE:db_stress>"
+            KVSTORE_KV_TOOL_PATH="$<TARGET_FILE:kv_tool>")
 
     include(GoogleTest)
     gtest_discover_tests(unit_tests)
