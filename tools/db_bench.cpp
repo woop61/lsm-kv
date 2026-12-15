@@ -149,7 +149,6 @@ public:
                 r = Ingest();
             } else if (name == "txnrandom") {
                 r = Parallel([&](int t) { return TxnRandom(t); });
-                std::printf("    %llu conflicts retried\n", static_cast<unsigned long long>(conflicts_.load()));
             } else if (name == "compact") {
                 db_->CompactRange(std::nullopt, std::nullopt);
                 r.ops = 1;
@@ -159,6 +158,9 @@ public:
             }
             const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
             Report(name, r, secs, stats_before);
+            if (name == "txnrandom") {
+                std::printf("    %llu conflicts retried\n", static_cast<unsigned long long>(conflicts_.load()));
+            }
         }
         db_.reset();
         if (temp_dir_) fs::remove_all(c_.db);
