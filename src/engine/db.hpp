@@ -3,6 +3,8 @@
 #include "engine/compaction.hpp"
 #include "engine/compaction_filter.hpp"
 #include "engine/file_util.hpp"
+#include "engine/histogram.hpp"
+#include "engine/listener.hpp"
 #include "engine/db_iterator.hpp"
 #include "engine/internal_key.hpp"
 #include "engine/logger.hpp"
@@ -17,6 +19,7 @@
 #include "table/prefix_extractor.hpp"
 #include "table/table.hpp"
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -126,6 +129,15 @@ struct Options {
     // (default on).
     bool paranoid_checks = false;
 
+    // Called on flushes, compactions, background errors, write stalls and
+    // ingestion. See engine/listener.hpp for what a callback may do.
+    std::vector<std::shared_ptr<EventListener>> listeners;
+
+    // Keep latency histograms of Get, MultiGet, Write, flushes and
+    // compactions (DB::GetLatency, GetProperty("kv.latency")). Costs two
+    // clock reads per call.
+    bool enable_latency_stats = true;
+
     // Testing only. Called with the name of each step of the flush and
     // recovery protocols (see db.cpp, "FaultPoint"). Throwing from it
     // simulates a crash right before that step: the step and everything
@@ -179,6 +191,16 @@ public:
 private:
     SequenceNumber sequence_;
 };
+
+// What DB::GetLatency reports on.
+enum class LatencyType {
+    kGet,         // DB::Get
+    kMultiGet,    // DB::MultiGet (per call)
+    kWrite,       // Put / Delete / Merge / DeleteRange / Write, queueing and stalls included
+    kFlush,       // one memtable flush
+    kCompaction,  // one compaction (trivial moves included)
+};
+inline constexpr size_t kNumLatencyTypes = 5;
 
 // Write stalls since Open() (background-thread mode only).
 struct WriteStallStats {
@@ -496,6 +518,7 @@ public:
     //   "kv.approximate-memory-usage"    bytes in memtables + block cache
     //   "kv.last-sequence"               sequence number of the latest write
     //   "kv.read-only"                   "0", or "1: <reason>"
+    //   "kv.latency"                     latency percentiles per operation
     [[nodiscard]] std::optional<std::string> GetProperty(std::string_view name) const;
 
     // Reads every block of every live table, verifying checksums and key
@@ -505,6 +528,9 @@ public:
 
     [[nodiscard]] TableCacheStats GetTableCacheStats() const;
     [[nodiscard]] WriteStats GetWriteStats() const;
+    // Latency distribution since Open() (all zero with
+    // Options::enable_latency_stats off).
+    [[nodiscard]] HistogramData GetLatency(LatencyType type) const;
     [[nodiscard]] size_t NumLiveSnapshots() const;
     [[nodiscard]] uint64_t ManifestFileNumber() const;
 
@@ -588,12 +614,28 @@ private:
     // Runs `c`: registers it in compactions_, merges with work_mutex_
     // released, then commits with it held again. `work` must own
     // work_mutex_, and `c` must not conflict with a running compaction.
-    void RunCompactionLocked(std::unique_lock<std::mutex>& work, const Compaction& c);
+    void RunCompactionLocked(std::unique_lock<std::mutex>& work, const Compaction& c, bool manual = false);
     // Manual compactions (CompactRange, CompactLevel) run alone: this stops
     // automatic ones from starting and waits for the running ones.
     class ManualCompactionGuard;
     std::vector<SequenceNumber> LiveSnapshotSequences() const;
     void FaultPoint(std::string_view point) const;
+    // Calls fn(listener) for each listener, ignoring exceptions.
+    template <typename Fn>
+    void Notify(Fn&& fn) const {
+        for (const auto& l : options_.listeners) {
+            try {
+                fn(*l);
+            } catch (...) {
+            }
+        }
+    }
+    void SetStallCondition(WriteStallCondition c);  // requires writer_mutex_
+    void RecordLatency(LatencyType type, std::chrono::steady_clock::time_point start) const {
+        if (options_.enable_latency_stats) {
+            latency_[static_cast<size_t>(type)].AddDuration(std::chrono::steady_clock::now() - start);
+        }
+    }
     void LockDirectory();
     void OpenInfoLog();
     [[nodiscard]] Logger* log() const noexcept { return logger_.get(); }
@@ -643,6 +685,7 @@ private:
 
     // Writer-only state (writer_mutex_).
     std::optional<WalWriter> wal_;
+    WriteStallCondition stall_condition_ = WriteStallCondition::kNormal;
     WriteStats write_stats_{};  // also read under mutex_ (written with both held)
 
     // Queue of writers for group commit. queue_mutex_ is a leaf lock: it is
@@ -682,6 +725,7 @@ private:
     std::exception_ptr bg_error_;       // last failed background round
     CompactionStats stats_{};
     WriteStallStats stall_stats_{};
+    mutable std::array<Histogram, kNumLatencyTypes> latency_;  // lock-free
 
     // Sequence numbers of live snapshots (with repeats). Shared with the
     // Snapshot handles, so releasing one after the DB is gone is harmless.

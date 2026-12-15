@@ -534,15 +534,24 @@ void DB::ThrowIfWriteFailedLocked() const {
 }
 
 void DB::MarkReadOnly(const std::string& why) {
+    bool first = false;
     {
         std::lock_guard lock(read_only_mutex_);
         if (read_only_reason_.empty()) {
             read_only_reason_ = why;  // keep the first cause
+            first = true;
             Logf(log(), "Database is now read-only: %s", why.c_str());
         }
     }
     write_failed_ = true;
     state_changed_.notify_all();
+    if (first) Notify([&](EventListener& l) { l.OnReadOnly(why); });
+}
+
+void DB::SetStallCondition(WriteStallCondition c) {
+    if (c == stall_condition_) return;
+    const WriteStallCondition from = std::exchange(stall_condition_, c);
+    Notify([&](EventListener& l) { l.OnWriteStallChanged(from, c); });
 }
 
 bool DB::IsReadOnly() const {
@@ -664,6 +673,17 @@ void DB::FlushImmutableMemTablesLocked() {
         compactions_paused_ = false;  // a failed compaction may be retried now
         state_changed_.notify_all();  // stalled writers may continue
 
+        RecordLatency(LatencyType::kFlush, start);
+        if (!options_.listeners.empty()) {
+            FlushJobInfo job;
+            job.table_number = meta ? number : 0;
+            job.file_size = meta ? meta->file_size : 0;
+            job.entries = meta ? meta->num_entries : 0;
+            job.wal_number = imm.log_number;
+            job.duration = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() -
+                                                                                start);
+            Notify([&](EventListener& l) { l.OnFlushCompleted(job); });
+        }
         Logf(log(), "Flushed WAL #%llu to table #%llu: %llu entries, %llu bytes, %lld ms",
              static_cast<unsigned long long>(imm.log_number), static_cast<unsigned long long>(number),
              static_cast<unsigned long long>(meta ? meta->num_entries : 0),
@@ -749,12 +769,14 @@ void DB::MakeRoomForWrite() {
             // Close to the hard limit: delay each write a little instead of
             // stopping all writes for a long time later. Once per write.
             slowed_down = true;
+            SetStallCondition(WriteStallCondition::kDelayed);
             const auto start = std::chrono::steady_clock::now();
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
             RecordStall(&WriteStallStats::slowdowns, start);
             continue;
         }
         if (mem_->ApproximateMemoryUsage() < options_.write_buffer_size) {
+            if (!slowed_down) SetStallCondition(WriteStallCondition::kNormal);
             return;
         }
         const bool too_many_imm = num_imm >= options_.max_immutable_memtables;
@@ -762,8 +784,10 @@ void DB::MakeRoomForWrite() {
         if (!too_many_imm && !too_many_l0) {
             SwitchMemTableLocked();
             ScheduleBackgroundWork();
+            if (!slowed_down) SetStallCondition(WriteStallCondition::kNormal);
             return;
         }
+        SetStallCondition(WriteStallCondition::kStopped);
 
         // Stop: wait for the background thread to flush or compact.
         if (!retried) {
@@ -819,11 +843,24 @@ void DB::Write(const WriteOptions& options, const WriteBatch& batch) {
     WriteImpl(options, batch, nullptr);
 }
 
+namespace {
+// Runs `fn` when the scope ends, also on a throw.
+template <typename Fn>
+struct ScopeExit {
+    Fn fn;
+    ~ScopeExit() { fn(); }
+};
+template <typename Fn>
+ScopeExit(Fn) -> ScopeExit<Fn>;
+}  // namespace
+
 void DB::WriteImpl(const WriteOptions& options, const WriteBatch& batch, const std::function<void()>* validate) {
     if (batch.Empty()) {
         return;
     }
     CheckBatchSize(batch.ApproximateSize());
+    const auto start = std::chrono::steady_clock::now();
+    ScopeExit record{[&] { RecordLatency(LatencyType::kWrite, start); }};
 
     PendingWrite self(&batch, options.sync, validate);
     std::unique_lock queue(queue_mutex_);
@@ -1024,7 +1061,9 @@ void DB::BackgroundLoop() {
             try {
                 std::rethrow_exception(error);
             } catch (...) {
-                Logf(log(), "Background work failed: %s", DescribeCurrentException().c_str());
+                const std::string what = DescribeCurrentException();
+                Logf(log(), "Background work failed: %s", what.c_str());
+                Notify([&](EventListener& l) { l.OnBackgroundError(what, IsReadOnly()); });
             }
         }
         {
@@ -1166,13 +1205,21 @@ SequenceNumber DB::NewestSequenceForKey(std::string_view key) const {
 }
 
 std::optional<std::string> DB::Get(const ReadOptions& options, std::string_view key) const {
+    const auto start = std::chrono::steady_clock::now();
+    ScopeExit record{[&] { RecordLatency(LatencyType::kGet, start); }};
     return LookupKey(GetReadView(options), key, options.fill_cache);
+}
+
+HistogramData DB::GetLatency(LatencyType type) const {
+    return latency_.at(static_cast<size_t>(type)).Snapshot();
 }
 
 std::vector<std::optional<std::string>> DB::MultiGet(const ReadOptions& options,
                                                      const std::vector<std::string_view>& keys) const {
     std::vector<std::optional<std::string>> out(keys.size());
     if (keys.empty()) return out;
+    const auto start = std::chrono::steady_clock::now();
+    ScopeExit record{[&] { RecordLatency(LatencyType::kMultiGet, start); }};
     const ReadView view = GetReadView(options);
     std::vector<size_t> order(keys.size());
     for (size_t i = 0; i < order.size(); ++i) order[i] = i;
@@ -1344,8 +1391,10 @@ bool DB::CompactOrCount(std::unique_lock<std::mutex>& work, const Compaction& c)
         if (write_failed_.load() || simulated_crash_) {
             throw;  // manifest is unusable: the caller must hear about it
         }
+        const std::string what = DescribeCurrentException();
         Logf(log(), "Compaction L%d -> L%d failed (will retry after the next flush): %s", c.level, c.output_level,
-             DescribeCurrentException().c_str());
+             what.c_str());
+        Notify([&](EventListener& l) { l.OnBackgroundError("compaction failed: " + what, false); });
         // Don't pick it again right away (it would likely fail the same
         // way, over and over): wait for the next flush.
         compactions_paused_ = true;
@@ -1368,7 +1417,8 @@ bool DB::CompactOrCount(std::unique_lock<std::mutex>& work, const Compaction& c)
 // still live; after 2, leftover inputs are deleted on Open. Readers that
 // still use the old Version keep the input tables open, which on POSIX keeps
 // their data readable after the unlink.
-void DB::RunCompactionLocked(std::unique_lock<std::mutex>& work, const Compaction& c) {
+void DB::RunCompactionLocked(std::unique_lock<std::mutex>& work, const Compaction& c, bool manual) {
+    const auto start = std::chrono::steady_clock::now();
     VersionEdit edit;
     std::vector<FileRef> added;
     CompactionResult result;
@@ -1469,6 +1519,27 @@ void DB::RunCompactionLocked(std::unique_lock<std::mutex>& work, const Compactio
                 if (f->lifetime) f->lifetime->MarkObsolete();
             }
         }
+    }
+
+    RecordLatency(LatencyType::kCompaction, start);
+    if (!options_.listeners.empty()) {
+        CompactionJobInfo job;
+        job.level = c.level;
+        job.output_level = c.output_level;
+        job.trivial_move = c.IsTrivialMove();
+        job.manual = manual;
+        for (const auto& which : c.inputs) {
+            for (const FileRef& f : which) job.input_tables.push_back(f->info.number);
+        }
+        for (const FileRef& f : added) job.output_tables.push_back(f->info.number);
+        job.bytes_read = c.IsTrivialMove() ? 0 : c.InputBytes();
+        job.bytes_written = result.bytes_written;
+        job.entries_dropped = result.entries_dropped;
+        job.duration =
+                std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start);
+        work.unlock();  // listeners run without the manifest lock
+        Notify([&](EventListener& l) { l.OnCompactionCompleted(job); });
+        work.lock();
     }
 }
 
@@ -1653,6 +1724,7 @@ IngestInfo DB::IngestExternalFiles(const std::vector<std::filesystem::path>& fil
          static_cast<long long>(
                  std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start)
                          .count()));
+    Notify([&](EventListener& l) { l.OnExternalFilesIngested(info.table_numbers, sequence); });
     if (ingest_options.delete_input_files) {
         for (const Input& in : inputs) {
             std::error_code ec;
@@ -1713,7 +1785,7 @@ void DB::CompactLevel(int level) {
     if (files.empty()) {
         return;
     }
-    RunCompactionLocked(work, SetupCompaction(*current_, level, files));
+    RunCompactionLocked(work, SetupCompaction(*current_, level, files), /*manual=*/true);
 }
 
 void DB::CompactRange(std::optional<std::string_view> begin, std::optional<std::string_view> end) {
@@ -1743,7 +1815,7 @@ void DB::CompactRange(std::optional<std::string_view> begin, std::optional<std::
             continue;
         }
         const Compaction c = SetupCompaction(*current_, level, std::move(inputs));
-        RunCompactionLocked(work, c);
+        RunCompactionLocked(work, c, /*manual=*/true);
     }
 
     // The deepest level has nothing below to merge into, so the loop above
@@ -1754,7 +1826,7 @@ void DB::CompactRange(std::optional<std::string_view> begin, std::optional<std::
     const bool has_old = std::any_of(bottom.begin(), bottom.end(),
                                      [&](const FileRef& f) { return f->info.number < first_new_file; });
     if (has_old) {
-        RunCompactionLocked(work, SetupInPlaceCompaction(max_level, std::move(bottom)));
+        RunCompactionLocked(work, SetupInPlaceCompaction(max_level, std::move(bottom)), /*manual=*/true);
     }
 }
 
@@ -1821,6 +1893,14 @@ std::optional<std::string> DB::GetProperty(std::string_view name) const {
     }
     if (what == "last-sequence") {
         return std::to_string(last_sequence);
+    }
+    if (what == "latency") {
+        std::string out;
+        static constexpr const char* kNames[] = {"get", "multiget", "write", "flush", "compaction"};
+        for (size_t i = 0; i < kNumLatencyTypes; ++i) {
+            out += Printf("%-10s %s\n", kNames[i], latency_[i].Snapshot().ToString().c_str());
+        }
+        return out;
     }
     if (what == "read-only") {
         return IsReadOnly() ? "1: " + ReadOnlyReason() : std::string("0");
@@ -1891,6 +1971,7 @@ std::optional<std::string> DB::GetProperty(std::string_view name) const {
         out += Printf("Table cache: %zu / %zu open, %llu hits, %llu opens, %llu evictions\n", tables.open_tables,
                       tables.capacity, static_cast<unsigned long long>(tables.hits),
                       static_cast<unsigned long long>(tables.opens), static_cast<unsigned long long>(tables.evictions));
+        out += "Latency:\n" + *GetProperty("kv.latency");
         out += IsReadOnly() ? "State: READ-ONLY (" + ReadOnlyReason() + ")\n" : std::string("State: writable\n");
         return out;
     }
