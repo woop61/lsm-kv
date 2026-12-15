@@ -1,4 +1,5 @@
 #include "engine/db.hpp"
+#include "engine/db_files.hpp"
 #include "engine/file_util.hpp"
 #include "engine/posix_io.hpp"
 #include "table/compression.hpp"
@@ -19,65 +20,12 @@
 
 namespace {
 
-constexpr std::string_view kLockFileName = "LOCK";
-constexpr std::string_view kLogSuffix = ".log";
+using namespace dbfiles;
 
 void SyncDirectory(const std::filesystem::path& dir) {
     if (io::SyncDirectory(dir) < 0) {
         throw std::system_error(errno, std::generic_category(), "Failed to fsync directory: " + dir.string());
     }
-}
-
-enum class FileType { kLog, kTable, kTableTemp, kManifest, kCurrent, kCurrentTemp, kLock };
-
-struct ParsedFileName {
-    FileType type;
-    uint64_t number{0};
-};
-
-std::optional<uint64_t> ParseNumber(std::string_view digits) {
-    if (digits.empty()) {
-        return std::nullopt;
-    }
-    uint64_t number = 0;
-    auto [ptr, ec] = std::from_chars(digits.data(), digits.data() + digits.size(), number);
-    if (ec != std::errc{} || ptr != digits.data() + digits.size()) {
-        return std::nullopt;
-    }
-    return number;
-}
-
-// Recognizes the files the DB owns. Anything else in the directory is left
-// alone.
-std::optional<ParsedFileName> ParseFileName(std::string_view name) {
-    if (name == kLockFileName) return ParsedFileName{FileType::kLock};
-    if (name == manifest::kCurrentFileName) return ParsedFileName{FileType::kCurrent};
-    if (name == "CURRENT.tmp") return ParsedFileName{FileType::kCurrentTemp};
-    if (auto n = manifest::ParseManifestName(name)) return ParsedFileName{FileType::kManifest, *n};
-    auto with_suffix = [&](std::string_view suffix, FileType type) -> std::optional<ParsedFileName> {
-        if (!name.ends_with(suffix)) return std::nullopt;
-        if (auto n = ParseNumber(name.substr(0, name.size() - suffix.size()))) {
-            return ParsedFileName{type, *n};
-        }
-        return std::nullopt;
-    };
-    if (auto f = with_suffix(kLogSuffix, FileType::kLog)) return f;
-    if (auto f = with_suffix(".sst", FileType::kTable)) return f;
-    if (auto f = with_suffix(".sst.tmp", FileType::kTableTemp)) return f;
-    return std::nullopt;
-}
-
-std::vector<std::pair<ParsedFileName, std::filesystem::path>> ListDbFiles(const std::filesystem::path& dir) {
-    std::vector<std::pair<ParsedFileName, std::filesystem::path>> out;
-    for (const auto& entry : std::filesystem::directory_iterator(dir)) {
-        if (!entry.is_regular_file()) {
-            continue;
-        }
-        if (auto parsed = ParseFileName(entry.path().filename().string())) {
-            out.emplace_back(*parsed, entry.path());
-        }
-    }
-    return out;
 }
 
 // Reject oversized records before touching the WAL, so a bad argument is
@@ -1547,6 +1495,214 @@ private:
     DB& db_;
     std::lock_guard<std::mutex> manual_;
 };
+
+namespace {
+
+// The deepest level an ingested table with user keys [smallest, largest]
+// can go to: it holds the newest data for its range, so no level above it
+// may hold any of the range. Level 0 if an L0 table overlaps it (it then
+// becomes the newest L0 table, which lookups check first).
+int PickIngestLevel(const Version& version, std::string_view smallest, std::string_view largest) {
+    if (!version.Overlapping(0, smallest, largest).empty()) return 0;
+    int level = 0;
+    for (int l = 1; l < kNumLevels; ++l) {
+        if (!version.Overlapping(l, smallest, largest).empty()) break;
+        level = l;
+    }
+    return level;
+}
+
+}  // namespace
+
+IngestInfo DB::IngestExternalFiles(const std::vector<std::filesystem::path>& files,
+                                   const IngestExternalFileOptions& ingest_options) {
+    IngestInfo info;
+    if (files.empty()) return info;
+
+    // 1. Check every input before touching the database.
+    struct Input {
+        std::filesystem::path path;
+        std::shared_ptr<const sstable::Table> table;
+        std::string smallest;
+        std::string largest;
+        uint64_t entries = 0;
+        size_t position = 0;  // in `files`
+    };
+    sstable::Options read_options = options_.table_options;
+    read_options.block_cache = nullptr;
+    read_options.rate_limiter = nullptr;
+    std::vector<Input> inputs;
+    for (size_t i = 0; i < files.size(); ++i) {
+        Input in;
+        in.path = files[i];
+        in.position = i;
+        try {
+            in.table = sstable::Table::Open(files[i], read_options);
+        } catch (const sstable::CorruptionError& e) {
+            throw std::invalid_argument("cannot ingest " + files[i].string() + ": " + e.what());
+        }
+        if (const auto& t = in.table->RangeTombstones(); t && !t->empty()) {
+            throw std::invalid_argument("cannot ingest " + files[i].string() + ": it has range tombstones");
+        }
+        sstable::Table::Iterator it(in.table.get(), /*fill_cache=*/false);
+        for (it.SeekToFirst(); it.Valid(); it.Next()) {
+            const sstable::ParsedInternalKey k = sstable::ParseInternalKey(it.key());
+            if (k.sequence != 0 || (k.type != ValueType::kTypeValue && k.type != ValueType::kTypeDeletion)) {
+                throw std::invalid_argument("cannot ingest " + files[i].string() +
+                                            ": not an SstFileWriter file (sequence numbers or entry types)");
+            }
+            if (in.entries == 0) in.smallest.assign(k.user_key);
+            in.largest.assign(k.user_key);
+            ++in.entries;
+        }
+        if (in.entries == 0) throw std::invalid_argument("cannot ingest " + files[i].string() + ": it is empty");
+        inputs.push_back(std::move(in));
+    }
+    std::vector<size_t> order(inputs.size());
+    for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return inputs[a].smallest < inputs[b].smallest; });
+    for (size_t i = 1; i < order.size(); ++i) {
+        if (inputs[order[i - 1]].largest >= inputs[order[i]].smallest) {
+            throw std::invalid_argument("cannot ingest overlapping files: " + inputs[order[i - 1]].path.string() +
+                                        " and " + inputs[order[i]].path.string());
+        }
+    }
+
+    // 2. Exclusive access: no compaction runs, no write commits, and the
+    // memtables are empty (they are read before the tables, so they must
+    // not hold older versions of the ingested keys).
+    const auto start = std::chrono::steady_clock::now();
+    ManualCompactionGuard manual(*this);
+    std::lock_guard writer(writer_mutex_);
+    ThrowIfWriteFailedLocked();
+    SwitchMemTableLocked();
+    {
+        std::lock_guard flush(flush_mutex_);
+        FlushImmutableMemTablesLocked();
+    }
+    SequenceNumber sequence = 0;
+    {
+        std::shared_lock lock(mutex_);
+        sequence = last_sequence_ + 1;
+    }
+    if (sequence > kMaxSequenceNumber) throw std::overflow_error("sequence numbers exhausted");
+
+    // 3. Copy each file in with the new sequence number, then commit them
+    // together: one manifest edit adds every table and the sequence.
+    std::vector<sstable::FileMetaData> written;
+    bool committed = false;
+    try {
+        for (const Input& in : inputs) {
+            sstable::TableFileWriter out(dir_, next_file_number_++, options_.table_options);
+            sstable::Table::Iterator it(in.table.get(), /*fill_cache=*/false);
+            for (it.SeekToFirst(); it.Valid(); it.Next()) {
+                const sstable::ParsedInternalKey k = sstable::ParseInternalKey(it.key());
+                out.Add(sstable::EncodeInternalKey(k.user_key, sequence, k.type), it.value());
+            }
+            written.push_back(out.Finish());
+        }
+        FaultPoint("ingest:after_tables_written");
+
+        std::lock_guard work(work_mutex_);
+        VersionEdit edit;
+        std::vector<FileRef> added;
+        for (size_t i = 0; i < inputs.size(); ++i) {
+            const int level = PickIngestLevel(*current_, inputs[i].smallest, inputs[i].largest);
+            added.push_back(OpenTable(TableFileInfo::FromMeta(written[i], level)));
+            edit.AddFile(added.back()->info);
+        }
+        (void)current_->Apply({}, added);  // check the level invariants before committing
+        edit.last_sequence = sequence;
+        edit.next_file_number = next_file_number_.load();
+        LogAndApplyLocked(edit);
+        committed = true;
+        {
+            std::unique_lock lock(mutex_);
+            current_ = current_->Apply({}, added);
+            last_sequence_ = sequence;
+        }
+        for (size_t i = 0; i < inputs.size(); ++i) {
+            info.table_numbers.push_back(added[i]->info.number);
+            info.levels.push_back(added[i]->info.level);
+            info.entries += inputs[i].entries;
+            info.bytes += added[i]->info.file_size;
+        }
+    } catch (...) {
+        if (!committed && !simulated_crash_) {
+            for (const auto& meta : written) {
+                std::error_code ec;
+                std::filesystem::remove(meta.path, ec);
+            }
+        }
+        throw;
+    }
+    info.sequence = sequence;
+    // Report in input order.
+    {
+        IngestInfo ordered = info;
+        for (size_t i = 0; i < inputs.size(); ++i) {
+            ordered.table_numbers[inputs[i].position] = info.table_numbers[i];
+            ordered.levels[inputs[i].position] = info.levels[i];
+        }
+        info = std::move(ordered);
+    }
+    state_changed_.notify_all();
+    Logf(log(), "Ingested %zu files: %llu entries, %s, sequence %llu, %lld ms", inputs.size(),
+         static_cast<unsigned long long>(info.entries), FormatBytes(info.bytes).c_str(),
+         static_cast<unsigned long long>(sequence),
+         static_cast<long long>(
+                 std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start)
+                         .count()));
+    if (ingest_options.delete_input_files) {
+        for (const Input& in : inputs) {
+            std::error_code ec;
+            std::filesystem::remove(in.path, ec);
+        }
+    }
+    return info;
+}
+
+std::vector<uint64_t> DB::GetApproximateSizes(
+        const std::vector<std::pair<std::optional<std::string>, std::optional<std::string>>>& ranges) const {
+    std::shared_ptr<const Version> version;
+    {
+        std::shared_lock lock(mutex_);
+        version = current_;
+    }
+    std::vector<uint64_t> out;
+    out.reserve(ranges.size());
+    for (const auto& [begin, end] : ranges) {
+        uint64_t total = 0;
+        if (begin && end && *begin >= *end) {
+            out.push_back(0);
+            continue;
+        }
+        for (const auto& level : version->levels) {
+            for (const FileRef& f : level) {
+                if (end && f->smallest_user_key() >= *end) continue;
+                if (begin && f->EndsBefore(*begin)) continue;
+                const bool starts_inside = !begin || f->smallest_user_key() >= *begin;
+                const bool ends_inside = !end || f->largest_user_key() < *end;
+                if (starts_inside && ends_inside) {
+                    total += f->info.file_size;
+                    continue;
+                }
+                const std::shared_ptr<const sstable::Table> table = f->table();
+                const uint64_t from =
+                        starts_inside ? 0
+                                      : table->ApproximateOffsetOf(
+                                                sstable::EncodeInternalKey(*begin, kMaxSequenceNumber, kValueTypeForSeek));
+                const uint64_t to =
+                        ends_inside ? f->info.file_size
+                                    : table->ApproximateOffsetOf(
+                                              sstable::EncodeInternalKey(*end, kMaxSequenceNumber, kValueTypeForSeek));
+                if (to > from) total += to - from;
+            }
+        }
+        out.push_back(total);
+    }
+    return out;
+}
 
 void DB::CompactLevel(int level) {
     if (level < 0 || level >= kNumLevels - 1) throw std::out_of_range("level");

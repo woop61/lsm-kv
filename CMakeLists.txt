@@ -40,6 +40,7 @@ add_library(kvstore_core STATIC
         src/engine/db.cpp
         src/engine/backup_engine.cpp
         src/engine/transaction.cpp
+        src/engine/db_admin.cpp
 )
 add_library(kvstore::kvstore ALIAS kvstore_core)
 set_target_properties(kvstore_core PROPERTIES OUTPUT_NAME kvstore EXPORT_NAME kvstore
@@ -147,6 +148,7 @@ if(KVSTORE_BUILD_TESTS)
             tests/test_checkpoint.cpp
             tests/test_parallel_compaction.cpp
             tests/test_transaction.cpp
+            tests/test_ingest_repair.cpp
     )
     target_link_libraries(unit_tests PRIVATE kvstore_core GTest::gtest_main)
     target_include_directories(unit_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests ${CMAKE_CURRENT_SOURCE_DIR}/tools

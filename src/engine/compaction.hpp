@@ -697,6 +697,13 @@ inline CompactionResult RunCompaction(const Compaction& c, const Version& versio
                 write_key();
                 user_key.assign(entry.user_key);
             }
+            // The same entry twice (only DB::Repair can feed that: tables
+            // left over from an interrupted compaction next to its inputs):
+            // keep the copy from the first input, the older file.
+            if (!versions.empty() && versions.back().seq == entry.sequence) {
+                ++result.entries_dropped;
+                continue;
+            }
             versions.push_back(KeyCompactor::KeyVersion{entry.sequence, entry.type, std::string(input.value())});
         }
         write_key();

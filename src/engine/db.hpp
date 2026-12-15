@@ -219,6 +219,31 @@ struct CheckpointInfo {
 
 // Thrown when writes are rejected because an earlier WAL write failed and
 // the log may now contain a partial record.
+// DB::IngestExternalFiles().
+struct IngestExternalFileOptions {
+    // Remove the input files once they are safely in the database.
+    bool delete_input_files = false;
+};
+
+struct IngestInfo {
+    SequenceNumber sequence = 0;  // the sequence number every ingested entry got
+    std::vector<uint64_t> table_numbers;  // the new tables, in input order
+    std::vector<int> levels;               // and the level each one went to
+    uint64_t entries = 0;
+    uint64_t bytes = 0;
+};
+
+// DB::Repair().
+struct RepairInfo {
+    size_t tables_read = 0;                  // tables whose data was kept
+    std::vector<std::filesystem::path> lost; // damaged files, moved to <dir>/lost/
+    size_t logs_replayed = 0;
+    uint64_t log_records = 0;
+    uint64_t entries = 0;                    // entries in the rebuilt tables
+    size_t tables_written = 0;
+    SequenceNumber last_sequence = 0;
+};
+
 class DbWriteError : public std::runtime_error {
 public:
     using std::runtime_error::runtime_error;
@@ -331,6 +356,46 @@ public:
     // single iterator is not thread-safe. It holds no reference to the DB
     // object and may outlive it.
     [[nodiscard]] std::unique_ptr<DBIterator> NewIterator(const ReadOptions& options) const;
+
+    // Bulk load: adds tables built by SstFileWriter (engine/sst_file_writer.hpp)
+    // to the database, as one atomic step. All their entries get one new
+    // sequence number, newer than every write before the call, so they
+    // override existing values (a later write overrides them as usual).
+    // Snapshots taken before don't see them.
+    //
+    // The files must not overlap each other. Each is rewritten once into
+    // the database directory (to stamp the sequence number) and placed in
+    // the deepest level where nothing overlaps it, so it usually needs no
+    // further compaction. Memtables are flushed first, and writes wait
+    // while the files are copied and committed; running compactions finish
+    // first. Throws std::invalid_argument for files that are not valid
+    // SstFileWriter output (and ingests nothing).
+    IngestInfo IngestExternalFiles(const std::vector<std::filesystem::path>& files,
+                                   const IngestExternalFileOptions& options = {});
+
+    // Approximate bytes on disk used by the user keys in each [begin, end)
+    // range (nullopt = unbounded), from the tables' index blocks; data
+    // still in memtables is not counted.
+    [[nodiscard]] std::vector<uint64_t> GetApproximateSizes(
+            const std::vector<std::pair<std::optional<std::string>, std::optional<std::string>>>& ranges) const;
+
+    // Deletes a database: every file the DB owns in `dir` (tables, WALs,
+    // manifests, CURRENT, LOG, LOCK), then `dir` itself if nothing else is
+    // left in it. Fails if the database is open. A missing `dir` is fine.
+    static void Destroy(const std::filesystem::path& dir);
+
+    // Rebuilds a database whose manifest is lost or damaged (Open() throws
+    // ManifestCorruptionError) from whatever tables and WALs are left:
+    //   * every table that reads back cleanly is kept; a damaged one is
+    //     moved to <dir>/lost/ (its data is lost);
+    //   * every WAL is replayed up to its first bad record;
+    //   * everything is merged into fresh tables in level 1 (newest version
+    //     of each key wins, tombstones and range deletes applied, merge
+    //     operands combined with options.merge_operator), described by a new
+    //     manifest. Old tables and WALs are deleted after that commits.
+    // The database must not be open. Writes that were only in a damaged
+    // table or after a bad WAL record are lost; everything else is kept.
+    static RepairInfo Repair(const std::filesystem::path& dir, const Options& options = {});
 
     // Starts an optimistic transaction (see engine/transaction.hpp): its
     // writes are buffered and read back by its own reads, and Commit()
