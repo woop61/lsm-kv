@@ -647,6 +647,7 @@ private:
     // Manual compactions (CompactRange, CompactLevel) run alone: this stops
     // automatic ones from starting and waits for the running ones.
     class ManualCompactionGuard;
+    class ForegroundWork;
     std::vector<SequenceNumber> LiveSnapshotSequences() const;
     void FaultPoint(std::string_view point) const;
     // Calls fn(listener) for each listener, ignoring exceptions.
@@ -680,6 +681,8 @@ private:
     // then mutex_.
     //
     // manual_mutex_ serializes manual compactions (CompactRange, CompactLevel).
+    // Code holding it never takes writer_mutex_: a writer stopped on L0 holds
+    // that lock while it waits for the manual compaction.
     std::mutex manual_mutex_;
     // writer_mutex_ serializes writers: WAL appends, memtable inserts,
     // memtable switches. Held by user threads only.
@@ -759,6 +762,9 @@ private:
     // no thread is active.
     bool bg_work_requested_{false};
     int bg_active_{0};  // threads doing (or looking for) work
+    // Foreground flushes and manual compactions in progress: a stopped
+    // writer waits for them like for background work (ForegroundWork).
+    int foreground_work_{0};
     bool shutting_down_{false};
     std::exception_ptr bg_error_;       // last failed background round
     CompactionStats stats_{};

@@ -765,6 +765,29 @@ void DB::SwitchMemTable() {
     SwitchMemTableLocked();
 }
 
+// Counts foreground work (a user flush, a manual compaction) that can unblock
+// a writer stopped in MakeRoomForWrite(), so the writer waits for it instead
+// of deciding that nothing is in progress and failing the write.
+class DB::ForegroundWork {
+public:
+    explicit ForegroundWork(DB& db) : db_(db) {
+        std::unique_lock lock(db_.mutex_);
+        ++db_.foreground_work_;
+    }
+    ~ForegroundWork() {
+        {
+            std::unique_lock lock(db_.mutex_);
+            --db_.foreground_work_;
+        }
+        db_.state_changed_.notify_all();
+    }
+    ForegroundWork(const ForegroundWork&) = delete;
+    ForegroundWork& operator=(const ForegroundWork&) = delete;
+
+private:
+    DB& db_;
+};
+
 void DB::Flush() {
     {
         std::lock_guard writer(writer_mutex_);
@@ -775,6 +798,7 @@ void DB::Flush() {
     // background thread is flushing right now, this waits for it and then
     // finds less (or nothing) to do. Running compactions don't hold it up.
     {
+        ForegroundWork fg(*this);
         std::lock_guard flush(flush_mutex_);
         ThrowIfWriteFailedLocked();
         FlushImmutableMemTablesLocked();
@@ -856,7 +880,7 @@ void DB::MakeRoomForWrite() {
                  too_many_imm ? "too many memtables waiting to flush" : "too many L0 tables", num_imm, num_l0);
         }
         std::unique_lock lock(mutex_);
-        if (bg_error_ || (!bg_work_requested_ && bg_active_ == 0)) {
+        if (bg_error_ || (!bg_work_requested_ && bg_active_ == 0 && foreground_work_ == 0)) {
             // Nothing in progress will unblock this write: background work
             // failed (bg_error_), or finished without making room (e.g. a
             // compaction keeps failing on a damaged table). Retry it once
@@ -883,7 +907,8 @@ void DB::MakeRoomForWrite() {
         const auto start = std::chrono::steady_clock::now();
         state_changed_.wait(lock, [&] {
             return write_failed_.load() || shutting_down_ || bg_error_ != nullptr || imm_.size() < num_imm ||
-                   current_->NumFiles(0) < num_l0 || (!bg_work_requested_ && bg_active_ == 0);
+                   current_->NumFiles(0) < num_l0 ||
+                   (!bg_work_requested_ && bg_active_ == 0 && foreground_work_ == 0);
         });
         if (imm_.size() < num_imm || current_->NumFiles(0) < num_l0) {
             retried = false;  // progress: a later stall may retry again
@@ -1610,9 +1635,16 @@ void DB::RunCompactionLocked(std::unique_lock<std::mutex>& work, const Compactio
 
 // Pauses automatic compactions and waits for the running ones, so a manual
 // compaction sees (and changes) the levels alone.
+// Pauses automatic compactions and waits for running ones to finish.
+// While it is held, no automatic compaction can unblock a writer stopped on
+// too many L0 tables, and that writer holds writer_mutex_. So code holding
+// it must either not take writer_mutex_, or take writer_mutex_ first (then
+// no writer can be stopped): IngestExternalFiles does the latter and passes
+// serialize=false, since it may not take manual_mutex_ after writer_mutex_.
 class DB::ManualCompactionGuard {
 public:
-    explicit ManualCompactionGuard(DB& db) : db_(db), manual_(db.manual_mutex_) {
+    explicit ManualCompactionGuard(DB& db, bool serialize = true) : db_(db), work_(db) {
+        if (serialize) manual_ = std::unique_lock(db.manual_mutex_);
         std::unique_lock work(db_.work_mutex_);
         ++db_.manual_compactions_;
         db_.work_cv_.wait(work, [&] { return db_.compactions_.empty(); });
@@ -1629,7 +1661,8 @@ public:
 
 private:
     DB& db_;
-    std::lock_guard<std::mutex> manual_;
+    ForegroundWork work_;  // destroyed after the pause is lifted
+    std::unique_lock<std::mutex> manual_;
 };
 
 namespace {
@@ -1708,8 +1741,8 @@ IngestInfo DB::IngestExternalFiles(const std::vector<std::filesystem::path>& fil
     // memtables are empty (they are read before the tables, so they must
     // not hold older versions of the ingested keys).
     const auto start = std::chrono::steady_clock::now();
-    ManualCompactionGuard manual(*this);
     std::lock_guard writer(writer_mutex_);
+    ManualCompactionGuard manual(*this, /*serialize=*/false);
     ThrowIfWriteFailedLocked();
     SwitchMemTableLocked();
     {
@@ -1854,17 +1887,21 @@ void DB::CompactLevel(int level) {
 }
 
 void DB::CompactRange(std::optional<std::string_view> begin, std::optional<std::string_view> end) {
-    ManualCompactionGuard manual(*this);
+    // Switch and flush before pausing automatic compactions: the writer lock
+    // may be held by a writer stopped on too many L0 tables, which only an
+    // automatic compaction can unblock at that point.
     {
         std::lock_guard writer(writer_mutex_);
         ThrowIfWriteFailedLocked();
         SwitchMemTableLocked();
     }
     {
+        ForegroundWork fg(*this);
         std::lock_guard flush(flush_mutex_);
         ThrowIfWriteFailedLocked();
         FlushImmutableMemTablesLocked();
     }
+    ManualCompactionGuard manual(*this);
     std::unique_lock work(work_mutex_);
     ThrowIfWriteFailedLocked();
 

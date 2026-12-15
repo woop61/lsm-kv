@@ -324,3 +324,40 @@ TEST_F(ParallelCompactionTest, ModelCheckUnderConcurrentWriters) {
     db_ = DB::Open(o, dir());
     for (int t = 0; t < kThreads; ++t) check({}, models[static_cast<size_t>(t)], t);
 }
+
+// A manual compaction pauses automatic ones. A writer stopped on too many L0
+// tables must wait for the manual compaction (which empties L0) instead of
+// deciding that no background work is in progress and failing the write.
+// The manual compaction must also not wait for that writer's lock while it
+// holds automatic compactions off.
+TEST_F(ParallelCompactionTest, WritersStoppedOnL0WaitForManualCompactions) {
+    Options o = SmallOptions();
+    o.level0_slowdown_writes_trigger = 3;
+    o.level0_stop_writes_trigger = 4;
+    db_ = DB::Open(o, dir());
+    std::atomic<bool> stop{false};
+    std::atomic<int> errors{0};
+    std::vector<std::thread> writers;
+    for (int t = 0; t < 4; ++t) {
+        writers.emplace_back([&, t] {
+            for (int i = 0; !stop.load(); ++i) {
+                try {
+                    db_->Put({}, Key(t * 1000000 + i), Value(i));
+                } catch (const std::exception& e) {
+                    if (errors.fetch_add(1) == 0) ADD_FAILURE() << e.what();
+                    return;
+                }
+            }
+        });
+    }
+    const auto deadline = std::chrono::steady_clock::now() + 3s;
+    int manual = 0;
+    while (std::chrono::steady_clock::now() < deadline && errors.load() == 0) {
+        db_->CompactRange(std::nullopt, std::nullopt);
+        ++manual;
+    }
+    stop = true;
+    for (auto& w : writers) w.join();
+    EXPECT_EQ(errors.load(), 0);
+    EXPECT_GT(manual, 0);
+}
