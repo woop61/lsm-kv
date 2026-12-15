@@ -8,6 +8,10 @@
 #include <fstream>
 #include <sstream>
 
+#ifndef _WIN32
+#include <sys/wait.h>
+#endif
+
 namespace fs = std::filesystem;
 
 namespace {
@@ -29,7 +33,12 @@ protected:
         std::ifstream in(out);
         std::stringstream ss;
         ss << in.rdbuf();
-        return {WEXITSTATUS(status), ss.str()};
+#ifdef _WIN32
+        const int code = status;  // never reached: the test is skipped
+#else
+        const int code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+#endif
+        return {code, ss.str()};
     }
     std::string Db() const { return "'" + (tmp_.path() / "db").string() + "'"; }
 
