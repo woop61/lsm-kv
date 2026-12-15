@@ -1396,10 +1396,10 @@ size_t DB::NumLiveSnapshots() const {
 }
 
 std::shared_ptr<const Snapshot> DB::GetSnapshot() {
-    // Reading last_sequence_ and registering happen under mutex_, so no
-    // compaction can start in between: compaction reads the registry while
-    // holding writer_mutex_, which every write (and so every change of
-    // last_sequence_) also holds.
+    // A compaction that started before this registration doesn't know the
+    // snapshot, which is fine: every entry it reads was written at or
+    // before last_sequence_, so this snapshot sees the same newest version
+    // of each key as the latest state does, which is what it keeps.
     std::shared_lock lock(mutex_);
     const SequenceNumber seq = last_sequence_;
     std::shared_ptr<SnapshotRegistry> registry = snapshots_;

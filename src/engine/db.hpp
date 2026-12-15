@@ -473,8 +473,8 @@ public:
     //
     // Writers are blocked while the WALs are synced and copied (at most a
     // few memtables' worth of data) and the manifest is written; the table
-    // links are made afterwards, with writes flowing. If a flush or
-    // compaction is running, the call first waits for it to finish.
+    // links are made afterwards, with writes flowing. Flushes and
+    // compactions keep running; only their commits wait for the copy.
     // The checkpoint appears atomically: it is built in `dir`.tmp and
     // renamed. Throws (leaving nothing behind) on failure.
     CheckpointInfo CreateCheckpoint(const std::filesystem::path& dir);

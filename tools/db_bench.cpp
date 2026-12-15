@@ -4,7 +4,7 @@
 //            [--num=200000] [--reads=N] [--value_size=100] [--compression=default|none|snappy|zstd]
 //            [--cache_size=8388608] [--write_buffer_size=4194304] [--threads=1] [--sync=false]
 //            [--db=DIR] [--use_existing_db=false] [--batch_size=32] [--prefix_len=0]
-//            [--prefix_bloom=true] [--compaction_rate=0]
+//            [--prefix_bloom=true] [--compaction_rate=0] [--max_background_compactions=2]
 //
 // More benchmarks (not in the default list):
 //   multireadrandom      MultiGet of --batch_size random keys per call
@@ -17,12 +17,20 @@
 //                        thread; with --compaction_rate the compaction is
 //                        throttled by a RateLimiter (bytes/s)
 //   compact              full CompactRange
+//   ingest               bulk load: --num sequential keys written with
+//                        SstFileWriter into files of 64K keys, then one
+//                        IngestExternalFiles call (fresh database)
+//   txnrandom            optimistic transactions: GetForUpdate + Put of two
+//                        random keys per commit, --threads at once (conflicts
+//                        are retried and reported)
 //
 // fillseq and fillrandom start from an empty database; the other benchmarks
 // use what the previous ones left. Values are half random, half repeated
 // bytes, so they compress to about 50% like typical data. Keys are 16 bytes.
 
 #include "engine/db.hpp"
+#include "engine/sst_file_writer.hpp"
+#include "engine/transaction.hpp"
 #include "table/compression.hpp"
 #include "table/rate_limiter.hpp"
 #include "flags.hpp"
@@ -60,6 +68,7 @@ struct Config {
     size_t prefix_len = 0;          // 0 = no prefix extractor
     bool prefix_bloom = true;       // false: same prefix seeks, no extractor (baseline)
     uint64_t compaction_rate = 0;   // bytes/s; 0 = no limiter
+    int max_background_compactions = 2;
 };
 
 std::string Key(uint64_t k) {
@@ -106,7 +115,7 @@ public:
     void Run() {
         PrintHeader();
         for (const auto& name : c_.benchmarks) {
-            const bool fresh = name == "fillseq" || name == "fillrandom";
+            const bool fresh = name == "fillseq" || name == "fillrandom" || name == "ingest";
             if (fresh || !db_) Open(fresh && !c_.use_existing_db);
 
             const auto stats_before = db_->GetBlockCacheStats();
@@ -136,6 +145,11 @@ public:
                 r = MergeRandom();
             } else if (name == "readwhilecompacting") {
                 r = ReadWhileCompacting();
+            } else if (name == "ingest") {
+                r = Ingest();
+            } else if (name == "txnrandom") {
+                r = Parallel([&](int t) { return TxnRandom(t); });
+                std::printf("    %llu conflicts retried\n", static_cast<unsigned long long>(conflicts_.load()));
             } else if (name == "compact") {
                 db_->CompactRange(std::nullopt, std::nullopt);
                 r.ops = 1;
@@ -159,12 +173,70 @@ private:
         o.block_cache_size = c_.cache_size;
         o.table_options.compression = c_.compression;
         o.merge_operator = std::make_shared<UInt64AddOperator>();
+        o.max_background_compactions = c_.max_background_compactions;
         if (c_.prefix_len > 0 && c_.prefix_bloom) o.prefix_extractor = sstable::NewFixedPrefixExtractor(c_.prefix_len);
         if (c_.compaction_rate > 0) {
             limiter_ = std::make_shared<sstable::RateLimiter>(c_.compaction_rate);
             o.rate_limiter = limiter_;
         }
         db_ = DB::Open(o, c_.db);
+    }
+
+    Result Ingest() {
+        ValueGenerator gen(c_.value_size);
+        Result r;
+        const fs::path staging = c_.db.string() + "-ingest";
+        fs::remove_all(staging);
+        fs::create_directories(staging);
+        std::vector<fs::path> files;
+        SstFileWriter writer(db_->GetOptions().table_options);
+        constexpr uint64_t kPerFile = 64 * 1024;
+        for (uint64_t i = 0; i < c_.num; ++i) {
+            if (i % kPerFile == 0) {
+                if (i > 0) writer.Finish();
+                files.push_back(staging / ("bulk-" + std::to_string(files.size()) + ".sst"));
+                writer.Open(files.back());
+            }
+            const std::string key = Key(i);
+            const auto value = gen.Next();
+            writer.Put(key, value);
+            r.bytes += key.size() + value.size();
+        }
+        if (c_.num > 0) writer.Finish();
+        IngestExternalFileOptions io;
+        io.delete_input_files = true;
+        db_->IngestExternalFiles(files, io);
+        fs::remove_all(staging);
+        r.ops = c_.num;
+        return r;
+    }
+
+    Result TxnRandom(int t) {
+        std::mt19937_64 rng(4000 + static_cast<uint64_t>(t));
+        ValueGenerator gen(c_.value_size);
+        const WriteOptions wo{.sync = c_.sync};
+        auto txn = db_->BeginTransaction(wo);
+        Result r;
+        const uint64_t n = (c_.reads ? c_.reads : c_.num) / static_cast<uint64_t>(c_.threads) / 4;
+        for (uint64_t i = 0; i < n; ++i) {
+            const std::string a = Key(rng() % c_.num);
+            const std::string b = Key(rng() % c_.num);
+            for (;;) {
+                (void)txn->GetForUpdate({}, a);
+                (void)txn->GetForUpdate({}, b);
+                txn->Put(a, gen.Next());
+                txn->Put(b, gen.Next());
+                try {
+                    txn->Commit();
+                    break;
+                } catch (const TransactionConflict&) {
+                    ++conflicts_;
+                }
+            }
+            r.bytes += 2 * (a.size() + c_.value_size);
+        }
+        r.ops = n;
+        return r;
     }
 
     Result Fill(bool random, uint64_t n) {
@@ -411,6 +483,7 @@ private:
 
     Config c_;
     std::unique_ptr<DB> db_;
+    std::atomic<uint64_t> conflicts_{0};
     std::shared_ptr<sstable::RateLimiter> limiter_;
 
 public:
@@ -441,9 +514,9 @@ int main(int argc, char** argv) {
                     "         [--compression=default|none|snappy|zstd] [--cache_size=8388608]\n"
                     "         [--write_buffer_size=4194304] [--threads=1] [--sync=false]\n"
                     "         [--db=DIR] [--use_existing_db=false] [--batch_size=32] [--prefix_len=0]\n"
-                    "         [--prefix_bloom=true] [--compaction_rate=0]\n"
+                    "         [--prefix_bloom=true] [--compaction_rate=0] [--max_background_compactions=2]\n"
                     "Other benchmark names: multireadrandom, prefixscan, prefixmiss, mergerandom,\n"
-                    "readwhilecompacting, compact (see the top of tools/db_bench.cpp).\n");
+                    "readwhilecompacting, compact, ingest, txnrandom (see the top of tools/db_bench.cpp).\n");
             return 0;
         }
         Config c;
@@ -465,6 +538,7 @@ int main(int argc, char** argv) {
         c.prefix_len = static_cast<size_t>(flags.Int("prefix_len", 0));
         c.prefix_bloom = flags.Bool("prefix_bloom", true);
         c.compaction_rate = static_cast<uint64_t>(flags.Int("compaction_rate", 0));
+        c.max_background_compactions = static_cast<int>(flags.Int("max_background_compactions", 2));
         if (c.batch_size == 0) throw std::invalid_argument("--batch_size must be positive");
         std::string db = flags.Str("db", "");
         flags.CheckAllUsed();

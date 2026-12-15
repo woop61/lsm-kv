@@ -10,8 +10,15 @@ An embedded key-value store for C++20, built as a log-structured merge tree
   their writes share one WAL append and one `fdatasync`.
 - **Snapshots and range scans.** Iterators go forward and backward, can be
   bounded to a key range, and see a fixed point-in-time view.
-- **Leveled compaction in the background.** Writes slow down, then stop,
-  when compaction falls behind, instead of letting reads degrade.
+- **Leveled compaction on a thread pool.** Flushes never wait behind a
+  compaction, and several compactions run at once on key ranges that don't
+  overlap. Writes slow down, then stop, only when all of that falls behind.
+- **Optimistic transactions.** Read your own uncommitted writes (point reads
+  and iterators), then commit atomically; the commit fails cleanly if
+  another writer changed a key you wrote or read with `GetForUpdate`.
+- **Bulk loading.** `SstFileWriter` builds sorted tables outside the
+  database; `IngestExternalFiles` adds them in one atomic step, straight
+  into the deepest level they fit in.
 - **Bloom filters, a block cache, and a cap on open files.** Optional Snappy
   or zstd block compression. Prefix bloom filters let prefix seeks skip
   tables that don't have the prefix.
@@ -25,6 +32,10 @@ An embedded key-value store for C++20, built as a log-structured merge tree
 - **Checkpoints and incremental backups.** `CreateCheckpoint` makes an
   openable copy with hard links. `BackupEngine` keeps verified, deduplicated
   backups and restores them.
+- **Operations.** `DB::Repair` rebuilds a database whose manifest is lost,
+  `kv_tool` inspects and administers one from the shell, event listeners
+  and latency histograms (p50/p99) feed monitoring, and the main tuning
+  options can change while the database is open.
 - **Linux, macOS and Windows.** POSIX I/O, plus a Win32 layer for Windows
   (MSVC). All three are tested in CI.
 - **Crash safety you can check.** Recovery handles a torn WAL tail. A failed
@@ -126,10 +137,16 @@ every option and method.
 | `MultiGet(read_options, keys)` | Many lookups from one consistent view, in one call. |
 | `NewIterator(read_options)` | Ordered iterator: `Seek`, `SeekForPrev`, `Next`, `Prev`, optional `[lower_bound, upper_bound)`. |
 | `GetSnapshot()` | Pins a consistent view. Read it with `ReadOptions::snapshot = s->sequence()`. |
+| `BeginTransaction()` | Optimistic transaction: `Get`, `GetForUpdate`, `Put`, `Delete`, `Merge`, `NewIterator`, `Commit`, `Rollback`. See [`transaction.hpp`](src/engine/transaction.hpp). |
+| `IngestExternalFiles(files)` | Adds tables written by [`SstFileWriter`](src/engine/sst_file_writer.hpp), atomically, newer than every earlier write. |
+| `GetApproximateSizes(ranges)` | Disk bytes used by each key range, from the table indexes. |
+| `SetOptions(m)`, `GetMutableOptions()` | Change the write buffer size, stall triggers, compaction budgets and parallelism while open. |
+| `DB::Repair(dir)`, `DB::Destroy(dir)` | Rebuild a lost or damaged manifest from the tables and WALs; delete a database. |
 | `Flush()`, `CompactRange(begin, end)` | Manual flush and compaction. |
 | `CreateCheckpoint(dir)` | Writes an openable copy of the DB: tables are hard-linked, the WALs copied. Writers pause only while the WALs are copied. |
 | `BackupEngine` | Incremental backups in a directory: `CreateNewBackup`, `VerifyBackup`, `RestoreDBFromBackup`, `PurgeOldBackups`. See [`backup_engine.hpp`](src/engine/backup_engine.hpp). |
-| `GetProperty(name)` | `"kv.stats"`, `"kv.levels"`, `"kv.sstables"`, `"kv.num-files-at-level<N>"`, `"kv.approximate-memory-usage"`, `"kv.read-only"`, ... |
+| `GetProperty(name)` | `"kv.stats"`, `"kv.levels"`, `"kv.sstables"`, `"kv.latency"`, `"kv.num-files-at-level<N>"`, `"kv.approximate-memory-usage"`, `"kv.read-only"`, ... |
+| `GetLatency(type)` | p50/p95/p99/p99.9 of `Get`, `MultiGet`, writes, flushes and compactions. |
 | `VerifyChecksums()` | Reads every block of every table and checks it. |
 | `IsReadOnly()`, `ReadOnlyReason()` | See [errors](#errors-and-durability). |
 
@@ -149,6 +166,10 @@ every option and method.
 | `prefix_extractor` | none | E.g. `sstable::NewFixedPrefixExtractor(8)`. Adds key prefixes to the bloom filters. With `ReadOptions::prefix_same_as_start`, a seek stays within the target's prefix and skips tables without it. |
 | `merge_operator` | none | Needed for `Merge`. `UInt64AddOperator` and `StringAppendOperator` are included. |
 | `compaction_filter` | none | Sees the newest value of each key that no snapshot can see, and may keep, drop or rewrite it. `TtlCompactionFilter` drops expired values (see [`compaction_filter.hpp`](src/engine/compaction_filter.hpp)). |
+| `max_background_compactions` | 2 | Compactions that may run at once (each on its own thread, plus one thread for flushes). |
+| `listeners` | none | [`EventListener`](src/engine/listener.hpp)s called on flushes, compactions, background errors, write stalls and ingestion. |
+| `enable_latency_stats` | on | Latency histograms (two clock reads per call). |
+| `WriteOptions::disable_wal` | off | Skip the WAL for a write: faster, but lost on a crash or close until the memtable is flushed. |
 | `rate_limiter` | none | `std::make_shared<sstable::RateLimiter>(bytes_per_sec)`. Charged for compaction reads and writes only. Adjustable at runtime, and can be shared between DBs. |
 
 ## Errors and durability
@@ -199,10 +220,27 @@ The format comments are at the top of
 [`format.hpp`](src/table/format.hpp) and
 [`manifest.hpp`](src/engine/manifest.hpp).
 
+## Command-line tool
+
+`kv_tool` works on a database directory (it takes the lock, so the database
+must be closed) or on single files:
+
+```sh
+./build/kv_tool scan /var/lib/myapp/db --from=user: --to=user\; --limit=10
+./build/kv_tool get /var/lib/myapp/db user:1
+./build/kv_tool stats /var/lib/myapp/db            # levels, tables, latency, cache
+./build/kv_tool manifest_dump /var/lib/myapp/db    # which tables are live, per level
+./build/kv_tool sst_dump /var/lib/myapp/db/000042.sst --verify
+./build/kv_tool repair /var/lib/myapp/db           # after "MANIFEST ... is corrupt"
+```
+
+`kv_tool --help` lists the rest: `put`, `delete`, `verify`, `compact`,
+`approximate_size`, `wal_dump`, `destroy`.
+
 ## Testing
 
 ```sh
-ctest --test-dir build -j                          # everything (about 530 tests)
+ctest --test-dir build -j                          # everything (about 580 tests)
 ./build/unit_tests --gtest_filter='DiskError*'     # one area
 ```
 
@@ -221,8 +259,14 @@ What the suite covers:
 - **Crash test.** `tests/test_crash.cpp` SIGKILLs a writer process at random
   points and checks the recovered state against the writes it acknowledged.
 - **Stress.** `db_stress` runs concurrent puts, deletes, range deletes,
-  reads, MultiGets, scans, snapshots and compactions against an exact
-  model, with reopens.
+  reads, MultiGets, scans, snapshots, transactions and compactions against
+  an exact model, with reopens. Shared counters incremented by racing
+  transactions must add up exactly.
+- **Concurrency.** Parallel compactions are checked with gated background
+  threads (a flush completes while a compaction is stuck; three
+  compactions run at once), and with concurrent writers against a model.
+  New concurrency code is run under TSan in several parallel processes,
+  next to a TSan `db_stress`, before it is merged.
 - **Model tests.** Randomized operation sequences (including merges, range
   deletes, snapshots, flushes, compactions and reopens) are checked against
   an in-memory model in `test_delete_range.cpp` and `test_merge.cpp`.
@@ -258,8 +302,9 @@ CI runs on every pull request:
 `db_bench --help` lists the workloads: `fillseq`, `fillrandom`, `overwrite`,
 `readrandom`, `readseq`, `readreverse` and `seekrandom`. Others cover the newer
 features: `multireadrandom`, `prefixscan` and `prefixmiss` (with
-`--prefix_len`), `mergerandom`, and `readwhilecompacting` (with
-`--compaction_rate`).
+`--prefix_len`), `mergerandom`, `readwhilecompacting` (with
+`--compaction_rate`), `ingest` (bulk load through `SstFileWriter`) and
+`txnrandom` (optimistic transactions).
 
 [docs/BENCHMARKS.md](docs/BENCHMARKS.md) has measured numbers and what they
 mean: MultiGet, prefix bloom filters (seeks to absent prefixes are 4.5x

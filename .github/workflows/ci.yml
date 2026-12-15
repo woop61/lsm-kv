@@ -26,6 +26,13 @@ jobs:
         run: cmake --build build -j"$(nproc)"
       - name: Test
         run: ctest --test-dir build --output-on-failure -j"$(nproc)"
+      - name: Two stress runs at once under TSan
+        # Races in background work tend to show only under load.
+        if: matrix.sanitizer == 'TSAN'
+        run: |
+          ./build/db_stress --seconds=60 --threads=8 --keys=5000 --write_buffer_size=16384 --seed=1 & a=$!
+          ./build/db_stress --seconds=60 --threads=8 --keys=5000 --write_buffer_size=16384 --seed=2 & b=$!
+          wait $a && wait $b
 
   release:
     # Built without codecs (forced OFF, since runner images may ship some):
@@ -44,7 +51,9 @@ jobs:
       - name: Longer stress run
         run: ./build/db_stress --seconds=30 --rounds=6 --threads=8 --keys=20000
       - name: Benchmark
-        run: ./build/db_bench --num=300000
+        run: |
+          ./build/db_bench --num=300000
+          ./build/db_bench --num=300000 --benchmarks=ingest,readrandom,txnrandom --threads=4
 
   macos:
     # Apple clang + libc++, with ASan/UBSan: fsync instead of fdatasync,
