@@ -184,6 +184,9 @@ std::unique_ptr<DB> DB::Open(const Options& options, const std::filesystem::path
     if (options.max_open_files <= 0) {
         throw std::invalid_argument("max_open_files must be > 0");
     }
+    if (options.max_background_compactions < 1) {
+        throw std::invalid_argument("max_background_compactions must be >= 1");
+    }
     if (!sstable::CompressionSupported(options.table_options.compression)) {
         throw std::invalid_argument(std::string("compression '") +
                                     sstable::CompressionName(options.table_options.compression) +
@@ -429,7 +432,7 @@ void DB::Recover() {
     // Recovery may have added several L0 tables. With a background thread
     // Open() schedules the work instead of doing it here.
     if (!options_.use_background_thread) {
-        MaybeCompactLocked();
+        MaybeCompact();
     }
 }
 
@@ -640,8 +643,9 @@ void DB::SwitchMemTableLocked() {
          static_cast<unsigned long long>(new_number));
 }
 
-// Flushes immutable memtables oldest first. Requires work_mutex_; writers
-// keep going meanwhile (they only append to imm_). Per memtable:
+// Flushes immutable memtables oldest first. Requires flush_mutex_; writers,
+// readers and compactions keep going meanwhile (writers only append to
+// imm_). Per memtable:
 //   1. write the table (tmp file + fsync + rename + dir fsync)
 //   2. append {add table, log_number = WAL of the next memtable} to the
 //      manifest and fsync it                         <- commit point
@@ -696,18 +700,20 @@ void DB::FlushImmutableMemTablesLocked() {
         edit.next_file_number = next_file_number_.load();
         edit.last_sequence = last_sequence;
 
-        // Step 2.
-        LogAndApplyLocked(edit);
-
-        // Step 3. From here on the manifest says the table is live, so the
-        // in-memory state must follow even if a test hook "crashes".
         {
+            std::lock_guard work(work_mutex_);
+            // Step 2.
+            LogAndApplyLocked(edit);
+
+            // Step 3. From here on the manifest says the table is live, so
+            // the in-memory state must follow even if a test hook "crashes".
             std::unique_lock lock(mutex_);
             if (table) {
                 current_ = current_->Apply({}, {table});
             }
             imm_.pop_front();
         }
+        compactions_paused_ = false;  // a failed compaction may be retried now
         state_changed_.notify_all();  // stalled writers may continue
 
         Logf(log(), "Flushed WAL #%llu to table #%llu: %llu entries, %llu bytes, %lld ms",
@@ -737,16 +743,16 @@ void DB::Flush() {
         ThrowIfWriteFailedLocked();
         SwitchMemTableLocked();
     }
-    // Flush in this thread, so a failure reaches the caller. If the
+    // Flush in this thread, so a failure reaches the caller. If a
     // background thread is flushing right now, this waits for it and then
-    // finds less (or nothing) to do.
+    // finds less (or nothing) to do. Running compactions don't hold it up.
     {
-        std::lock_guard work(work_mutex_);
+        std::lock_guard flush(flush_mutex_);
         ThrowIfWriteFailedLocked();
         FlushImmutableMemTablesLocked();
-        if (!options_.use_background_thread) {
-            MaybeCompactLocked();
-        }
+    }
+    if (!options_.use_background_thread) {
+        MaybeCompact();
     }
     {
         std::unique_lock lock(mutex_);
@@ -777,12 +783,14 @@ void DB::MakeRoomForWrite() {
                 return;
             }
             SwitchMemTableLocked();
-            std::lock_guard work(work_mutex_);
-            // If the flush fails (e.g. disk full) the write is not applied;
-            // the memtables stay in memory with their WALs and the flush is
-            // retried on the next switch.
-            FlushImmutableMemTablesLocked();
-            MaybeCompactLocked();
+            {
+                std::lock_guard flush(flush_mutex_);
+                // If the flush fails (e.g. disk full) the write is not
+                // applied; the memtables stay in memory with their WALs and
+                // the flush is retried on the next switch.
+                FlushImmutableMemTablesLocked();
+            }
+            MaybeCompact();
             return;
         }
 
@@ -815,7 +823,7 @@ void DB::MakeRoomForWrite() {
                  too_many_imm ? "too many memtables waiting to flush" : "too many L0 tables", num_imm, num_l0);
         }
         std::unique_lock lock(mutex_);
-        if (bg_error_ || (!bg_work_requested_ && !bg_running_)) {
+        if (bg_error_ || (!bg_work_requested_ && bg_active_ == 0)) {
             // Nothing in progress will unblock this write: background work
             // failed (bg_error_), or finished without making room (e.g. a
             // compaction keeps failing on a damaged table). Retry it once
@@ -835,13 +843,14 @@ void DB::MakeRoomForWrite() {
             }
             retried = true;
             bg_error_ = nullptr;
+            compactions_paused_ = false;  // retry a failed compaction too
             bg_work_requested_ = true;
             state_changed_.notify_all();
         }
         const auto start = std::chrono::steady_clock::now();
         state_changed_.wait(lock, [&] {
             return write_failed_.load() || shutting_down_ || bg_error_ != nullptr || imm_.size() < num_imm ||
-                   current_->NumFiles(0) < num_l0 || (!bg_work_requested_ && !bg_running_);
+                   current_->NumFiles(0) < num_l0 || (!bg_work_requested_ && bg_active_ == 0);
         });
         if (imm_.size() < num_imm || current_->NumFiles(0) < num_l0) {
             retried = false;  // progress: a later stall may retry again
@@ -859,12 +868,16 @@ void DB::RecordStall(uint64_t WriteStallStats::*counter, std::chrono::steady_clo
 }
 
 void DB::Write(const WriteOptions& options, const WriteBatch& batch) {
+    WriteImpl(options, batch, nullptr);
+}
+
+void DB::WriteImpl(const WriteOptions& options, const WriteBatch& batch, const std::function<void()>* validate) {
     if (batch.Empty()) {
         return;
     }
     CheckBatchSize(batch.ApproximateSize());
 
-    PendingWrite self(&batch, options.sync);
+    PendingWrite self(&batch, options.sync, validate);
     std::unique_lock queue(queue_mutex_);
     writers_.push_back(&self);
     self.cv.wait(queue, [&] { return self.done || writers_.front() == &self; });
@@ -906,10 +919,16 @@ void DB::Write(const WriteOptions& options, const WriteBatch& batch) {
 
 std::vector<DB::PendingWrite*> DB::CommitGroupLocked(PendingWrite* self) {
     MakeRoomForWrite();  // may throw: then only `self` fails
+    if (self->validate != nullptr) {
+        // No write can commit until this one is logged: what the check sees
+        // is still true when the batch gets its sequence numbers.
+        (*self->validate)();  // may throw: then only `self` fails
+    }
 
     // Take the writers queued behind this one, up to a size limit so one
     // small write never waits for a huge group. A sync write can't ride on
-    // a non-sync leader: the leader would not fsync for it.
+    // a non-sync leader: the leader would not fsync for it. A write with a
+    // check must lead its own group (its check fails only itself).
     std::vector<PendingWrite*> group{self};
     size_t group_bytes = self->batch->ApproximateSize();
     const size_t max_bytes = group_bytes <= (128 << 10) ? group_bytes + (128 << 10) : (1 << 20);
@@ -918,6 +937,7 @@ std::vector<DB::PendingWrite*> DB::CommitGroupLocked(PendingWrite* self) {
         for (size_t i = 1; i < writers_.size(); ++i) {
             PendingWrite* w = writers_[i];
             if (w->sync && !self->sync) break;
+            if (w->validate != nullptr) break;
             group_bytes += w->batch->ApproximateSize();
             if (group_bytes > max_bytes) break;
             group.push_back(w);
@@ -984,12 +1004,16 @@ void DB::StartBackgroundThread() {
     if (!options_.use_background_thread) {
         return;
     }
-    bg_thread_ = std::thread([this] { BackgroundLoop(); });
+    // One thread more than compactions may run: it is always free to flush.
+    const int threads = 1 + options_.max_background_compactions;
+    for (int i = 0; i < threads; ++i) {
+        bg_threads_.emplace_back([this] { BackgroundLoop(); });
+    }
     ScheduleBackgroundWork();  // compactions recovery may have made necessary
 }
 
 void DB::StopBackgroundThread() {
-    if (!bg_thread_.joinable()) {
+    if (bg_threads_.empty()) {
         return;
     }
     {
@@ -997,7 +1021,8 @@ void DB::StopBackgroundThread() {
         shutting_down_ = true;
     }
     state_changed_.notify_all();
-    bg_thread_.join();
+    for (std::thread& t : bg_threads_) t.join();
+    bg_threads_.clear();
 }
 
 void DB::ScheduleBackgroundWork() {
@@ -1013,7 +1038,7 @@ void DB::ScheduleBackgroundWork() {
 
 void DB::WaitForBackgroundWork() {
     std::unique_lock lock(mutex_);
-    state_changed_.wait(lock, [&] { return (!bg_work_requested_ && !bg_running_) || shutting_down_; });
+    state_changed_.wait(lock, [&] { return (!bg_work_requested_ && bg_active_ == 0) || shutting_down_; });
     if (bg_error_) {
         std::rethrow_exception(bg_error_);
     }
@@ -1033,14 +1058,18 @@ void DB::BackgroundLoop() {
                 return;
             }
             bg_work_requested_ = false;
-            bg_running_ = true;
+            ++bg_active_;
         }
+        bool did_work = false;
         std::exception_ptr error;
         try {
-            BackgroundWork();
+            did_work = BackgroundWorkUnit();
         } catch (const CompactionAborted&) {
             // Shutting down.
         } catch (...) {
+            if (simulated_crash_) {
+                MarkReadOnly("simulated crash in background work");  // the "process" died
+            }
             error = std::current_exception();
         }
         if (error) {
@@ -1052,7 +1081,10 @@ void DB::BackgroundLoop() {
         }
         {
             std::unique_lock lock(mutex_);
-            bg_running_ = false;
+            --bg_active_;
+            if (did_work) {
+                bg_work_requested_ = true;  // that may have made more work possible
+            }
             if (error) {
                 // Stays until a flush succeeds; stalled writers and
                 // WaitForBackgroundWork() report it.
@@ -1067,41 +1099,49 @@ void DB::BackgroundLoop() {
     }
 }
 
-// One round: flush every immutable memtable, then compact while some level
-// is over budget, flushing again whenever a new memtable shows up (flushes
-// unblock writers, compactions only keep reads fast).
-// work_mutex_ is taken per unit (flush pass + one compaction), so Flush()
-// and CompactRange() callers wait for at most one compaction, not a round.
-void DB::BackgroundWork() {
-    try {
-        for (int i = 0; i < 1000 && !ShuttingDown(); ++i) {
-            std::lock_guard work(work_mutex_);
-            if (write_failed_.load() || simulated_crash_) {
-                return;
-            }
-            FlushImmutableMemTablesLocked();
-            {
-                std::unique_lock lock(mutex_);
-                bg_error_ = nullptr;  // every memtable is flushed
-            }
-            state_changed_.notify_all();
-            if (options_.disable_auto_compactions) {
-                return;
-            }
-            std::optional<Compaction> c = PickCompaction(*current_, options_.compaction, compact_pointers_);
-            if (!c) {
-                return;
-            }
-            if (!CompactOrCount(*c)) {
-                return;  // failed: retried after the next flush
-            }
-        }
-    } catch (...) {
-        if (simulated_crash_) {
-            MarkReadOnly("simulated crash in background work");  // the "process" died
-        }
-        throw;
+// One unit: flush every immutable memtable if no other thread is flushing,
+// otherwise start one compaction if one is needed and doesn't conflict with
+// those running. Flushes go first: they unblock writers, compactions only
+// keep reads fast. Before starting a unit, the thread asks for another
+// thread to look for work too, so independent units run in parallel.
+bool DB::BackgroundWorkUnit() {
+    if (write_failed_.load() || simulated_crash_ || ShuttingDown()) {
+        return false;
     }
+    {
+        std::unique_lock flush(flush_mutex_, std::try_to_lock);
+        if (flush.owns_lock()) {
+            bool has_imm = false;
+            {
+                std::shared_lock lock(mutex_);
+                has_imm = !imm_.empty();
+            }
+            if (has_imm) {
+                ScheduleBackgroundWork();
+                FlushImmutableMemTablesLocked();
+                {
+                    std::unique_lock lock(mutex_);
+                    bg_error_ = nullptr;  // every memtable is flushed
+                }
+                state_changed_.notify_all();
+                return true;
+            }
+        }
+    }
+    if (options_.disable_auto_compactions) {
+        return false;
+    }
+    std::unique_lock work(work_mutex_);
+    if (manual_compactions_ > 0 || compactions_paused_ ||
+        compactions_.size() >= static_cast<size_t>(options_.max_background_compactions)) {
+        return false;
+    }
+    std::optional<Compaction> c = PickCompaction(*current_, options_.compaction, compact_pointers_, &compactions_);
+    if (!c) {
+        return false;
+    }
+    ScheduleBackgroundWork();
+    return CompactOrCount(work, *c);
 }
 
 void DB::Put(const WriteOptions& options, std::string_view key, std::string_view value) {
@@ -1161,6 +1201,20 @@ std::optional<std::string> DB::LookupKey(const ReadView& view, std::string_view 
     view.version->Lookup(state, fill_cache);
     state.Finalize();
     return state.Result();
+}
+
+SequenceNumber DB::NewestSequenceForKey(std::string_view key) const {
+    const ReadView view = GetReadView(ReadOptions{});
+    SequenceNumber newest = 0;
+    for (const auto& mem : view.memtables) {
+        newest = std::max(newest, mem->MaxCoveringTombstone(key, view.snapshot));
+        const bool found = mem->ForEachVersion(key, view.snapshot, [&](ValueType, SequenceNumber seq, std::string_view) {
+            newest = std::max(newest, seq);
+            return true;
+        });
+        if (found) return newest;  // older sources only hold older entries
+    }
+    return std::max(newest, view.version->NewestSequence(key));
 }
 
 std::optional<std::string> DB::Get(const ReadOptions& options, std::string_view key) const {
@@ -1313,26 +1367,28 @@ std::vector<SequenceNumber> DB::LiveSnapshotSequences() const {
     return out;
 }
 
-void DB::MaybeCompactLocked() {
+void DB::MaybeCompact() {
     if (options_.disable_auto_compactions) {
         return;
     }
+    std::unique_lock work(work_mutex_);
     // Each compaction moves data down and out of an over-budget level, so
     // this terminates; the cap only guards against a bug spinning forever.
     for (int i = 0; i < 1000; ++i) {
-        std::optional<Compaction> c = PickCompaction(*current_, options_.compaction, compact_pointers_);
-        if (!c || !CompactOrCount(*c)) {
+        if (manual_compactions_ > 0 || compactions_paused_) {
+            return;
+        }
+        std::optional<Compaction> c =
+                PickCompaction(*current_, options_.compaction, compact_pointers_, &compactions_);
+        if (!c || !CompactOrCount(work, *c)) {
             return;
         }
     }
 }
 
-// Runs one automatic compaction. A failure other than a failed manifest
-// write (or a simulated crash) is counted and returns false: compaction is
-// maintenance, it is retried after the next flush.
-bool DB::CompactOrCount(const Compaction& c) {
+bool DB::CompactOrCount(std::unique_lock<std::mutex>& work, const Compaction& c) {
     try {
-        CompactLocked(c);
+        RunCompactionLocked(work, c);
         return true;
     } catch (const CompactionAborted&) {
         throw;
@@ -1340,8 +1396,11 @@ bool DB::CompactOrCount(const Compaction& c) {
         if (write_failed_.load() || simulated_crash_) {
             throw;  // manifest is unusable: the caller must hear about it
         }
-        Logf(log(), "Compaction L%d -> L%d failed (will retry): %s", c.level, c.output_level,
+        Logf(log(), "Compaction L%d -> L%d failed (will retry after the next flush): %s", c.level, c.output_level,
              DescribeCurrentException().c_str());
+        // Don't pick it again right away (it would likely fail the same
+        // way, over and over): wait for the next flush.
+        compactions_paused_ = true;
         std::unique_lock lock(mutex_);
         ++stats_.failed;
         return false;
@@ -1353,14 +1412,31 @@ bool DB::CompactOrCount(const Compaction& c) {
 //   2. append {delete inputs, add outputs} to the manifest  <- commit point
 //   3. install the new Version for readers
 //   4. delete the input files
+// Step 1 runs without work_mutex_: other compactions and flushes may commit
+// meanwhile. compactions_ keeps the inputs and the key range to itself
+// until step 3, so the edit still applies to whatever Version is current
+// then (and is checked against it before it is committed).
 // A crash before 2 leaves orphan outputs (deleted on Open) and the inputs
 // still live; after 2, leftover inputs are deleted on Open. Readers that
 // still use the old Version keep the input tables open, which on POSIX keeps
 // their data readable after the unlink.
-void DB::CompactLocked(const Compaction& c) {
+void DB::RunCompactionLocked(std::unique_lock<std::mutex>& work, const Compaction& c) {
     VersionEdit edit;
     std::vector<FileRef> added;
     CompactionResult result;
+
+    // Releases the inputs (with work_mutex_ held) however this ends.
+    compactions_.Add(c);
+    struct Release {
+        DB& db;
+        std::unique_lock<std::mutex>& work;
+        const Compaction& c;
+        ~Release() {
+            if (!work.owns_lock()) work.lock();
+            db.compactions_.Remove(c);
+            db.work_cv_.notify_all();
+        }
+    } release{*this, work, c};
 
     if (c.IsTrivialMove()) {
         TableFileInfo moved = c.inputs[0][0]->info;
@@ -1372,7 +1448,10 @@ void DB::CompactLocked(const Compaction& c) {
                 FileMeta{moved, source.pinned_table, source.table_cache, source.lifetime}));
     } else {
         // Step 1.
-        result = RunCompaction(c, *current_, LiveSnapshotSequences(), dir_, options_.table_options,
+        const std::shared_ptr<const Version> base = current_;
+        std::vector<SequenceNumber> snapshots = LiveSnapshotSequences();
+        work.unlock();
+        result = RunCompaction(c, *base, std::move(snapshots), dir_, options_.table_options,
                                options_.compaction.target_file_size, [this] { return next_file_number_++; },
                                [this] { return ShuttingDown(); },
                                CompactionHooks{options_.merge_operator.get(), options_.compaction_filter.get(),
@@ -1389,6 +1468,7 @@ void DB::CompactLocked(const Compaction& c) {
                 }
                 edit.AddFile(added.back()->info);
             }
+            work.lock();
             // Validate before committing: the new version must keep the
             // level invariants.
             (void)current_->Apply(edit.deleted_files, added);
@@ -1444,26 +1524,56 @@ void DB::CompactLocked(const Compaction& c) {
     }
 }
 
+// Pauses automatic compactions and waits for the running ones, so a manual
+// compaction sees (and changes) the levels alone.
+class DB::ManualCompactionGuard {
+public:
+    explicit ManualCompactionGuard(DB& db) : db_(db), manual_(db.manual_mutex_) {
+        std::unique_lock work(db_.work_mutex_);
+        ++db_.manual_compactions_;
+        db_.work_cv_.wait(work, [&] { return db_.compactions_.empty(); });
+    }
+    ~ManualCompactionGuard() {
+        {
+            std::lock_guard work(db_.work_mutex_);
+            --db_.manual_compactions_;
+        }
+        db_.ScheduleBackgroundWork();  // automatic compactions may resume
+    }
+    ManualCompactionGuard(const ManualCompactionGuard&) = delete;
+    ManualCompactionGuard& operator=(const ManualCompactionGuard&) = delete;
+
+private:
+    DB& db_;
+    std::lock_guard<std::mutex> manual_;
+};
+
 void DB::CompactLevel(int level) {
     if (level < 0 || level >= kNumLevels - 1) throw std::out_of_range("level");
-    std::lock_guard work(work_mutex_);
+    ManualCompactionGuard manual(*this);
+    std::unique_lock work(work_mutex_);
     ThrowIfWriteFailedLocked();
     const auto& files = current_->levels[static_cast<size_t>(level)];
     if (files.empty()) {
         return;
     }
-    CompactLocked(SetupCompaction(*current_, level, files));
+    RunCompactionLocked(work, SetupCompaction(*current_, level, files));
 }
 
 void DB::CompactRange(std::optional<std::string_view> begin, std::optional<std::string_view> end) {
+    ManualCompactionGuard manual(*this);
     {
         std::lock_guard writer(writer_mutex_);
         ThrowIfWriteFailedLocked();
         SwitchMemTableLocked();
     }
-    std::lock_guard work(work_mutex_);
+    {
+        std::lock_guard flush(flush_mutex_);
+        ThrowIfWriteFailedLocked();
+        FlushImmutableMemTablesLocked();
+    }
+    std::unique_lock work(work_mutex_);
     ThrowIfWriteFailedLocked();
-    FlushImmutableMemTablesLocked();
 
     // Push the range down one level at a time. Levels below the deepest
     // non-empty one have nothing to merge with, so the range stops there.
@@ -1477,7 +1587,7 @@ void DB::CompactRange(std::optional<std::string_view> begin, std::optional<std::
             continue;
         }
         const Compaction c = SetupCompaction(*current_, level, std::move(inputs));
-        CompactLocked(c);
+        RunCompactionLocked(work, c);
     }
 
     // The deepest level has nothing below to merge into, so the loop above
@@ -1488,7 +1598,7 @@ void DB::CompactRange(std::optional<std::string_view> begin, std::optional<std::
     const bool has_old = std::any_of(bottom.begin(), bottom.end(),
                                      [&](const FileRef& f) { return f->info.number < first_new_file; });
     if (has_old) {
-        CompactLocked(SetupInPlaceCompaction(max_level, std::move(bottom)));
+        RunCompactionLocked(work, SetupInPlaceCompaction(max_level, std::move(bottom)));
     }
 }
 

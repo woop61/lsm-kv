@@ -96,6 +96,13 @@ struct Options {
     // falls behind (see the stall triggers). When false, a write that fills
     // the memtable flushes and compacts in the writing thread.
     bool use_background_thread = true;
+    // How many compactions may run at the same time (background-thread
+    // mode). Each runs on its own thread, on tables and key ranges no other
+    // running compaction touches; one more thread does only flushes, so a
+    // long compaction never holds up a flush. Merge operators, compaction
+    // filters and rate limiters are then called from several threads at
+    // once (they already have to be thread-safe). Must be >= 1.
+    int max_background_compactions = 2;
     // Writes stop while this many memtables are waiting to be flushed.
     size_t max_immutable_memtables = 2;
     // Each write is delayed by 1 ms once level 0 has this many tables...
@@ -242,8 +249,9 @@ public:
 // with the overlapping tables of the next level into new tables there.
 // Versions nobody can see are dropped, respecting live Snapshots. Commit
 // protocol: write + sync outputs, append {delete inputs, add outputs} to the
-// manifest, install the new Version, delete the input files. Runs in the
-// background thread (see below), holding only work_mutex_ for its I/O.
+// manifest, install the new Version, delete the input files. Runs on the
+// background threads (see below); the merge itself holds no lock, so
+// flushes, writers, readers and other compactions keep going.
 //
 // Open(): read CURRENT and the manifest, open the live tables, replay WALs
 // that the manifest still needs, flush them to tables, write a fresh
@@ -253,9 +261,12 @@ public:
 // view, see db_iterator.hpp.
 //
 // Background work: with Options::use_background_thread (default), a full
-// memtable is frozen and handed to a background thread that flushes it and
-// then runs compactions. Writers stall only when it falls behind: too many
-// memtables waiting, or too many L0 tables (slowdown, then stop).
+// memtable is frozen and handed to a pool of 1 + max_background_compactions
+// background threads. Flushes come first and never wait for a compaction
+// (one thread is always left for them); up to max_background_compactions
+// compactions run at once on tables and key ranges that don't overlap (see
+// CompactionsInProgress). Writers stall only when this falls behind: too
+// many memtables waiting, or too many L0 tables (slowdown, then stop).
 //
 // Thread-safe: concurrent readers and writers; background work runs in
 // parallel with them. Writers queue up; the one at the head of the queue
@@ -269,6 +280,8 @@ public:
 // skip throws WalCorruptionError, a damaged manifest or a missing table
 // throws ManifestCorruptionError. After a failed WAL or manifest write the
 // DB rejects further writes with DbWriteError (reads keep working).
+class Transaction;
+
 class DB {
 public:
     static std::unique_ptr<DB> Open(const Options& options, const std::filesystem::path& dir);
@@ -318,6 +331,16 @@ public:
     // single iterator is not thread-safe. It holds no reference to the DB
     // object and may outlive it.
     [[nodiscard]] std::unique_ptr<DBIterator> NewIterator(const ReadOptions& options) const;
+
+    // Starts an optimistic transaction (see engine/transaction.hpp): its
+    // writes are buffered and read back by its own reads, and Commit()
+    // applies them atomically unless a key it wrote or read with
+    // GetForUpdate() changed since the transaction began (then it throws
+    // TransactionConflict). The transaction must not outlive the DB.
+    [[nodiscard]] std::unique_ptr<Transaction> BeginTransaction(const WriteOptions& options = {});
+
+    // The options the DB was opened with (block cache and similar filled in).
+    [[nodiscard]] const Options& GetOptions() const noexcept { return options_; }
 
     // Pins the current state: compaction keeps every version this snapshot
     // can see until the returned pointer (and all copies) are gone. Read
@@ -440,17 +463,29 @@ private:
     ReadView GetReadView(const ReadOptions& options) const;
     std::optional<std::string> LookupKey(const ReadView& view, std::string_view key, bool fill_cache) const;
 
+    friend class Transaction;
+
     // A writer waiting in writers_ (lives on the writer's stack).
     struct PendingWrite {
-        PendingWrite(const WriteBatch* b, bool s) : batch(b), sync(s) {}
+        PendingWrite(const WriteBatch* b, bool s, const std::function<void()>* v)
+            : batch(b), sync(s), validate(v) {}
         const WriteBatch* batch;
         bool sync;
+        // Run by the leader, with writer_mutex_ held, right before the batch
+        // is logged; throwing fails this write only. A write with one never
+        // rides in another writer's group (see CommitGroupLocked).
+        const std::function<void()>* validate;
         bool done = false;
         std::exception_ptr error;
         std::condition_variable cv;
     };
 
     void Recover();
+    void WriteImpl(const WriteOptions& options, const WriteBatch& batch, const std::function<void()>* validate);
+    // Sequence number of the newest write that affects `key` (a point
+    // version or a covering range tombstone), 0 if none. Exact as long as a
+    // snapshot older than that write is live (compaction keeps it then).
+    [[nodiscard]] SequenceNumber NewestSequenceForKey(std::string_view key) const;
     // Leader side of group commit: requires writer_mutex_; `self` is at the
     // head of writers_. Returns the writers committed with it (self first).
     std::vector<PendingWrite*> CommitGroupLocked(PendingWrite* self);
@@ -465,20 +500,33 @@ private:
     void StopBackgroundThread();
     void ScheduleBackgroundWork();
     void BackgroundLoop();
-    void BackgroundWork();
+    // One unit of background work: a flush pass or one compaction. Returns
+    // false if there was nothing it could do.
+    bool BackgroundWorkUnit();
     bool ShuttingDown() const;
-    bool CompactOrCount(const Compaction& c);
+    // Runs one automatic compaction (work_mutex_ held through `work`; it is
+    // released during the merge). Failures other than a failed manifest
+    // write are counted and return false.
+    bool CompactOrCount(std::unique_lock<std::mutex>& work, const Compaction& c);
     void SwitchMemTableLocked();
+    // Requires flush_mutex_ (takes work_mutex_ for each commit).
     void FlushImmutableMemTablesLocked();
     void LogAndApplyLocked(const VersionEdit& edit);
     void WriteNewManifestLocked(const manifest::VersionState& state);
     void DeleteObsoleteFiles();
     FileRef OpenTable(const TableFileInfo& info) const;
-    // Runs compactions until every level is within budget. Failures other
-    // than a failed manifest write are counted and swallowed: compaction is
-    // maintenance, a failed one is retried after the next flush.
-    void MaybeCompactLocked();
-    void CompactLocked(const Compaction& c);
+    // Runs compactions until every level is within budget (in the calling
+    // thread: synchronous mode and recovery). Failures other than a failed
+    // manifest write are counted and swallowed: compaction is maintenance, a
+    // failed one is retried after the next flush.
+    void MaybeCompact();
+    // Runs `c`: registers it in compactions_, merges with work_mutex_
+    // released, then commits with it held again. `work` must own
+    // work_mutex_, and `c` must not conflict with a running compaction.
+    void RunCompactionLocked(std::unique_lock<std::mutex>& work, const Compaction& c);
+    // Manual compactions (CompactRange, CompactLevel) run alone: this stops
+    // automatic ones from starting and waits for the running ones.
+    class ManualCompactionGuard;
     std::vector<SequenceNumber> LiveSnapshotSequences() const;
     void FaultPoint(std::string_view point) const;
     void LockDirectory();
@@ -492,16 +540,23 @@ private:
     std::shared_ptr<Logger> logger_;  // set by Open() before anything else runs
     std::unique_ptr<fileutil::FileLock> dir_lock_;  // LOCK, held while open
 
-    // Lock order: writer_mutex_, then work_mutex_, then mutex_.
+    // Lock order: manual_mutex_, writer_mutex_, flush_mutex_, work_mutex_,
+    // then mutex_.
     //
+    // manual_mutex_ serializes manual compactions (CompactRange, CompactLevel).
+    std::mutex manual_mutex_;
     // writer_mutex_ serializes writers: WAL appends, memtable inserts,
     // memtable switches. Held by user threads only.
     std::mutex writer_mutex_;
-    // work_mutex_ serializes flushes, compactions and manifest writes: the
-    // background thread, Flush(), CompactRange(), and (without a background
-    // thread) writes that fill the memtable. Their file I/O holds only this
-    // mutex, so writers and readers keep going.
+    // flush_mutex_ serializes flushes (they must commit oldest memtable
+    // first). Held for a whole flush pass, including its file I/O.
+    std::mutex flush_mutex_;
+    // work_mutex_ guards the manifest and what goes with it (version_,
+    // compact_pointers_, compactions_). Held only to pick a compaction and
+    // to commit a flush or compaction, never during a merge or table write.
     std::mutex work_mutex_;
+    // Signalled (with work_mutex_) when a compaction finishes.
+    std::condition_variable work_cv_;
     // mutex_ guards the state readers see, plus the background-thread flags.
     // Held exclusively only for short in-memory updates.
     mutable std::shared_mutex mutex_;
@@ -511,8 +566,9 @@ private:
     std::condition_variable_any state_changed_;
 
     // Read by readers (mutex_). mem_, imm_ (push), log_number_ and
-    // last_sequence_ change under writer_mutex_ + mutex_; current_ and
-    // imm_ (pop) under work_mutex_ + mutex_.
+    // last_sequence_ change under writer_mutex_ + mutex_; current_ under
+    // work_mutex_ + mutex_; imm_ (pop) under flush_mutex_ + work_mutex_ +
+    // mutex_.
     std::shared_ptr<MemTable> mem_ = std::make_shared<MemTable>();
     std::deque<ImmutableMemTable> imm_;  // oldest first
     std::shared_ptr<const Version> current_ = std::make_shared<Version>();
@@ -534,6 +590,12 @@ private:
     std::optional<manifest::Writer> manifest_;
     manifest::VersionState version_;     // what the manifest says right now
     CompactPointers compact_pointers_{};
+    CompactionsInProgress compactions_;  // running compactions
+    int manual_compactions_ = 0;         // > 0: no automatic compaction starts
+    // Set by a failed automatic compaction: none starts again until the next
+    // flush (or a stalled writer's retry), so a compaction that keeps
+    // failing isn't retried in a tight loop. Read under work_mutex_.
+    std::atomic<bool> compactions_paused_{false};
 
     // Shared by writers (WAL numbers) and work (table/manifest numbers).
     std::atomic<uint64_t> next_file_number_{1};
@@ -544,9 +606,13 @@ private:
     mutable std::atomic<bool> simulated_crash_{false};  // a fault_injection_hook threw
 
     // Background thread state (mutex_).
-    std::thread bg_thread_;
+    std::vector<std::thread> bg_threads_;
+    // Set when there may be work to do; a thread that wakes up clears it.
+    // Every thread that starts or finishes a unit of work sets it again
+    // (more may now be possible), so the pool is idle once it is false and
+    // no thread is active.
     bool bg_work_requested_{false};
-    bool bg_running_{false};
+    int bg_active_{0};  // threads doing (or looking for) work
     bool shutting_down_{false};
     std::exception_ptr bg_error_;       // last failed background round
     CompactionStats stats_{};

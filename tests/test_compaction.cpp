@@ -589,3 +589,111 @@ TEST_F(RunCompactionTest, FailureRemovesPartialOutputs) {
     EXPECT_FALSE(fs::exists(dir() / "000100.sst.tmp"));
     EXPECT_TRUE(fs::exists(sstable::TableFileName(dir(), 1)));  // inputs untouched
 }
+
+// ---------------------------------------------------------------------------
+// Picking around running compactions
+// ---------------------------------------------------------------------------
+
+namespace {
+Compaction Running(const Version& v, int level, std::vector<FileRef> files) {
+    return SetupCompaction(v, level, std::move(files));
+}
+}  // namespace
+
+TEST(CompactionsInProgressTest, SharedInputConflicts) {
+    Version v;
+    v.levels[1] = {Fake(1, 1, "a", "c"), Fake(2, 1, "d", "f")};
+    v.levels[2] = {Fake(3, 2, "b", "e")};
+    v.SortAndCheck();
+    CompactionsInProgress busy;
+    busy.Add(Running(v, 1, {v.levels[1][0]}));  // takes 1 and 3
+    EXPECT_TRUE(busy.IsBusy(1));
+    EXPECT_TRUE(busy.IsBusy(3));
+    EXPECT_TRUE(busy.Conflicts(Running(v, 1, {v.levels[1][1]})));  // also needs 3
+    busy.Remove(Running(v, 1, {v.levels[1][0]}));
+    EXPECT_TRUE(busy.empty());
+    EXPECT_FALSE(busy.Conflicts(Running(v, 1, {v.levels[1][1]})));
+}
+
+TEST(CompactionsInProgressTest, SameOutputLevelNeedsDisjointRanges) {
+    Version v;
+    v.levels[1] = {Fake(1, 1, "a", "c"), Fake(2, 1, "d", "f"), Fake(3, 1, "x", "z")};
+    v.SortAndCheck();
+    CompactionsInProgress busy;
+    busy.Add(Running(v, 1, {v.levels[1][0]}));
+    EXPECT_FALSE(busy.Conflicts(Running(v, 1, {v.levels[1][1]})));
+    EXPECT_FALSE(busy.Conflicts(Running(v, 1, {v.levels[1][2]})));
+    // A compaction into level 2 from elsewhere whose range reaches into a..c.
+    Compaction wide;
+    wide.level = 1;
+    wide.output_level = 2;
+    wide.inputs[0] = {Fake(9, 1, "b", "b")};
+    EXPECT_TRUE(busy.Conflicts(wide));
+    // Into another level, the same range is fine.
+    wide.output_level = 3;
+    wide.level = 2;
+    EXPECT_FALSE(busy.Conflicts(wide));
+}
+
+TEST(CompactionsInProgressTest, OnlyOneLevelZeroCompactionAtATime) {
+    Version v;
+    v.levels[0] = {Fake(10, 0, "a", "b")};
+    v.levels[1] = {Fake(1, 1, "x", "z")};
+    v.SortAndCheck();
+    CompactionsInProgress busy;
+    busy.Add(Running(v, 0, v.levels[0]));
+    Compaction other;
+    other.level = 0;
+    other.output_level = 1;
+    other.inputs[0] = {Fake(11, 0, "m", "n")};
+    EXPECT_TRUE(busy.Conflicts(other));
+    EXPECT_FALSE(busy.Conflicts(Running(v, 1, {v.levels[1][0]})));  // L1 x..z is free
+}
+
+TEST(PickCompactionTest, SkipsTablesThatRunningCompactionsUse) {
+    CompactionOptions o;
+    o.max_bytes_for_level_base = 100;
+    Version v;
+    v.levels[1] = {Fake(1, 1, "a", "b", 60), Fake(2, 1, "c", "d", 60), Fake(3, 1, "e", "f", 60),
+                   Fake(4, 1, "g", "h", 60)};
+    v.levels[2] = {Fake(9, 2, "b", "c", 10)};  // shared by tables 1 and 2
+    v.SortAndCheck();
+    CompactPointers p{};
+    CompactionsInProgress busy;
+    auto first = PickCompaction(v, o, p, &busy);
+    ASSERT_TRUE(first.has_value());
+    EXPECT_EQ(first->inputs[0][0]->info.number, 1u);
+    EXPECT_EQ(Numbers(first->inputs[1]), (std::vector<uint64_t>{9}));
+    busy.Add(*first);
+    // Table 2 would need table 9 too: the picker moves on to table 3.
+    auto second = PickCompaction(v, o, p, &busy);
+    ASSERT_TRUE(second.has_value());
+    EXPECT_EQ(second->inputs[0][0]->info.number, 3u);
+    busy.Add(*second);
+    // With 1 and 3 moving out, L1 holds 120 of 100 bytes: still over budget.
+    auto third = PickCompaction(v, o, p, &busy);
+    ASSERT_TRUE(third.has_value());
+    EXPECT_EQ(third->inputs[0][0]->info.number, 4u);
+    busy.Add(*third);
+    // 60 bytes left that nobody is moving: within budget, nothing to do.
+    EXPECT_FALSE(PickCompaction(v, o, p, &busy).has_value());
+}
+
+TEST(PickCompactionTest, FallsBackToTheNextLevelWhenTheBestOneIsBusy) {
+    CompactionOptions o;
+    o.max_bytes_for_level_base = 100;
+    o.level_size_multiplier = 10;
+    Version v;
+    v.levels[0] = {Fake(20, 0, "a", "z"), Fake(21, 0, "a", "z"), Fake(22, 0, "a", "z"), Fake(23, 0, "a", "z")};
+    v.levels[1] = {Fake(1, 1, "a", "b", 150)};
+    v.levels[2] = {Fake(2, 2, "c", "d", 30)};
+    v.SortAndCheck();
+    CompactPointers p{};
+    CompactionsInProgress busy;
+    auto l1 = PickCompaction(v, o, p, &busy);  // L1 scores 1.5, L0 1.0
+    ASSERT_TRUE(l1.has_value());
+    EXPECT_EQ(l1->level, 1);
+    busy.Add(*l1);
+    // L0 -> L1 would need table 1, which is busy: nothing else to do.
+    EXPECT_FALSE(PickCompaction(v, o, p, &busy).has_value());
+}
