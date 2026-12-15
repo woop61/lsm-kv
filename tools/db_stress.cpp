@@ -7,8 +7,13 @@
 // thread owns the blocks b with b % threads == thread, so a thread's private
 // model of its keys is exact even while other threads write. Threads mix
 // puts, merges (string append), deletes, range deletes (inside one owned block), point reads,
-// MultiGets, scans (in both directions) and snapshot reads, and verify every
-// result they get. Thread 0 also
+// MultiGets, scans (in both directions), snapshot reads and transactions,
+// and verify every result they get. Transactions are of two kinds: a
+// read-modify-write of keys in one owned block (which must always commit,
+// and whose iterator must show its own writes), and increments of a few
+// shared counters ("zc0".."zc7", outside the owned key space) that race
+// with every other thread, retry on conflicts, and must add up exactly.
+// Thread 0 also
 // compacts now and then. The run is split into rounds; between rounds the
 // whole database is verified (Get on every key, a forward and a reverse
 // full scan), closed, and reopened, sometimes with a different compression
@@ -19,6 +24,7 @@
 // crash test (tests/test_crash.cpp), which SIGKILLs it at random times.
 
 #include "engine/db.hpp"
+#include "engine/transaction.hpp"
 #include "table/compression.hpp"
 #include "crash_ops.hpp"
 #include "flags.hpp"
@@ -83,13 +89,25 @@ std::string Show(const std::optional<std::string>& v) {
 
 struct Counters {
     std::atomic<uint64_t> puts{0}, merges{0}, deletes{0}, range_deletes{0}, gets{0}, multi_gets{0}, scans{0},
-            snapshot_reads{0}, compactions{0};
+            snapshot_reads{0}, compactions{0}, transactions{0}, increments{0}, conflicts{0};
 };
 
 // Keys per ownership block (see the file comment).
 constexpr int kBlock = 16;
 
 int Owner(int k, int threads) { return (k / kBlock) % threads; }
+
+// Shared counters, incremented by transactions from every thread.
+constexpr int kCounters = 8;
+std::string CounterKey(int i) { return "zc" + std::to_string(i); }
+
+// Iterators over the owned keys only ("k..."), not the counters.
+ReadOptions OwnedKeysOnly() {
+    ReadOptions ro;
+    ro.lower_bound = "k";
+    ro.upper_bound = "l";
+    return ro;
+}
 
 // The state of all keys: model[k] is the value of Key(k). Thread t only
 // touches entries with Owner(k) == t while workers run.
@@ -177,7 +195,7 @@ void Worker(DB& db, const Config& c, int t, Model& model, Failures& failures, Co
                     if (got[i] != want) failures.Add("MultiGet(" + keys[i] + ") = " + Show(got[i]) + ", want " + Show(want));
                 }
                 ++counters.multi_gets;
-            } else if (dice < 85) {
+            } else if (dice < 80) {
                 const int k = own_key();
                 ReadOptions ro;
                 ro.fill_cache = rng() % 4 != 0;
@@ -187,13 +205,97 @@ void Worker(DB& db, const Config& c, int t, Model& model, Failures& failures, Co
                                  Show(model[static_cast<size_t>(k)]));
                 }
                 ++counters.gets;
+            } else if (dice < 83) {
+                // Transaction on keys of one owned block: read each with
+                // GetForUpdate (must see the model plus its own earlier
+                // writes), write, check Get and a bounded iterator, commit.
+                // Nobody else writes these keys, so it must commit.
+                const int base = own_block() * kBlock;
+                const int limit = std::min(base + kBlock, c.keys);
+                auto txn = db.BeginTransaction(wo);
+                std::map<int, std::optional<std::string>> after;
+                auto current = [&](int k) {
+                    auto it = after.find(k);
+                    return it != after.end() ? it->second : model[static_cast<size_t>(k)];
+                };
+                const int n = 1 + static_cast<int>(rng() % 5);
+                for (int i = 0; i < n; ++i) {
+                    const int k = base + static_cast<int>(rng() % static_cast<uint64_t>(limit - base));
+                    const auto got = txn->GetForUpdate({}, Key(k));
+                    if (got != current(k)) {
+                        failures.Add("txn GetForUpdate(" + Key(k) + ") = " + Show(got) + ", want " + Show(current(k)));
+                    }
+                    switch (rng() % 3) {
+                        case 0: {
+                            std::string v = new_value(k);
+                            txn->Put(Key(k), v);
+                            after[k] = std::move(v);
+                            break;
+                        }
+                        case 1: {
+                            const std::string op = "x" + std::to_string(counter++);
+                            const auto cur = current(k);
+                            txn->Merge(Key(k), op);
+                            after[k] = cur ? *cur + "," + op : op;
+                            break;
+                        }
+                        default:
+                            txn->Delete(Key(k));
+                            after[k].reset();
+                    }
+                }
+                ReadOptions ro;
+                ro.lower_bound = Key(base);
+                ro.upper_bound = Key(limit);
+                auto it = txn->NewIterator(ro);
+                int expect = base;
+                for (it->SeekToFirst(); it->Valid(); it->Next()) {
+                    const int k = std::stoi(std::string(it->key().substr(1)));
+                    for (; expect < k; ++expect) {
+                        if (current(expect)) failures.Add("txn iterator skipped " + Key(expect));
+                    }
+                    if (current(k) != std::string(it->value())) {
+                        failures.Add("txn iterator " + Key(k) + " = " + Show(std::string(it->value())) + ", want " +
+                                     Show(current(k)));
+                    }
+                    expect = k + 1;
+                }
+                for (; expect < limit; ++expect) {
+                    if (current(expect)) failures.Add("txn iterator ended before " + Key(expect));
+                }
+                try {
+                    txn->Commit();
+                    for (auto& [k, v] : after) model[static_cast<size_t>(k)] = std::move(v);
+                } catch (const TransactionConflict& e) {
+                    failures.Add(std::string("unexpected conflict: ") + e.what());
+                }
+                ++counters.transactions;
+            } else if (dice < 85) {
+                // Increment a shared counter; retry on conflicts.
+                const std::string key = CounterKey(static_cast<int>(rng() % kCounters));
+                auto txn = db.BeginTransaction(wo);
+                for (int attempt = 0;; ++attempt) {
+                    const auto cur = txn->GetForUpdate({}, key);
+                    txn->Put(key, std::to_string((cur ? std::stoull(*cur) : 0) + 1));
+                    try {
+                        txn->Commit();
+                        ++counters.increments;
+                        break;
+                    } catch (const TransactionConflict&) {
+                        ++counters.conflicts;
+                        if (attempt > 1000) {
+                            failures.Add("counter increment kept conflicting");
+                            break;
+                        }
+                    }
+                }
             } else if (dice < 95) {
                 // Scan up to 30 entries from a random key in a random direction.
                 // Every owned key in the covered range must show up with the
                 // model's value, and nothing owned that the model lacks.
                 const int start = static_cast<int>(rng() % static_cast<uint64_t>(c.keys));
                 const bool forward = rng() % 2 == 0;
-                auto it = db.NewIterator({});
+                auto it = db.NewIterator(OwnedKeysOnly());
                 if (forward) {
                     it->Seek(Key(start));
                 } else {
@@ -278,7 +380,15 @@ void Worker(DB& db, const Config& c, int t, Model& model, Failures& failures, Co
     }
 }
 
-void VerifyAll(DB& db, const Model& model, Failures& failures) {
+void VerifyAll(DB& db, const Model& model, Failures& failures, const Counters& counters) {
+    uint64_t sum = 0;
+    for (int i = 0; i < kCounters; ++i) {
+        if (auto v = db.Get({}, CounterKey(i))) sum += std::stoull(*v);
+    }
+    if (sum != counters.increments.load()) {
+        failures.Add("counters add up to " + std::to_string(sum) + ", want " +
+                     std::to_string(counters.increments.load()));
+    }
     for (size_t k = 0; k < model.size(); ++k) {
         const auto got = db.Get({}, Key(static_cast<int>(k)));
         if (got != model[k]) failures.Add("verify Get(" + Key(static_cast<int>(k)) + ") = " + Show(got) +
@@ -288,7 +398,7 @@ void VerifyAll(DB& db, const Model& model, Failures& failures) {
     for (size_t k = 0; k < model.size(); ++k) {
         if (model[k]) expected.emplace(Key(static_cast<int>(k)), *model[k]);
     }
-    auto it = db.NewIterator({});
+    auto it = db.NewIterator(OwnedKeysOnly());
     auto e = expected.begin();
     for (it->SeekToFirst(); it->Valid(); it->Next(), ++e) {
         if (e == expected.end() || e->first != it->key() || e->second != it->value()) {
@@ -330,7 +440,7 @@ int RunStress(const Config& c) {
     for (int round = 0; round < c.rounds && !failures.failed(); ++round) {
         const auto codec = codecs[rng() % codecs.size()];
         auto db = DB::Open(MakeOptions(c, codec), dir);
-        VerifyAll(*db, model, failures);  // what the previous round left
+        VerifyAll(*db, model, failures, counters);  // what the previous round left
         const auto deadline =
                 std::chrono::steady_clock::now() + std::chrono::duration_cast<std::chrono::nanoseconds>(round_time);
         std::vector<std::thread> threads;
@@ -340,7 +450,7 @@ int RunStress(const Config& c) {
         }
         for (auto& th : threads) th.join();
         db->WaitForBackgroundWork();
-        VerifyAll(*db, model, failures);
+        VerifyAll(*db, model, failures, counters);
         const auto cs = db->GetCompactionStats();
         const auto ss = db->GetWriteStallStats();
         const auto bc = db->GetBlockCacheStats();
@@ -355,9 +465,11 @@ int RunStress(const Config& c) {
     }
     const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     const uint64_t total = counters.puts + counters.merges + counters.deletes + counters.range_deletes + counters.gets +
-                           counters.multi_gets + counters.scans + counters.snapshot_reads;
+                           counters.multi_gets + counters.scans + counters.snapshot_reads + counters.transactions +
+                           counters.increments;
     std::printf("%s: %llu ops in %.1fs (%.0f ops/s): %llu puts, %llu merges, %llu deletes, %llu range deletes, %llu gets, "
-                "%llu multigets, %llu scans, %llu snapshot checks, %llu compact ranges\n",
+                "%llu multigets, %llu scans, %llu snapshot checks, %llu transactions, %llu counter increments "
+                "(%llu conflicts retried), %llu compact ranges\n",
                 failures.failed() ? "FAILED" : "OK", static_cast<unsigned long long>(total), secs,
                 static_cast<double>(total) / secs, static_cast<unsigned long long>(counters.puts.load()),
                 static_cast<unsigned long long>(counters.merges.load()),
@@ -367,6 +479,9 @@ int RunStress(const Config& c) {
                 static_cast<unsigned long long>(counters.multi_gets.load()),
                 static_cast<unsigned long long>(counters.scans.load()),
                 static_cast<unsigned long long>(counters.snapshot_reads.load()),
+                static_cast<unsigned long long>(counters.transactions.load()),
+                static_cast<unsigned long long>(counters.increments.load()),
+                static_cast<unsigned long long>(counters.conflicts.load()),
                 static_cast<unsigned long long>(counters.compactions.load()));
     if (temp_dir && !failures.failed()) fs::remove_all(dir);
     if (failures.failed() && temp_dir) std::fprintf(stderr, "database kept in %s\n", dir.string().c_str());
