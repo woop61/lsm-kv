@@ -101,11 +101,75 @@ size_t TableCacheCapacity(int max_open_files) {
 }
 }  // namespace
 
+namespace {
+MutableOptions MutablePart(const Options& o) {
+    MutableOptions m;
+    m.write_buffer_size = o.write_buffer_size;
+    m.max_immutable_memtables = o.max_immutable_memtables;
+    m.level0_slowdown_writes_trigger = o.level0_slowdown_writes_trigger;
+    m.level0_stop_writes_trigger = o.level0_stop_writes_trigger;
+    m.disable_auto_compactions = o.disable_auto_compactions;
+    m.max_background_compactions = o.max_background_compactions;
+    m.compaction = o.compaction;
+    return m;
+}
+
+void ValidateMutable(const MutableOptions& m) {
+    auto require = [](bool ok, const char* what) {
+        if (!ok) throw std::invalid_argument(what);
+    };
+    require(m.write_buffer_size > 0, "write_buffer_size must be > 0");
+    require(m.max_immutable_memtables >= 1, "max_immutable_memtables must be >= 1");
+    require(m.max_background_compactions >= 1, "max_background_compactions must be >= 1");
+    require(m.max_background_compactions <= 64, "max_background_compactions must be <= 64");
+    require(m.level0_slowdown_writes_trigger >= 1 && m.level0_stop_writes_trigger >= 1,
+            "level-0 write triggers must be >= 1");
+    require(m.compaction.level0_file_num_compaction_trigger >= 1, "level0_file_num_compaction_trigger must be >= 1");
+    require(m.compaction.max_bytes_for_level_base > 0, "max_bytes_for_level_base must be > 0");
+    require(m.compaction.level_size_multiplier >= 1, "level_size_multiplier must be >= 1");
+    require(m.compaction.target_file_size > 0, "target_file_size must be > 0");
+}
+}  // namespace
+
 DB::DB(Options options, std::filesystem::path dir)
         : options_(WithBlockCache(std::move(options))),
           dir_(std::move(dir)),
           table_cache_(std::make_shared<TableCache>(dir_, options_.table_options,
-                                                    TableCacheCapacity(options_.max_open_files))) {}
+                                                    TableCacheCapacity(options_.max_open_files))),
+          mutable_(MutablePart(options_)) {}
+
+MutableOptions DB::GetMutableOptions() const {
+    return Mutable();
+}
+
+void DB::SetOptions(const MutableOptions& options) {
+    ValidateMutable(options);
+    {
+        std::lock_guard lock(mutable_mutex_);
+        mutable_ = options;
+        // More compaction slots need more threads (one stays for flushes).
+        if (options_.use_background_thread && !bg_threads_.empty()) {
+            while (bg_threads_.size() < static_cast<size_t>(1 + options.max_background_compactions)) {
+                bg_threads_.emplace_back([this] { BackgroundLoop(); });
+            }
+        }
+    }
+    Logf(log(),
+         "SetOptions: write_buffer_size=%zu max_immutable_memtables=%zu l0_slowdown=%d l0_stop=%d "
+         "disable_auto_compactions=%d max_background_compactions=%d l0_trigger=%d level_base=%llu multiplier=%d "
+         "target_file_size=%llu",
+         options.write_buffer_size, options.max_immutable_memtables, options.level0_slowdown_writes_trigger,
+         options.level0_stop_writes_trigger, options.disable_auto_compactions ? 1 : 0,
+         options.max_background_compactions, options.compaction.level0_file_num_compaction_trigger,
+         static_cast<unsigned long long>(options.compaction.max_bytes_for_level_base),
+         options.compaction.level_size_multiplier,
+         static_cast<unsigned long long>(options.compaction.target_file_size));
+    {
+        std::unique_lock lock(mutex_);  // writers stalled on the old limits re-check
+    }
+    state_changed_.notify_all();
+    ScheduleBackgroundWork();  // new budgets may call for compactions
+}
 
 
 DB::~DB() {
@@ -126,15 +190,11 @@ DB::~DB() {
 }
 
 std::unique_ptr<DB> DB::Open(const Options& options, const std::filesystem::path& dir) {
-    if (options.write_buffer_size == 0) {
-        throw std::invalid_argument("write_buffer_size must be > 0");
-    }
+    ValidateMutable(MutablePart(options));
     if (options.max_open_files <= 0) {
         throw std::invalid_argument("max_open_files must be > 0");
     }
-    if (options.max_background_compactions < 1) {
-        throw std::invalid_argument("max_background_compactions must be >= 1");
-    }
+
     if (!sstable::CompressionSupported(options.table_options.compression)) {
         throw std::invalid_argument(std::string("compression '") +
                                     sstable::CompressionName(options.table_options.compression) +
@@ -737,6 +797,7 @@ void DB::MakeRoomForWrite() {
     bool retried = false;
     for (;;) {
         ThrowIfWriteFailedLocked();
+        const MutableOptions mo = Mutable();
         size_t num_imm = 0;
         size_t num_l0 = 0;
         {
@@ -747,7 +808,7 @@ void DB::MakeRoomForWrite() {
 
         if (!options_.use_background_thread) {
             // Synchronous mode: do the work right here.
-            if (mem_->ApproximateMemoryUsage() < options_.write_buffer_size) {
+            if (mem_->ApproximateMemoryUsage() < mo.write_buffer_size) {
                 return;
             }
             SwitchMemTableLocked();
@@ -764,8 +825,8 @@ void DB::MakeRoomForWrite() {
 
         // Without automatic compactions nothing would ever shrink L0, so the
         // L0 triggers don't apply.
-        const bool l0_limits = !options_.disable_auto_compactions;
-        if (l0_limits && !slowed_down && num_l0 >= static_cast<size_t>(options_.level0_slowdown_writes_trigger)) {
+        const bool l0_limits = !mo.disable_auto_compactions;
+        if (l0_limits && !slowed_down && num_l0 >= static_cast<size_t>(mo.level0_slowdown_writes_trigger)) {
             // Close to the hard limit: delay each write a little instead of
             // stopping all writes for a long time later. Once per write.
             slowed_down = true;
@@ -775,12 +836,12 @@ void DB::MakeRoomForWrite() {
             RecordStall(&WriteStallStats::slowdowns, start);
             continue;
         }
-        if (mem_->ApproximateMemoryUsage() < options_.write_buffer_size) {
+        if (mem_->ApproximateMemoryUsage() < mo.write_buffer_size) {
             if (!slowed_down) SetStallCondition(WriteStallCondition::kNormal);
             return;
         }
-        const bool too_many_imm = num_imm >= options_.max_immutable_memtables;
-        const bool too_many_l0 = l0_limits && num_l0 >= static_cast<size_t>(options_.level0_stop_writes_trigger);
+        const bool too_many_imm = num_imm >= mo.max_immutable_memtables;
+        const bool too_many_l0 = l0_limits && num_l0 >= static_cast<size_t>(mo.level0_stop_writes_trigger);
         if (!too_many_imm && !too_many_l0) {
             SwitchMemTableLocked();
             ScheduleBackgroundWork();
@@ -862,7 +923,7 @@ void DB::WriteImpl(const WriteOptions& options, const WriteBatch& batch, const s
     const auto start = std::chrono::steady_clock::now();
     ScopeExit record{[&] { RecordLatency(LatencyType::kWrite, start); }};
 
-    PendingWrite self(&batch, options.sync, validate);
+    PendingWrite self(&batch, options.sync, options.disable_wal, validate);
     std::unique_lock queue(queue_mutex_);
     writers_.push_back(&self);
     self.cv.wait(queue, [&] { return self.done || writers_.front() == &self; });
@@ -923,6 +984,7 @@ std::vector<DB::PendingWrite*> DB::CommitGroupLocked(PendingWrite* self) {
             PendingWrite* w = writers_[i];
             if (w->sync && !self->sync) break;
             if (w->validate != nullptr) break;
+            if (w->disable_wal != self->disable_wal) break;  // a group is logged as one record, or not at all
             group_bytes += w->batch->ApproximateSize();
             if (group_bytes > max_bytes) break;
             group.push_back(w);
@@ -945,10 +1007,12 @@ std::vector<DB::PendingWrite*> DB::CommitGroupLocked(PendingWrite* self) {
         throw std::overflow_error("sequence numbers exhausted");
     }
     try {
-        FaultPoint("write:wal_append");  // an injected error here is a failed WAL append
-        wal_->AddBatch(first, *combined);
-        if (self->sync) {
-            wal_->Sync();
+        if (!self->disable_wal) {
+            FaultPoint("write:wal_append");  // an injected error here is a failed WAL append
+            wal_->AddBatch(first, *combined);
+            if (self->sync) {
+                wal_->Sync();
+            }
         }
     } catch (...) {
         // The log may now end in a partial record (or, after a failed
@@ -970,9 +1034,9 @@ std::vector<DB::PendingWrite*> DB::CommitGroupLocked(PendingWrite* self) {
     last_sequence_ = seq - 1;
     write_stats_.writes += group.size();
     write_stats_.updates += combined->Count();
-    write_stats_.groups += 1;
+    write_stats_.groups += self->disable_wal ? 0 : 1;
     write_stats_.wal_syncs += self->sync ? 1 : 0;
-    write_stats_.wal_bytes += combined->ApproximateSize();
+    write_stats_.wal_bytes += self->disable_wal ? 0 : combined->ApproximateSize();
     return group;
 }
 
@@ -1115,15 +1179,16 @@ bool DB::BackgroundWorkUnit() {
             }
         }
     }
-    if (options_.disable_auto_compactions) {
+    const MutableOptions mo = Mutable();
+    if (mo.disable_auto_compactions) {
         return false;
     }
     std::unique_lock work(work_mutex_);
     if (manual_compactions_ > 0 || compactions_paused_ ||
-        compactions_.size() >= static_cast<size_t>(options_.max_background_compactions)) {
+        compactions_.size() >= static_cast<size_t>(mo.max_background_compactions)) {
         return false;
     }
-    std::optional<Compaction> c = PickCompaction(*current_, options_.compaction, compact_pointers_, &compactions_);
+    std::optional<Compaction> c = PickCompaction(*current_, mo.compaction, compact_pointers_, &compactions_);
     if (!c) {
         return false;
     }
@@ -1363,7 +1428,7 @@ std::vector<SequenceNumber> DB::LiveSnapshotSequences() const {
 }
 
 void DB::MaybeCompact() {
-    if (options_.disable_auto_compactions) {
+    if (Mutable().disable_auto_compactions) {
         return;
     }
     std::unique_lock work(work_mutex_);
@@ -1374,7 +1439,7 @@ void DB::MaybeCompact() {
             return;
         }
         std::optional<Compaction> c =
-                PickCompaction(*current_, options_.compaction, compact_pointers_, &compactions_);
+                PickCompaction(*current_, Mutable().compaction, compact_pointers_, &compactions_);
         if (!c || !CompactOrCount(work, *c)) {
             return;
         }
@@ -1450,7 +1515,7 @@ void DB::RunCompactionLocked(std::unique_lock<std::mutex>& work, const Compactio
         std::vector<SequenceNumber> snapshots = LiveSnapshotSequences();
         work.unlock();
         result = RunCompaction(c, *base, std::move(snapshots), dir_, options_.table_options,
-                               options_.compaction.target_file_size, [this] { return next_file_number_++; },
+                               Mutable().compaction.target_file_size, [this] { return next_file_number_++; },
                                [this] { return ShuttingDown(); },
                                CompactionHooks{options_.merge_operator.get(), options_.compaction_filter.get(),
                                                options_.rate_limiter});

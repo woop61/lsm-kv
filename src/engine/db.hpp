@@ -152,6 +152,24 @@ struct WriteOptions {
     // fdatasync() the WAL before the write returns. Without it a write
     // survives a process crash but may be lost on an OS crash / power loss.
     bool sync = false;
+    // Skip the WAL: the write goes only to the memtable, so it is lost if
+    // the process crashes, or the DB is closed, before the memtable is
+    // flushed (closing doesn't flush; call Flush() first to keep it). Faster
+    // for bulk loads that can be redone from the source. Ignores `sync`.
+    // Atomicity and ordering are unchanged.
+    bool disable_wal = false;
+};
+
+// The options that may change while the DB is open (DB::SetOptions); same
+// meaning as the fields of Options with the same names.
+struct MutableOptions {
+    size_t write_buffer_size = 0;
+    size_t max_immutable_memtables = 0;
+    int level0_slowdown_writes_trigger = 0;
+    int level0_stop_writes_trigger = 0;
+    bool disable_auto_compactions = false;
+    int max_background_compactions = 0;
+    CompactionOptions compaction{};
 };
 
 struct ReadOptions {
@@ -426,7 +444,17 @@ public:
     // TransactionConflict). The transaction must not outlive the DB.
     [[nodiscard]] std::unique_ptr<Transaction> BeginTransaction(const WriteOptions& options = {});
 
-    // The options the DB was opened with (block cache and similar filled in).
+    // The current values of the options that can change at runtime, and
+    // changing them. SetOptions validates everything first (throwing
+    // std::invalid_argument and changing nothing on a bad value), then
+    // applies it: new limits apply to the next write, new compaction
+    // settings to the next compaction picked, and raising
+    // max_background_compactions starts more threads. Thread-safe.
+    [[nodiscard]] MutableOptions GetMutableOptions() const;
+    void SetOptions(const MutableOptions& options);
+
+    // The options the DB was opened with (block cache and similar filled
+    // in). The fields in MutableOptions show their values at Open().
     [[nodiscard]] const Options& GetOptions() const noexcept { return options_; }
 
     // Pins the current state: compaction keeps every version this snapshot
@@ -558,10 +586,11 @@ private:
 
     // A writer waiting in writers_ (lives on the writer's stack).
     struct PendingWrite {
-        PendingWrite(const WriteBatch* b, bool s, const std::function<void()>* v)
-            : batch(b), sync(s), validate(v) {}
+        PendingWrite(const WriteBatch* b, bool s, bool no_wal, const std::function<void()>* v)
+            : batch(b), sync(s && !no_wal), disable_wal(no_wal), validate(v) {}
         const WriteBatch* batch;
         bool sync;
+        bool disable_wal;
         // Run by the leader, with writer_mutex_ held, right before the batch
         // is logged; throwing fails this write only. A write with one never
         // rides in another writer's group (see CommitGroupLocked).
@@ -682,6 +711,15 @@ private:
     uint64_t log_number_{0};             // number of the current WAL
     SequenceNumber last_sequence_{0};
     uint64_t manifest_number_{0};
+
+    // Options changeable at runtime. mutable_mutex_ is a leaf lock (also
+    // serializes SetOptions).
+    mutable std::mutex mutable_mutex_;
+    MutableOptions mutable_;
+    [[nodiscard]] MutableOptions Mutable() const {
+        std::lock_guard lock(mutable_mutex_);
+        return mutable_;
+    }
 
     // Writer-only state (writer_mutex_).
     std::optional<WalWriter> wal_;
