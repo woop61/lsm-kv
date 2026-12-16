@@ -1,0 +1,116 @@
+#pragma once
+
+// Optimistic transactions.
+//
+//   auto txn = db->BeginTransaction();
+//   auto balance = txn->GetForUpdate({}, "alice");     // read, and watch it
+//   txn->Put("alice", Debit(balance));
+//   txn->Put("bob", Credit(txn->Get({}, "bob")));
+//   try {
+//       txn->Commit();                                 // all or nothing
+//   } catch (const TransactionConflict&) {
+//       // someone else wrote "alice" or "bob" meanwhile: retry
+//   }
+//
+// A transaction reads from a snapshot taken when it begins, with its own
+// uncommitted writes layered on top (Get, GetForUpdate, NewIterator). Its
+// writes are buffered in a WriteBatchWithIndex and reach the database only
+// at Commit(), as one atomic batch.
+//
+// Optimistic means nothing is locked while the transaction runs. Commit()
+// instead checks every key the transaction wrote, and every key it read
+// with GetForUpdate(): if any of them was written (or range-deleted) by
+// someone else after the transaction's snapshot, it throws
+// TransactionConflict and writes nothing. The check and the write happen
+// as one step (with the DB's writer lock held), so two transactions that
+// write the same key can't both commit. This gives snapshot isolation for
+// what a transaction writes, and serializability for what it reads with
+// GetForUpdate(); a plain Get() is not checked (use it for reads that don't
+// decide what to write).
+//
+// The snapshot keeps every version the transaction might have to compare
+// against: compaction can't drop them, so a conflict is always detected,
+// however long the transaction runs and wherever the competing write ended
+// up (memtable or any level). The flip side is the cost of any snapshot:
+// don't keep transactions open longer than needed.
+//
+// The commit check reads each tracked key's newest version, from the
+// memtables or the tables, while other writers wait; keep transactions
+// small (thousands of keys, not millions).
+//
+// A Transaction is used by one thread at a time and must not outlive its DB.
+
+#include "engine/db.hpp"
+#include "engine/write_batch_with_index.hpp"
+
+#include <memory>
+#include <optional>
+#include <set>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+
+// Commit() found a key the transaction depends on changed since its
+// snapshot. Nothing was written; the transaction can be retried from the
+// start (Commit() leaves it rolled back, with a fresh snapshot).
+class TransactionConflict : public std::runtime_error {
+public:
+    TransactionConflict(const std::string& what, std::string key)
+        : std::runtime_error(what), key_(std::move(key)) {}
+    [[nodiscard]] const std::string& key() const noexcept { return key_; }
+
+private:
+    std::string key_;
+};
+
+class Transaction {
+public:
+    Transaction(DB& db, const WriteOptions& options);
+
+    Transaction(const Transaction&) = delete;
+    Transaction& operator=(const Transaction&) = delete;
+
+    // Buffered writes, applied at Commit().
+    void Put(std::string_view key, std::string_view value);
+    void Delete(std::string_view key);
+    void Merge(std::string_view key, std::string_view operand);
+
+    // The key as this transaction sees it: its own writes over the
+    // snapshot (or over options.snapshot, if set).
+    [[nodiscard]] std::optional<std::string> Get(const ReadOptions& options, std::string_view key) const;
+
+    // Get(), and Commit() fails if someone else writes the key after the
+    // transaction's snapshot.
+    [[nodiscard]] std::optional<std::string> GetForUpdate(const ReadOptions& options, std::string_view key);
+
+    // An iterator over the snapshot with this transaction's writes applied
+    // (as of this call). Bounds work as for DB::NewIterator;
+    // prefix_same_as_start is not supported here.
+    [[nodiscard]] std::unique_ptr<WriteBatchWithIndex::Iterator> NewIterator(const ReadOptions& options) const;
+
+    // Checks for conflicts and writes everything atomically, then starts
+    // over (empty, fresh snapshot) so the object can be reused. Throws
+    // TransactionConflict (nothing written, also starts over), or what
+    // DB::Write throws.
+    void Commit();
+
+    // Discards the buffered writes and takes a fresh snapshot.
+    void Rollback();
+
+    // The sequence number the transaction reads at and checks against.
+    [[nodiscard]] SequenceNumber snapshot_sequence() const noexcept { return snapshot_->sequence(); }
+    [[nodiscard]] size_t NumWrites() const noexcept { return batch_.Count(); }
+    // Keys Commit() will check.
+    [[nodiscard]] const std::set<std::string, std::less<>>& TrackedKeys() const noexcept { return tracked_; }
+
+private:
+    ReadOptions WithSnapshot(const ReadOptions& options) const;
+    void Track(std::string_view key);
+    void Reset();
+
+    DB& db_;
+    WriteOptions write_options_;
+    std::shared_ptr<const Snapshot> snapshot_;
+    WriteBatchWithIndex batch_;
+    std::set<std::string, std::less<>> tracked_;
+};

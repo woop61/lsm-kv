@@ -1,0 +1,104 @@
+// kv_tool end to end: runs the binary and checks what it prints.
+
+#include <gtest/gtest.h>
+#include "engine/db.hpp"
+#include "support/temp_dir.hpp"
+
+#include <cstdlib>
+#include <fstream>
+#include <sstream>
+
+#ifndef _WIN32
+#include <sys/wait.h>
+#endif
+
+namespace fs = std::filesystem;
+
+namespace {
+
+class KvToolTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+#ifdef _WIN32
+        GTEST_SKIP() << "runs the tool through a POSIX shell";
+#endif
+    }
+
+    // Runs kv_tool with `args`; returns {exit code, stdout}.
+    std::pair<int, std::string> Run(const std::string& args) {
+        const fs::path out = tmp_.path() / "out.txt";
+        const std::string cmd = std::string("'") + KVSTORE_KV_TOOL_PATH + "' " + args + " > '" + out.string() +
+                                "' 2>/dev/null";
+        const int status = std::system(cmd.c_str());
+        std::ifstream in(out);
+        std::stringstream ss;
+        ss << in.rdbuf();
+#ifdef _WIN32
+        const int code = status;  // never reached: the test is skipped
+#else
+        const int code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+#endif
+        return {code, ss.str()};
+    }
+    std::string Db() const { return "'" + (tmp_.path() / "db").string() + "'"; }
+
+    ScopedTempDir tmp_;
+};
+
+}  // namespace
+
+TEST_F(KvToolTest, ReadWriteScanAndDumps) {
+    {
+        Options o;
+        auto db = DB::Open(o, tmp_.path() / "db");
+        for (int i = 0; i < 20; ++i) db->Put({}, "k" + std::to_string(10 + i), "v" + std::to_string(i));
+        db->Put({}, std::string("bin\x01", 4), "x");
+        db->Flush();
+        db->Put({}, "in-wal", "w");
+    }
+    // Copies of a table and the WAL as they are now (the tool's own opens
+    // flush and compact).
+    for (const auto& e : fs::directory_iterator(tmp_.path() / "db")) {
+        if (e.path().extension() == ".sst") fs::copy_file(e.path(), tmp_.path() / "copy.sst");
+        if (e.path().extension() == ".log") fs::copy_file(e.path(), tmp_.path() / "copy.log");
+    }
+    EXPECT_EQ(Run("get " + Db() + " k15"), std::make_pair(0, std::string("v5\n")));
+    EXPECT_EQ(Run("get " + Db() + " nope").first, 1);
+    EXPECT_EQ(Run("put " + Db() + " k15 new").first, 0);
+    EXPECT_EQ(Run("get " + Db() + " k15").second, "new\n");
+    EXPECT_EQ(Run("delete " + Db() + " k16").first, 0);
+    EXPECT_EQ(Run("scan " + Db() + " --from=k14 --to=k18").second, "k14 => v4\nk15 => new\nk17 => v7\n");
+    EXPECT_EQ(Run("scan " + Db() + " --limit=1").second, "bin\\x01 => x\n");
+    EXPECT_EQ(Run("scan " + Db() + " --limit=1 --reverse").second, "k29 => v19\n");
+    EXPECT_NE(Run("stats " + Db()).second.find("kvstore stats"), std::string::npos);
+    EXPECT_EQ(Run("verify " + Db()).first, 0);
+    EXPECT_EQ(Run("bogus " + Db()).first, 2);
+    EXPECT_EQ(Run("scan " + Db() + " --nope").first, 1);
+
+    const auto manifest = Run("manifest_dump " + Db());
+    EXPECT_EQ(manifest.first, 0);
+    EXPECT_NE(manifest.second.find("last_sequence"), std::string::npos);
+    EXPECT_NE(manifest.second.find(" #0"), std::string::npos);
+
+    const std::string sst = (tmp_.path() / "copy.sst").string();
+    const std::string wal = (tmp_.path() / "copy.log").string();
+    const auto dump = Run("sst_dump '" + sst + "' --verify --limit=2");
+    EXPECT_EQ(dump.first, 0);
+    EXPECT_NE(dump.second.find("verified"), std::string::npos);
+    EXPECT_NE(dump.second.find("@"), std::string::npos);
+    const auto wdump = Run("wal_dump '" + wal + "'");
+    EXPECT_EQ(wdump.first, 0);
+    EXPECT_NE(wdump.second.find(" PUT => "), std::string::npos);
+
+    EXPECT_EQ(Run("compact " + Db()).first, 0);
+    EXPECT_EQ(Run("approximate_size " + Db()).first, 0);
+    // Repair rebuilds the manifest; the data is all there after it.
+    for (const auto& e : fs::directory_iterator(tmp_.path() / "db")) {
+        if (e.path().filename().string().starts_with("MANIFEST")) fs::remove(e.path());
+    }
+    fs::remove(tmp_.path() / "db" / "CURRENT");
+    EXPECT_EQ(Run("repair " + Db()).first, 0);
+    EXPECT_EQ(Run("get " + Db() + " k15").second, "new\n");
+    EXPECT_EQ(Run("destroy " + Db()).first, 0);
+    EXPECT_FALSE(fs::exists(tmp_.path() / "db"));
+}

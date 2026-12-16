@@ -123,6 +123,23 @@ public:
         return GetResult{.found = true, .is_deleted = false, .value = std::string(it.value())};
     }
 
+    // Approximate offset in the file where `internal_key` is (or would be):
+    // the start of the data block that holds it, or the end of the data if
+    // it is past the last key. Reads only the index block (in memory).
+    [[nodiscard]] uint64_t ApproximateOffsetOf(std::string_view internal_key) const {
+        auto index = index_block_->NewIterator();
+        index.Seek(internal_key);
+        if (index.Valid()) {
+            std::string_view handle_input = index.value();
+            return BlockHandle::DecodeFrom(handle_input).offset;
+        }
+        index.SeekToLast();
+        if (!index.Valid()) return 0;
+        std::string_view handle_input = index.value();
+        const BlockHandle last = BlockHandle::DecodeFrom(handle_input);
+        return last.offset + last.size;
+    }
+
     // Reads every data block with its checksum verified (whatever
     // Options::verify_checksums says), bypassing the block cache, and checks
     // that every entry is a valid internal key in strictly increasing order.

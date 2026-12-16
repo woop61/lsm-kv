@@ -132,6 +132,34 @@ public:
         }
     }
 
+    // Sequence number of the newest entry in the tables that affects `key`:
+    // a point version or a range tombstone covering it (0 if none). Stops at
+    // the first table with a point version of the key, since everything
+    // older lives in older tables. Used to detect write conflicts.
+    [[nodiscard]] SequenceNumber NewestSequence(std::string_view key, bool fill_cache = true) const {
+        SequenceNumber newest = 0;
+        auto probe = [&](const FileMeta& f) {
+            const std::shared_ptr<const sstable::Table> table = f.table();
+            if (const auto& tombstones = table->RangeTombstones()) {
+                newest = std::max(newest, tombstones->MaxCoveringSeq(key, kMaxSequenceNumber));
+            }
+            return table->ForEachVersion(key, kMaxSequenceNumber, fill_cache,
+                                         [&](ValueType, SequenceNumber seq, std::string_view) {
+                                             newest = std::max(newest, seq);
+                                             return true;
+                                         });
+        };
+        for (const FileRef& f : levels[0]) {
+            if (key < f->smallest_user_key() || f->EndsBefore(key)) continue;
+            if (probe(*f)) return newest;
+        }
+        for (int level = 1; level < kNumLevels; ++level) {
+            const FileRef* f = FindFile(level, key);
+            if (f != nullptr && probe(**f)) return newest;
+        }
+        return newest;
+    }
+
     // Point lookup in the tables alone: nullopt = no entry for the key at or
     // below the snapshot; otherwise the value (nullopt inside = deleted).
     using LookupResult = std::optional<std::optional<std::string>>;

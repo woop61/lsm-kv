@@ -121,3 +121,63 @@ done in milliseconds. `BackupEngine::CreateNewBackup` then copies only the table
 that aren't in `shared/` yet. A second backup after a small change copies the
 new tables plus the WALs, as `BackupsAreIncrementalAndIndependent` in
 [`tests/test_checkpoint.cpp`](../tests/test_checkpoint.cpp) checks.
+
+## Parallel background work
+
+Same setup, 1,000,000 random writes into a fresh database (`fillrandom`), then
+1,000,000 more over the same keys (`overwrite`, which compacts much more).
+"Before" is the previous release (`main` at PR 10), which flushed and compacted
+on one background thread: a flush that came due during a long compaction had
+to wait for it, and once two memtables were waiting, writers stopped. Two runs
+each:
+
+| Build | `fillrandom` ops/s | `overwrite` ops/s | Write stops | Time stalled (fill + overwrite) |
+|---|---:|---:|---:|---:|
+| before (one thread) | 210,500 / 228,400 | 153,100 / 180,800 | 63 / 49 | 8.6 s / 7.1 s |
+| `max_background_compactions=1` | 248,500 / 272,100 | 187,300 / 189,100 | 0 / 0 | 4.9 s / 4.6 s |
+| `max_background_compactions=2` (default) | 262,100 / 267,100 | 223,500 / 222,700 | 0 / 0 | 4.0 s / 4.5 s |
+
+```sh
+./build-release/db_bench --num=1000000 --benchmarks=fillrandom,overwrite --max_background_compactions=2
+```
+
+- **Stops are gone.** With a thread of its own, a flush starts as soon as a
+  memtable is full, so writers never wait for a memtable slot. What is left
+  is the 1 ms-per-write slowdown when level 0 reaches 8 tables, which works
+  as designed: it paces writers to what compaction can absorb.
+- **Two compactions beat one for heavy overwrites** (+18%): while L0 -> L1
+  runs, an L1 -> L2 compaction on another key range can run beside it, so
+  level 0 drains faster. For a fill into an empty key range the gain is
+  small, because most compactions touch level 0, and only one L0 compaction
+  can run at a time.
+- Write amplification is unchanged (the bytes compactions wrote differ by a
+  few percent between runs, in both directions).
+
+## Bulk loading and transactions
+
+| Benchmark | µs/op | ops/s | Notes |
+|---|---:|---:|---|
+| `fillseq` | 1.88 | 531,300 | 1M sequential `Put`s, 14 compactions, 65 MB written |
+| `ingest` | 1.47 | 680,100 | the same 1M keys through `SstFileWriter` (16 files) + one `IngestExternalFiles` |
+| `txnrandom`, 1 thread | 25.7 | 38,900 | per transaction: 2 `GetForUpdate`, 2 `Put`, `Commit` |
+| `txnrandom`, 4 threads | 29.1 | 34,400 total | 1 conflict in 250,000 commits over 1M keys |
+| `txnrandom`, 4 threads, 100K keys | 26.7 | 37,400 total | 4 conflicts |
+
+```sh
+./build-release/db_bench --num=1000000 --benchmarks=fillseq,ingest,readrandom
+./build-release/db_bench --num=1000000 --benchmarks=fillrandom,txnrandom --threads=4
+```
+
+`ingest` includes writing the files with `SstFileWriter`. It writes each byte
+twice (the file, then its copy with the sequence number stamped in) and runs
+no compaction afterwards: the files go straight to the bottom level. `fillseq`
+writes each byte to the WAL, then a table, and then rewrites it in compactions
+(65 MB for 1M entries of 110 bytes).
+
+A transaction costs about 6x a plain `Put` here, because its two
+`GetForUpdate`s are random reads (this database is 7x the block cache) and the
+commit check looks up both keys again. The check runs while the writer lock is
+held, so transactions serialize at commit; that is also why 4 threads don't
+add throughput. Keep commits small. Conflicts are rare unless threads really
+do update the same keys: the counter test in `db_stress` (8 hot keys, 8
+threads) sees about 1 conflict per 100 increments.
