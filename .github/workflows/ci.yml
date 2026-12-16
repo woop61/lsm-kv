@@ -27,11 +27,12 @@ jobs:
       - name: Test
         run: ctest --test-dir build --output-on-failure -j"$(nproc)"
       - name: Two stress runs at once under TSan
-        # Races in background work tend to show only under load.
+        # Races in background work tend to show only under load. One run
+        # uses three column families (the default), one only the default.
         if: matrix.sanitizer == 'TSAN'
         run: |
           ./build/db_stress --seconds=60 --threads=8 --keys=5000 --write_buffer_size=16384 --seed=1 & a=$!
-          ./build/db_stress --seconds=60 --threads=8 --keys=5000 --write_buffer_size=16384 --seed=2 & b=$!
+          ./build/db_stress --seconds=60 --threads=8 --keys=5000 --write_buffer_size=16384 --seed=2 --column_families=1 & b=$!
           wait $a && wait $b
 
   release:
@@ -54,6 +55,7 @@ jobs:
         run: |
           ./build/db_bench --num=300000
           ./build/db_bench --num=300000 --benchmarks=ingest,readrandom,txnrandom --threads=4
+          ./build/db_bench --num=300000 --benchmarks=fillrandom,overwrite,readrandom --compaction_style=universal --level0_file_num_compaction_trigger=8
 
   macos:
     # Apple clang + libc++, with ASan/UBSan: fsync instead of fdatasync,

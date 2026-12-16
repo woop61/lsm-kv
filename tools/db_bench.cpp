@@ -5,6 +5,14 @@
 //            [--cache_size=8388608] [--write_buffer_size=4194304] [--threads=1] [--sync=false]
 //            [--db=DIR] [--use_existing_db=false] [--batch_size=32] [--prefix_len=0]
 //            [--prefix_bloom=true] [--compaction_rate=0] [--max_background_compactions=2]
+//            [--compaction_style=level|universal] [--level0_file_num_compaction_trigger=4]
+//            [--column_families=1]
+//
+// --column_families=N spreads the keys over N column families (key k lives
+// in family k % N) for the fill, overwrite and random-read benchmarks; the
+// others use the default family. Fill reports include the write
+// amplification of compaction (bytes compactions wrote / bytes the user
+// wrote).
 //
 // More benchmarks (not in the default list):
 //   multireadrandom      MultiGet of --batch_size random keys per call
@@ -69,6 +77,9 @@ struct Config {
     bool prefix_bloom = true;       // false: same prefix seeks, no extractor (baseline)
     uint64_t compaction_rate = 0;   // bytes/s; 0 = no limiter
     int max_background_compactions = 2;
+    CompactionStyle compaction_style = CompactionStyle::kLevel;
+    int level0_trigger = 4;
+    int column_families = 1;
 };
 
 std::string Key(uint64_t k) {
@@ -176,13 +187,26 @@ private:
         o.table_options.compression = c_.compression;
         o.merge_operator = std::make_shared<UInt64AddOperator>();
         o.max_background_compactions = c_.max_background_compactions;
+        o.compaction.style = c_.compaction_style;
+        o.compaction.level0_file_num_compaction_trigger = c_.level0_trigger;
+        o.create_missing_column_families = true;
         if (c_.prefix_len > 0 && c_.prefix_bloom) o.prefix_extractor = sstable::NewFixedPrefixExtractor(c_.prefix_len);
         if (c_.compaction_rate > 0) {
             limiter_ = std::make_shared<sstable::RateLimiter>(c_.compaction_rate);
             o.rate_limiter = limiter_;
         }
-        db_ = DB::Open(o, c_.db);
+        std::vector<ColumnFamilyDescriptor> descriptors;
+        for (int i = 0; i < c_.column_families; ++i) {
+            descriptors.push_back({i == 0 ? std::string(kDefaultColumnFamilyName) : "cf" + std::to_string(i),
+                                   o.DefaultColumnFamilyOptions()});
+        }
+        db_ = DB::Open(o, c_.db, descriptors);
+        cfs_.clear();
+        for (const auto& d : descriptors) cfs_.push_back(db_->GetColumnFamily(d.name));
+        user_bytes_ = 0;
     }
+
+    ColumnFamilyHandle* CfOf(uint64_t k) const { return cfs_[k % cfs_.size()]; }
 
     Result Ingest() {
         ValueGenerator gen(c_.value_size);
@@ -250,10 +274,11 @@ private:
             const uint64_t k = random ? rng() % c_.num : i;
             const std::string key = Key(k);
             const auto value = gen.Next();
-            db_->Put(wo, key, value);
+            db_->Put(wo, CfOf(k), key, value);
             r.bytes += key.size() + value.size();
         }
         r.ops = n;
+        user_bytes_ += r.bytes;
         return r;
     }
 
@@ -279,8 +304,9 @@ private:
         Result r;
         const uint64_t n = (c_.reads ? c_.reads : c_.num) / static_cast<uint64_t>(c_.threads);
         for (uint64_t i = 0; i < n; ++i) {
-            const std::string key = Key(rng() % c_.num);
-            if (auto v = db_->Get({}, key)) {
+            const uint64_t k = rng() % c_.num;
+            const std::string key = Key(k);
+            if (auto v = db_->Get({}, CfOf(k), key)) {
                 ++r.found;
                 r.bytes += key.size() + v->size();
             }
@@ -388,8 +414,9 @@ private:
         std::vector<double> latencies;
         while (!done) {
             const auto t0 = std::chrono::steady_clock::now();
-            const std::string key = Key(rng() % c_.num);
-            if (auto v = db_->Get({}, key)) {
+            const uint64_t k = rng() % c_.num;
+            const std::string key = Key(k);
+            if (auto v = db_->Get({}, CfOf(k), key)) {
                 ++r.found;
                 r.bytes += key.size() + v->size();
             }
@@ -436,10 +463,19 @@ private:
             const double bg = std::chrono::duration<double>(std::chrono::steady_clock::now() - bg_start).count();
             const auto ss = db_->GetWriteStallStats();
             const auto cs = db_->GetCompactionStats();
-            extra << "\n    levels [" << db_->LevelSummary() << "], background catch-up " << static_cast<int>(bg * 1000)
+            std::string levels;
+            for (ColumnFamilyHandle* cf : cfs_) levels += (levels.empty() ? "" : " | ") + db_->LevelSummary(cf);
+            extra << "\n    levels [" << levels << "], background catch-up " << static_cast<int>(bg * 1000)
                   << " ms, stalls: " << ss.slowdowns << " slowdowns " << ss.stops << " stops "
                   << ss.stall_micros / 1000 << " ms, compactions " << cs.compactions << " ("
-                  << cs.bytes_written / (1024 * 1024) << " MB written)";
+                  << cs.bytes_written / (1024 * 1024) << " MB written";
+            if (user_bytes_ > 0) {
+                char amp[32];
+                std::snprintf(amp, sizeof(amp), "%.2f", static_cast<double>(cs.bytes_written) /
+                                                                static_cast<double>(user_bytes_));
+                extra << ", write amp " << amp;
+            }
+            extra << ")";
             uint64_t sst_bytes = 0;
             for (const auto& e : fs::directory_iterator(c_.db)) {
                 if (e.path().extension() == ".sst") sst_bytes += e.file_size();
@@ -469,6 +505,10 @@ private:
         std::printf("Compression: %s\n", sstable::CompressionName(c_.compression));
         std::printf("Block cache: %zu KB, write buffer %zu KB, threads %d, sync %s\n", c_.cache_size / 1024,
                     c_.write_buffer_size / 1024, c_.threads, c_.sync ? "true" : "false");
+        std::printf("Compaction:  %s, trigger %d", c_.compaction_style == CompactionStyle::kUniversal ? "universal" : "leveled",
+                    c_.level0_trigger);
+        if (c_.column_families > 1) std::printf(", %d column families", c_.column_families);
+        std::printf("\n");
 #ifndef NDEBUG
         std::printf("WARNING:     assertions are enabled; build with -DCMAKE_BUILD_TYPE=Release for real numbers\n");
 #endif
@@ -477,7 +517,7 @@ private:
                         c_.prefix_bloom ? "prefix extractor + prefix bloom filters" : "no extractor, checked by hand");
         }
         if (c_.compaction_rate > 0) {
-            std::printf("Compaction:  rate limited to %llu KB/s\n",
+            std::printf("Rate limit:  compaction at %llu KB/s\n",
                         static_cast<unsigned long long>(c_.compaction_rate / 1024));
         }
         std::printf("------------------------------------------------\n");
@@ -487,6 +527,8 @@ private:
     std::unique_ptr<DB> db_;
     std::atomic<uint64_t> conflicts_{0};
     std::shared_ptr<sstable::RateLimiter> limiter_;
+    std::vector<ColumnFamilyHandle*> cfs_;
+    uint64_t user_bytes_ = 0;  // written by fill benchmarks since Open (for write amplification)
 
 public:
     bool temp_dir_ = false;
@@ -517,6 +559,8 @@ int main(int argc, char** argv) {
                     "         [--write_buffer_size=4194304] [--threads=1] [--sync=false]\n"
                     "         [--db=DIR] [--use_existing_db=false] [--batch_size=32] [--prefix_len=0]\n"
                     "         [--prefix_bloom=true] [--compaction_rate=0] [--max_background_compactions=2]\n"
+                    "         [--compaction_style=level|universal] [--level0_file_num_compaction_trigger=4]\n"
+                    "         [--column_families=1]\n"
                     "Other benchmark names: multireadrandom, prefixscan, prefixmiss, mergerandom,\n"
                     "readwhilecompacting, compact, ingest, txnrandom (see the top of tools/db_bench.cpp).\n");
             return 0;
@@ -541,6 +585,15 @@ int main(int argc, char** argv) {
         c.prefix_bloom = flags.Bool("prefix_bloom", true);
         c.compaction_rate = static_cast<uint64_t>(flags.Int("compaction_rate", 0));
         c.max_background_compactions = static_cast<int>(flags.Int("max_background_compactions", 2));
+        const std::string style = flags.Str("compaction_style", "level");
+        if (style == "universal") {
+            c.compaction_style = CompactionStyle::kUniversal;
+        } else if (style != "level") {
+            throw std::invalid_argument("unknown --compaction_style " + style);
+        }
+        c.level0_trigger = static_cast<int>(flags.Int("level0_file_num_compaction_trigger", 4));
+        c.column_families = static_cast<int>(flags.Int("column_families", 1));
+        if (c.column_families < 1) throw std::invalid_argument("--column_families must be >= 1");
         if (c.batch_size == 0) throw std::invalid_argument("--batch_size must be positive");
         std::string db = flags.Str("db", "");
         flags.CheckAllUsed();

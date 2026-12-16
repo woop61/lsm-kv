@@ -152,6 +152,18 @@ TEST(CrashTest, SigkillAtRandomPointsLosesNoAcknowledgedWrite) {
             const bool known = (m != model.end() && m->second) || key == in_flight.key;
             ASSERT_TRUE(known) << "round " << round << ": unexpected key " << key;
         }
+        // The "mirror" column family got every op in the same batch: it
+        // matches the default one exactly, the in-flight op included.
+        if (ColumnFamilyHandle* mirror = db->GetColumnFamily("mirror")) {
+            std::map<std::string, std::string> main_kv;
+            std::map<std::string, std::string> mirror_kv;
+            for (it->SeekToFirst(); it->Valid(); it->Next()) main_kv.emplace(it->key(), it->value());
+            auto mit = db->NewIterator({}, mirror);
+            for (mit->SeekToFirst(); mit->Valid(); mit->Next()) mirror_kv.emplace(mit->key(), mit->value());
+            ASSERT_EQ(main_kv, mirror_kv) << "round " << round;
+        } else {
+            ASSERT_EQ(round, 0) << "mirror column family missing";  // only before the writer first ran Open
+        }
     }
     // Make sure the test did real work: thousands of acknowledged writes.
     EXPECT_GT(total_acked, 2000u);

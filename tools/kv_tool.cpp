@@ -13,6 +13,12 @@
 //   kv_tool wal_dump FILE [--limit=N]    the entries a WAL holds
 //   kv_tool repair DIR                   rebuild a lost or damaged manifest (DB::Repair)
 //   kv_tool destroy DIR                  delete the database (DB::Destroy)
+//   kv_tool list_column_families DIR
+//   kv_tool create_column_family DIR NAME
+//   kv_tool drop_column_family DIR NAME
+//
+// get, put, delete, scan, stats, approximate_size and compact work on the
+// default column family, or on the one named by --cf=NAME.
 //
 // Keys and values are printed as text, with bytes outside printable ASCII
 // escaped as \xNN (--hex prints everything as hex). Commands that open the
@@ -27,6 +33,7 @@
 
 #include <cstdio>
 #include <iostream>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -80,7 +87,8 @@ void Usage() {
             "  approximate_size DIR [--from=K] [--to=K]\n"
             "  manifest_dump DIR | sst_dump FILE [--limit=N] [--verify] | wal_dump FILE [--limit=N]\n"
             "  repair DIR | destroy DIR\n"
-            "  common: --hex (print keys and values in hex)\n",
+            "  list_column_families DIR | create_column_family DIR NAME | drop_column_family DIR NAME\n"
+            "  common: --hex (print keys and values in hex), --cf=NAME (column family)\n",
             stderr);
 }
 
@@ -112,26 +120,29 @@ int Run(const std::vector<std::string>& args, Flags& flags) {
                                                                                         : std::nullopt;
         const int64_t limit = cmd == "scan" ? flags.Int("limit", -1) : -1;
         const bool reverse = cmd == "scan" && flags.Bool("reverse", false);
+        const std::string cf_name = flags.Str("cf", std::string(kDefaultColumnFamilyName));
         flags.CheckAllUsed();
         need(cmd == "put" ? 3 : (cmd == "get" || cmd == "delete") ? 2 : 1);
-        auto db = DB::Open(ToolOptions(), args[1]);
+        auto db = DB::Open(ToolOptions(), args[1]);  // opens every column family
+        ColumnFamilyHandle* cf = db->GetColumnFamily(cf_name);
+        if (cf == nullptr) throw std::invalid_argument("no column family '" + cf_name + "'");
         if (cmd == "get") {
-            const auto v = db->Get({}, args[2]);
+            const auto v = db->Get({}, cf, args[2]);
             if (!v) {
                 std::fprintf(stderr, "not found\n");
                 return 1;
             }
             std::printf("%s\n", Printable(*v, SIZE_MAX).c_str());
         } else if (cmd == "put") {
-            db->Put(WriteOptions{.sync = true}, args[2], args[3]);
+            db->Put(WriteOptions{.sync = true}, cf, args[2], args[3]);
         } else if (cmd == "delete") {
-            db->Delete(WriteOptions{.sync = true}, args[2]);
+            db->Delete(WriteOptions{.sync = true}, cf, args[2]);
         } else if (cmd == "scan") {
             ReadOptions ro;
             ro.lower_bound = from;
             ro.upper_bound = to;
             ro.fill_cache = false;
-            auto it = db->NewIterator(ro);
+            auto it = db->NewIterator(ro, cf);
             int64_t n = 0;
             for (reverse ? it->SeekToLast() : it->SeekToFirst(); it->Valid() && (limit < 0 || n < limit);
                  reverse ? it->Prev() : it->Next(), ++n) {
@@ -139,15 +150,16 @@ int Run(const std::vector<std::string>& args, Flags& flags) {
             }
             std::fprintf(stderr, "%lld keys\n", static_cast<long long>(n));
         } else if (cmd == "stats") {
-            std::printf("%s\n%s", db->GetProperty("kv.stats")->c_str(), db->GetProperty("kv.sstables")->c_str());
+            std::printf("%s\n%s", db->GetProperty(cf, "kv.stats")->c_str(),
+                        db->GetProperty(cf, "kv.sstables")->c_str());
         } else if (cmd == "verify") {
             db->VerifyChecksums();
             std::printf("OK: %zu tables verified\n", db->NumTableFiles());
         } else if (cmd == "compact") {
-            db->CompactRange(from, to);
-            std::printf("%s", db->GetProperty("kv.levels")->c_str());
+            db->CompactRange(cf, from, to);
+            std::printf("%s", db->GetProperty(cf, "kv.levels")->c_str());
         } else {
-            const auto sizes = db->GetApproximateSizes({{from, to}});
+            const auto sizes = db->GetApproximateSizes(cf, {{from, to}});
             std::printf("%llu\n", static_cast<unsigned long long>(sizes[0]));
         }
         return 0;
@@ -164,9 +176,17 @@ int Run(const std::vector<std::string>& args, Flags& flags) {
                     static_cast<unsigned long long>(r.state.log_number),
                     static_cast<unsigned long long>(r.state.next_file_number),
                     static_cast<unsigned long long>(r.state.last_sequence));
+        std::map<uint32_t, std::string> names{{kDefaultColumnFamilyId, std::string(kDefaultColumnFamilyName)}};
+        for (const auto& [id, cf] : r.state.column_families) names[id] = cf.name;
+        for (const auto& [id, name] : names) {
+            std::printf("column family #%u '%s': log number %llu\n", id, name.c_str(),
+                        static_cast<unsigned long long>(r.state.LogNumberOf(id)));
+        }
+        for (const auto& [id, name] : names) {
         for (int level = 0; level < VersionEdit::kNumLevels; ++level) {
             for (const auto& [number, f] : r.state.files) {
-                if (f.level != level) continue;
+                if (f.level != level || f.column_family != id) continue;
+                if (names.size() > 1) std::printf("[%s] ", name.c_str());
                 std::printf("L%d #%06llu %10llu bytes %8llu entries  max_seq %llu  ['%s' .. '%s']%s\n", level,
                             static_cast<unsigned long long>(number), static_cast<unsigned long long>(f.file_size),
                             static_cast<unsigned long long>(f.num_entries),
@@ -174,6 +194,7 @@ int Run(const std::vector<std::string>& args, Flags& flags) {
                             Printable(f.smallest.user_key(), 40).c_str(), Printable(f.largest.user_key(), 40).c_str(),
                             f.num_range_deletions ? " +range deletes" : "");
             }
+        }
         }
         return 0;
     }
@@ -212,19 +233,46 @@ int Run(const std::vector<std::string>& args, Flags& flags) {
         const int64_t limit = flags.Int("limit", -1);
         flags.CheckAllUsed();
         need(1);
-        MemTable mem;
+        // Entries in WAL order, each with its column family (a WAL is shared).
         WalRecoveryOptions ro;
         ro.mode = WalRecoveryMode::kPointInTime;
         ro.truncate_invalid_tail = false;  // read only
-        const WalRecoveryResult r = RecoverMemTable(args[1], mem, ro);
+        int64_t n = 0;
+        const WalRecoveryResult r = RecoverWal(
+                args[1],
+                [&](const WalRecord& rec) {
+                    if (limit >= 0 && n >= limit) return;
+                    ++n;
+                    std::printf("%s @%llu %s => %s", Printable(rec.key).c_str(),
+                                static_cast<unsigned long long>(rec.sequence), TypeName(rec.type),
+                                Printable(rec.value).c_str());
+                    if (rec.column_family != kDefaultColumnFamilyId) std::printf("  (column family #%u)", rec.column_family);
+                    std::printf("\n");
+                },
+                ro);
         std::printf("%llu records, max sequence %llu%s\n", static_cast<unsigned long long>(r.records_applied),
                     static_cast<unsigned long long>(r.max_sequence),
                     r.stop_status == WalReadStatus::kEof ? "" : (", stopped early: " + r.error).c_str());
-        int64_t n = 0;
-        for (auto it = mem.begin(); it != mem.end() && (limit < 0 || n < limit); ++it, ++n) {
-            std::printf("%s @%llu %s => %s\n", Printable(it.key().user_key()).c_str(),
-                        static_cast<unsigned long long>(it.key().sequence_number()), TypeName(it.key().type()),
-                        Printable(it.value()).c_str());
+        return 0;
+    }
+    if (cmd == "list_column_families") {
+        flags.CheckAllUsed();
+        need(1);
+        for (const std::string& name : DB::ListColumnFamilies(args[1])) std::printf("%s\n", name.c_str());
+        return 0;
+    }
+    if (cmd == "create_column_family" || cmd == "drop_column_family") {
+        flags.CheckAllUsed();
+        need(2);
+        auto db = DB::Open(ToolOptions(), args[1]);
+        if (cmd == "create_column_family") {
+            ColumnFamilyHandle* h = db->CreateColumnFamily(args[2], {});
+            std::printf("created column family '%s' (#%u)\n", h->name().c_str(), h->id());
+        } else {
+            ColumnFamilyHandle* h = db->GetColumnFamily(args[2]);
+            if (h == nullptr) throw std::invalid_argument("no column family '" + args[2] + "'");
+            db->DropColumnFamily(h);
+            std::printf("dropped column family '%s'\n", args[2].c_str());
         }
         return 0;
     }
