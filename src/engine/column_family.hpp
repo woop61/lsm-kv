@@ -59,13 +59,20 @@ enum class CompactionStyle {
 //   1. Space: if the runs other than the oldest add up to at least
 //      max_size_amplification_percent of the oldest, everything is merged
 //      into the last level.
-//   2. Size ratio: starting with the newest run, the next run joins while
-//      it is at most (100 + size_ratio)% of everything picked so far; at
-//      least min_merge_width and at most max_merge_width runs are merged.
-//   3. Run count: otherwise the newest runs are merged until fewer than
-//      level0_file_num_compaction_trigger remain.
+//   2. Size ratio: the newest window of runs where each next (older) run is
+//      at most (100 + size_ratio)% of the window so far, with at least
+//      min_merge_width and at most max_merge_width runs, is merged.
+//   3. Run count: otherwise the adjacent runs with the fewest bytes are
+//      merged, as many as it takes for fewer than
+//      level0_file_num_compaction_trigger runs to remain.
 // The output goes to the level right above the next older run (or level 0
-// if that run is an L0 table, or the last level if every run is merged).
+// if that run is an L0 table, or the last level if the oldest run is
+// merged); it is never above the oldest input run.
+//
+// The trigger bounds read amplification, and it must leave room: the newest
+// run absorbs one flush at a time once every slot holds a much bigger run,
+// so with a data set hundreds of times the write buffer a trigger of 8 or
+// more writes far less than 4 (see docs/BENCHMARKS.md).
 struct UniversalCompactionOptions {
     int size_ratio = 1;
     int min_merge_width = 2;

@@ -298,31 +298,34 @@ inline std::vector<SortedRun> SortedRuns(const Version& version) {
     return runs;
 }
 
-// Builds the compaction of the newest `n` runs (see UniversalCompactionOptions
-// for where the output goes).
-inline Compaction SetupUniversalCompaction(const std::vector<SortedRun>& runs, size_t n) {
+// Builds the compaction of runs [start, start + n) (see
+// UniversalCompactionOptions for where the output goes). Runs are
+// contiguous in age, so the output stays older than every run before
+// `start` and newer than every run after the window.
+inline Compaction SetupUniversalCompaction(const std::vector<SortedRun>& runs, size_t start, size_t n) {
     Compaction c;
     c.universal = true;
-    c.level = runs.front().level;
-    for (size_t i = 0; i < n; ++i) {
+    c.level = runs[start].level;
+    for (size_t i = start; i < start + n; ++i) {
         c.inputs[0].insert(c.inputs[0].end(), runs[i].files.begin(), runs[i].files.end());
     }
-    if (n == runs.size()) {
+    if (start + n == runs.size()) {
         c.output_level = kNumLevels - 1;
     } else {
         // Right above the next older run: every level in between is empty
         // (each non-empty level is a run), and the output, being newer than
-        // that run, must be read before it.
-        const int next = runs[n].level;
-        c.output_level = std::max({next == 0 ? 0 : next - 1, runs[n - 1].level});
+        // that run, must be read before it. Never above the oldest input.
+        const int next = runs[start + n].level;
+        c.output_level = std::max({next == 0 ? 0 : next - 1, runs[start + n - 1].level});
     }
     return c;
 }
 
 // Universal-style pick (see UniversalCompactionOptions). One universal
-// compaction runs at a time per column family: it takes a prefix of the
-// runs, and a second one would have to take the same prefix. nullopt if
-// none is needed or one is already running (`busy` not empty).
+// compaction runs at a time per column family: windows of runs may share
+// an output level, and the picker would have to track which runs are being
+// merged. nullopt if none is needed or one is already running (`busy` not
+// empty).
 inline std::optional<Compaction> PickUniversalCompaction(const Version& version, const CompactionOptions& options,
                                                          const CompactionsInProgress* busy = nullptr) {
     if (busy != nullptr && !busy->empty()) return std::nullopt;
@@ -337,23 +340,39 @@ inline std::optional<Compaction> PickUniversalCompaction(const Version& version,
     const uint64_t oldest = std::max<uint64_t>(runs.back().bytes, 1);
     if (static_cast<double>(newer) * 100.0 >=
         static_cast<double>(oldest) * static_cast<double>(u.max_size_amplification_percent)) {
-        return SetupUniversalCompaction(runs, runs.size());
+        return SetupUniversalCompaction(runs, 0, runs.size());
     }
-    // 2. Size ratio.
+    // 2. Size ratio: the newest window of similarly sized runs.
     const size_t max_width = static_cast<size_t>(std::max(2, u.max_merge_width));
     const size_t min_width = static_cast<size_t>(std::max(2, u.min_merge_width));
-    uint64_t picked = runs[0].bytes;
-    size_t n = 1;
-    while (n < runs.size() && n < max_width &&
-           static_cast<double>(runs[n].bytes) * 100.0 <=
-                   static_cast<double>(picked) * static_cast<double>(100 + u.size_ratio)) {
-        picked += runs[n].bytes;
-        ++n;
+    for (size_t start = 0; start + min_width <= runs.size(); ++start) {
+        uint64_t picked = runs[start].bytes;
+        size_t n = 1;
+        while (start + n < runs.size() && n < max_width &&
+               static_cast<double>(runs[start + n].bytes) * 100.0 <=
+                       static_cast<double>(picked) * static_cast<double>(100 + u.size_ratio)) {
+            picked += runs[start + n].bytes;
+            ++n;
+        }
+        if (n >= min_width) return SetupUniversalCompaction(runs, start, n);
     }
-    if (n >= min_width) return SetupUniversalCompaction(runs, n);
-    // 3. Run count: merge the newest runs until fewer than `trigger` remain.
-    n = std::min(runs.size(), std::max<size_t>(2, runs.size() - trigger + 2));
-    return SetupUniversalCompaction(runs, n);
+    // 3. Run count: past the trigger, merge enough adjacent runs to get back
+    // to `trigger`, choosing the window with the fewest bytes. At exactly
+    // `trigger` runs nothing is forced: merging every fresh flush into the
+    // next run would rewrite that run once per flush.
+    if (runs.size() <= trigger) return std::nullopt;
+    const size_t width = std::max<size_t>(2, runs.size() - trigger + 1);
+    size_t best = 0;
+    uint64_t best_bytes = UINT64_MAX;
+    for (size_t start = 0; start + width <= runs.size(); ++start) {
+        uint64_t bytes = 0;
+        for (size_t i = start; i < start + width; ++i) bytes += runs[i].bytes;
+        if (bytes < best_bytes) {
+            best_bytes = bytes;
+            best = start;
+        }
+    }
+    return SetupUniversalCompaction(runs, best, width);
 }
 
 // Every sorted run of a universal-style version merged into the last level
@@ -363,7 +382,7 @@ inline std::optional<Compaction> UniversalFullCompaction(const Version& version)
     const std::vector<SortedRun> runs = SortedRuns(version);
     if (runs.empty()) return std::nullopt;
     if (runs.size() == 1 && runs[0].level == kNumLevels - 1) return std::nullopt;
-    return SetupUniversalCompaction(runs, runs.size());
+    return SetupUniversalCompaction(runs, 0, runs.size());
 }
 
 // Decides, for each entry of a merged compaction input, whether any reader

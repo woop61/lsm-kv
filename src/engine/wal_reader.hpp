@@ -190,6 +190,7 @@ private:
             return false;  // must consume the payload exactly
         }
 
+        record.column_family = 0;  // plain records are always the default column family
         record.type = static_cast<ValueType>(raw_type);
         record.sequence = seq;
         record.key.assign(key_ptr, key_len);
