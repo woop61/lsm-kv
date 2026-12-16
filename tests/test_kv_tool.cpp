@@ -102,3 +102,41 @@ TEST_F(KvToolTest, ReadWriteScanAndDumps) {
     EXPECT_EQ(Run("destroy " + Db()).first, 0);
     EXPECT_FALSE(fs::exists(tmp_.path() / "db"));
 }
+
+TEST_F(KvToolTest, ColumnFamilies) {
+    {
+        Options o;
+        auto db = DB::Open(o, tmp_.path() / "db");
+        ColumnFamilyHandle* users = db->CreateColumnFamily("users", {});
+        db->Put({}, users, "alice", "1");
+        db->Put({}, "alice", "default");
+    }
+    EXPECT_EQ(Run("list_column_families " + Db()).second, "default\nusers\n");
+    EXPECT_EQ(Run("get " + Db() + " alice --cf=users").second, "1\n");
+    EXPECT_EQ(Run("get " + Db() + " alice").second, "default\n");
+    EXPECT_EQ(Run("get " + Db() + " alice --cf=nope").first, 1);
+    EXPECT_EQ(Run("create_column_family " + Db() + " logs").first, 0);
+    EXPECT_EQ(Run("put " + Db() + " l1 x --cf=logs").first, 0);
+    EXPECT_EQ(Run("scan " + Db() + " --cf=logs").second, "l1 => x\n");
+    const auto manifest = Run("manifest_dump " + Db());
+    EXPECT_NE(manifest.second.find("'users'"), std::string::npos);
+    EXPECT_NE(manifest.second.find("[logs] L"), std::string::npos) << manifest.second;
+    EXPECT_EQ(Run("drop_column_family " + Db() + " users").first, 0);
+    EXPECT_EQ(Run("list_column_families " + Db()).second, "default\nlogs\n");
+
+    {
+        Options o;
+        auto db = DB::Open(o, tmp_.path() / "db");
+        db->Put({}, db->GetColumnFamily("logs"), "l2", "y");
+    }
+    for (const auto& e : fs::directory_iterator(tmp_.path() / "db")) {
+        if (e.path().extension() == ".log" && fs::file_size(e.path()) > 0) {
+            const auto dump = Run("wal_dump '" + e.path().string() + "'");
+            if (dump.second.find("l2 @") != std::string::npos) {
+                EXPECT_NE(dump.second.find("(column family #"), std::string::npos) << dump.second;
+                return;
+            }
+        }
+    }
+    ADD_FAILURE() << "no WAL holds l2";
+}

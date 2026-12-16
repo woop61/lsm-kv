@@ -68,12 +68,13 @@ inline void TruncateAndSync(const std::filesystem::path& path, uint64_t size) {
 
 } // namespace wal_detail
 
-// Replays a WAL into `memtable`. A missing file is a fresh database and
-// yields an empty result. result.max_sequence is the highest sequence in the
-// log; the DB continues its global sequence counter from there.
-inline WalRecoveryResult RecoverMemTable(const std::filesystem::path& path,
-                                         MemTable& memtable,
-                                         const WalRecoveryOptions& options = {}) {
+// Replays a WAL: calls apply(record) for every good record, in order. A
+// missing file is a fresh database and yields an empty result.
+// result.max_sequence is the highest sequence in the log (of any column
+// family); the DB continues its global sequence counter from there.
+template <typename Apply>
+inline WalRecoveryResult RecoverWal(const std::filesystem::path& path, Apply&& apply,
+                                    const WalRecoveryOptions& options = {}) {
     WalRecoveryResult result;
 
     std::error_code ec;
@@ -89,7 +90,7 @@ inline WalRecoveryResult RecoverMemTable(const std::filesystem::path& path,
     WalRecord record;
     WalReadStatus status;
     while ((status = reader.ReadRecord(record)) == WalReadStatus::kOk) {
-        memtable.Add(record.sequence, record.type, record.key, record.value);
+        apply(static_cast<const WalRecord&>(record));
         result.max_sequence = std::max(result.max_sequence, record.sequence);
         ++result.records_applied;
     }
@@ -113,4 +114,18 @@ inline WalRecoveryResult RecoverMemTable(const std::filesystem::path& path,
     }
 
     return result;
+}
+
+// Replays the default column family's records of a WAL into `memtable`
+// (records of other column families are skipped, but still count in
+// result.max_sequence and records_applied).
+inline WalRecoveryResult RecoverMemTable(const std::filesystem::path& path,
+                                         MemTable& memtable,
+                                         const WalRecoveryOptions& options = {}) {
+    return RecoverWal(
+            path,
+            [&](const WalRecord& r) {
+                if (r.column_family == 0) memtable.Add(r.sequence, r.type, r.key, r.value);
+            },
+            options);
 }

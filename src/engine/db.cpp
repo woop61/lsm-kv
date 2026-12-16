@@ -114,20 +114,43 @@ MutableOptions MutablePart(const Options& o) {
     return m;
 }
 
+void Require(bool ok, const char* what) {
+    if (!ok) throw std::invalid_argument(what);
+}
+
+void ValidateColumnFamily(const MutableColumnFamilyOptions& m) {
+    Require(m.write_buffer_size > 0, "write_buffer_size must be > 0");
+    Require(m.compaction.level0_file_num_compaction_trigger >= 1, "level0_file_num_compaction_trigger must be >= 1");
+    Require(m.compaction.max_bytes_for_level_base > 0, "max_bytes_for_level_base must be > 0");
+    Require(m.compaction.level_size_multiplier >= 1, "level_size_multiplier must be >= 1");
+    Require(m.compaction.target_file_size > 0, "target_file_size must be > 0");
+    const UniversalCompactionOptions& u = m.compaction.universal;
+    Require(u.size_ratio >= 0, "universal size_ratio must be >= 0");
+    Require(u.min_merge_width >= 2 && u.max_merge_width >= u.min_merge_width,
+            "universal merge widths must satisfy 2 <= min_merge_width <= max_merge_width");
+    Require(u.max_size_amplification_percent >= 0, "universal max_size_amplification_percent must be >= 0");
+}
+
+MutableColumnFamilyOptions ColumnFamilyPart(const MutableOptions& m) {
+    return MutableColumnFamilyOptions{m.write_buffer_size, m.disable_auto_compactions, m.compaction};
+}
+
+MutableColumnFamilyOptions ColumnFamilyPart(const ColumnFamilyOptions& o) {
+    return MutableColumnFamilyOptions{o.write_buffer_size, o.disable_auto_compactions, o.compaction};
+}
+
 void ValidateMutable(const MutableOptions& m) {
-    auto require = [](bool ok, const char* what) {
-        if (!ok) throw std::invalid_argument(what);
-    };
-    require(m.write_buffer_size > 0, "write_buffer_size must be > 0");
-    require(m.max_immutable_memtables >= 1, "max_immutable_memtables must be >= 1");
-    require(m.max_background_compactions >= 1, "max_background_compactions must be >= 1");
-    require(m.max_background_compactions <= 64, "max_background_compactions must be <= 64");
-    require(m.level0_slowdown_writes_trigger >= 1 && m.level0_stop_writes_trigger >= 1,
+    ValidateColumnFamily(ColumnFamilyPart(m));
+    Require(m.max_immutable_memtables >= 1, "max_immutable_memtables must be >= 1");
+    Require(m.max_background_compactions >= 1, "max_background_compactions must be >= 1");
+    Require(m.max_background_compactions <= 64, "max_background_compactions must be <= 64");
+    Require(m.level0_slowdown_writes_trigger >= 1 && m.level0_stop_writes_trigger >= 1,
             "level-0 write triggers must be >= 1");
-    require(m.compaction.level0_file_num_compaction_trigger >= 1, "level0_file_num_compaction_trigger must be >= 1");
-    require(m.compaction.max_bytes_for_level_base > 0, "max_bytes_for_level_base must be > 0");
-    require(m.compaction.level_size_multiplier >= 1, "level_size_multiplier must be >= 1");
-    require(m.compaction.target_file_size > 0, "target_file_size must be > 0");
+}
+
+void ValidateColumnFamilyName(const std::string& name) {
+    Require(!name.empty(), "column family name must not be empty");
+    Require(name.size() <= 255, "column family name too long");
 }
 }  // namespace
 
@@ -142,11 +165,40 @@ MutableOptions DB::GetMutableOptions() const {
     return Mutable();
 }
 
+MutableColumnFamilyOptions DB::GetColumnFamilyOptions(ColumnFamilyHandle* column_family) const {
+    const ColumnFamilyData* cfd = Cfd(column_family);
+    std::lock_guard lock(mutable_mutex_);
+    return cfd->mutable_options;
+}
+
+void DB::SetColumnFamilyOptions(ColumnFamilyHandle* column_family, const MutableColumnFamilyOptions& options) {
+    ValidateColumnFamily(options);
+    ColumnFamilyData* cfd = Cfd(column_family);
+    {
+        std::lock_guard lock(mutable_mutex_);
+        cfd->mutable_options = options;
+        if (cfd == default_cf_) {
+            mutable_.write_buffer_size = options.write_buffer_size;
+            mutable_.disable_auto_compactions = options.disable_auto_compactions;
+            mutable_.compaction = options.compaction;
+        }
+    }
+    Logf(log(), "SetColumnFamilyOptions(%s): write_buffer_size=%zu disable_auto_compactions=%d style=%s",
+         cfd->name.c_str(), options.write_buffer_size, options.disable_auto_compactions ? 1 : 0,
+         options.compaction.style == CompactionStyle::kUniversal ? "universal" : "level");
+    {
+        std::unique_lock lock(mutex_);  // writers stalled on the old limits re-check
+    }
+    state_changed_.notify_all();
+    ScheduleBackgroundWork();
+}
+
 void DB::SetOptions(const MutableOptions& options) {
     ValidateMutable(options);
     {
         std::lock_guard lock(mutable_mutex_);
         mutable_ = options;
+        default_cf_->mutable_options = ColumnFamilyPart(options);
         // More compaction slots need more threads (one stays for flushes).
         if (options_.use_background_thread && !bg_threads_.empty()) {
             while (bg_threads_.size() < static_cast<size_t>(1 + options.max_background_compactions)) {
@@ -190,7 +242,31 @@ DB::~DB() {
 }
 
 std::unique_ptr<DB> DB::Open(const Options& options, const std::filesystem::path& dir) {
+    return Open(options, dir, {});
+}
+
+std::vector<std::string> DB::ListColumnFamilies(const std::filesystem::path& dir) {
+    const std::optional<std::string> current = manifest::ReadCurrentFile(dir);
+    if (!current) throw std::runtime_error("no database in " + dir.string());
+    const manifest::ReadResult read = manifest::ReadManifest(dir / *current);
+    std::vector<std::string> names{std::string(kDefaultColumnFamilyName)};
+    for (const auto& [id, cf] : read.state.column_families) names.push_back(cf.name);
+    return names;
+}
+
+std::unique_ptr<DB> DB::Open(const Options& options, const std::filesystem::path& dir,
+                             const std::vector<ColumnFamilyDescriptor>& column_families) {
     ValidateMutable(MutablePart(options));
+    {
+        std::set<std::string> names;
+        for (const auto& d : column_families) {
+            ValidateColumnFamilyName(d.name);
+            ValidateColumnFamily(ColumnFamilyPart(d.options));
+            if (!names.insert(d.name).second) {
+                throw std::invalid_argument("column family '" + d.name + "' described twice");
+            }
+        }
+    }
     if (options.max_open_files <= 0) {
         throw std::invalid_argument("max_open_files must be > 0");
     }
@@ -216,6 +292,7 @@ std::unique_ptr<DB> DB::Open(const Options& options, const std::filesystem::path
     }
 
     std::unique_ptr<DB> db(new DB(options, dir));
+    db->descriptors_ = column_families;
     db->LockDirectory();
     db->OpenInfoLog();
     Logf(db->log(),
@@ -295,16 +372,60 @@ FileRef DB::OpenTable(const TableFileInfo& info) const {
             FileMeta{info, nullptr, table_cache_, std::make_shared<TableFileLifetime>(path, info.number, table_cache_)});
 }
 
+DB::CfdRef DB::AddColumnFamilyLocked(uint32_t id, const std::string& name, const ColumnFamilyOptions& options) {
+    auto cfd = std::make_shared<ColumnFamilyData>(this, id, name, options, options_.table_options);
+    cfd->mem_log_number = log_number_;  // it has no data in older WALs
+    {
+        std::unique_lock lock(mutex_);
+        cfs_[id] = cfd;
+        all_cfs_.push_back(cfd);
+        if (id == kDefaultColumnFamilyId) default_cf_ = cfd.get();
+    }
+    return cfd;
+}
+
+ColumnFamilyOptions DB::OptionsFor(const std::string& name) const {
+    for (const auto& d : descriptors_) {
+        if (d.name == name) return d.options;
+    }
+    return options_.DefaultColumnFamilyOptions();
+}
+
+ColumnFamilyData* DB::Cfd(const ColumnFamilyHandle* handle) const {
+    if (handle == nullptr) return default_cf_;
+    ColumnFamilyData* cfd = handle->data();
+    if (cfd == nullptr || cfd->db != this) {
+        throw std::invalid_argument("column family handle of another database");
+    }
+    if (cfd->dropped.load()) {
+        throw std::invalid_argument("column family '" + cfd->name + "' was dropped");
+    }
+    return cfd;
+}
+
+std::vector<DB::CfdRef> DB::LiveColumnFamilies() const {
+    std::shared_lock lock(mutex_);
+    std::vector<CfdRef> out;
+    out.reserve(cfs_.size());
+    for (const auto& [id, cfd] : cfs_) out.push_back(cfd);
+    return out;
+}
+
 // Recovery, in order:
-//   1. CURRENT -> manifest -> VersionState (live tables, log number, next
-//      file number, last sequence). A brand-new DB first gets an empty
-//      manifest + CURRENT, so every later step sees the same layout.
+//   1. CURRENT -> manifest -> VersionState (column families, live tables,
+//      log numbers, next file number, last sequence). A brand-new DB first
+//      gets an empty manifest + CURRENT, so every later step sees the same
+//      layout.
 //   2. Open every live table (missing / wrong size = corruption).
-//   3. Replay WALs with number >= log_number, oldest first, and flush each
-//      one to a new table. Older WALs are already in tables.
+//   3. Replay WALs with number >= the smallest log number, oldest first:
+//      a record goes to its column family's memtable unless that column
+//      family was dropped or already has it in a table (the WAL is older
+//      than the column family's log number). Each WAL's memtables are
+//      flushed to new tables.
 //   4. Start a new WAL, write a new manifest (snapshot of the state with
-//      log_number = new WAL), switch CURRENT. This is the commit point:
-//      before it the old manifest + old WALs are still authoritative.
+//      every log number = new WAL, plus column families the descriptors
+//      ask to create), switch CURRENT. This is the commit point: before it
+//      the old manifest + old WALs are still authoritative.
 //   5. Delete everything the new state does not reference.
 void DB::Recover() {
     std::lock_guard writer(writer_mutex_);
@@ -347,29 +468,55 @@ void DB::Recover() {
         max_seen = number;
     }
     const manifest::ReadResult read = manifest::ReadManifest(dir_ / *current);
+    std::unique_lock work(work_mutex_);
     version_ = read.state;
     next_file_number_ = std::max({version_.next_file_number, max_seen + 1, uint64_t{1}});
     SequenceNumber last_sequence = version_.last_sequence;
 
+    // Column families: the ones the manifest has, plus the ones the
+    // descriptors ask for (created in the new manifest, step 4).
+    manifest::VersionState next = version_;
+    AddColumnFamilyLocked(kDefaultColumnFamilyId, std::string(kDefaultColumnFamilyName),
+                          OptionsFor(std::string(kDefaultColumnFamilyName)));
+    for (const auto& [id, cf] : version_.column_families) AddColumnFamilyLocked(id, cf.name, OptionsFor(cf.name));
+    for (const auto& d : descriptors_) {
+        if (d.name == kDefaultColumnFamilyName) continue;
+        bool exists = false;
+        for (const auto& [id, cf] : version_.column_families) exists |= cf.name == d.name;
+        if (exists) continue;
+        if (!options_.create_missing_column_families) {
+            throw std::invalid_argument("column family '" + d.name +
+                                        "' does not exist (set create_missing_column_families)");
+        }
+        VersionEdit add;
+        const uint32_t id = next.max_column_family + 1;
+        add.added_column_families.emplace(id, d.name);
+        add.max_column_family = id;
+        next.Apply(add);
+        AddColumnFamilyLocked(id, d.name, d.options);
+        Logf(log(), "Recovery: creating column family '%s' (#%u)", d.name.c_str(), id);
+    }
+
     // Step 2.
-    std::vector<FileRef> tables;
+    std::map<uint32_t, std::vector<FileRef>> tables;
+    size_t num_tables = 0;
     for (const auto& [number, info] : version_.files) {
-        tables.push_back(OpenTable(info));
+        tables[info.column_family].push_back(OpenTable(info));
         if (options_.paranoid_checks) {
-            tables.back()->table()->VerifyChecksums();
+            tables[info.column_family].back()->table()->VerifyChecksums();
         }
         last_sequence = std::max(last_sequence, info.max_sequence);
+        ++num_tables;
     }
-    Logf(log(), "Recovery: manifest %s lists %zu tables, log number %llu, last sequence %llu%s", current->c_str(),
-         tables.size(), static_cast<unsigned long long>(version_.log_number),
+    Logf(log(), "Recovery: manifest %s lists %zu column families, %zu tables, log number %llu, last sequence %llu%s",
+         current->c_str(), cfs_.size(), num_tables, static_cast<unsigned long long>(version_.MinLogNumber()),
          static_cast<unsigned long long>(version_.last_sequence),
          options_.paranoid_checks ? " (all tables verified)" : "");
 
     // Step 3.
-    manifest::VersionState next = version_;
     std::vector<uint64_t> live_logs;
     for (uint64_t number : logs) {
-        if (number >= version_.log_number) {
+        if (number >= version_.MinLogNumber()) {
             live_logs.push_back(number);
         }
     }
@@ -385,11 +532,23 @@ void DB::Recover() {
         recovery.mode = WalRecoveryMode::kTolerateTornTail;
         recovery.truncate_invalid_tail = newest;
 
-        MemTable mem;
-        const WalRecoveryResult result = RecoverMemTable(path, mem, recovery);
-        Logf(log(), "Recovery: replayed WAL #%llu: %llu records, %llu bytes dropped%s",
+        std::map<uint32_t, MemTable> mems;
+        uint64_t skipped = 0;
+        const WalRecoveryResult result = RecoverWal(
+                path,
+                [&](const WalRecord& r) {
+                    // Dropped column family, or this WAL's data of it is
+                    // already in a table.
+                    if (!cfs_.contains(r.column_family) || number < version_.LogNumberOf(r.column_family)) {
+                        ++skipped;
+                        return;
+                    }
+                    mems[r.column_family].Add(r.sequence, r.type, r.key, r.value);
+                },
+                recovery);
+        Logf(log(), "Recovery: replayed WAL #%llu: %llu records (%llu skipped), %llu bytes dropped%s",
              static_cast<unsigned long long>(number), static_cast<unsigned long long>(result.records_applied),
-             static_cast<unsigned long long>(result.dropped_bytes),
+             static_cast<unsigned long long>(skipped), static_cast<unsigned long long>(result.dropped_bytes),
              result.stop_status == WalReadStatus::kEof ? "" : (" (" + result.error + ")").c_str());
         if (!newest && result.stop_status != WalReadStatus::kEof) {
             throw WalCorruptionError("WAL " + path.string() + " ends early at offset " +
@@ -398,25 +557,33 @@ void DB::Recover() {
         }
         last_sequence = std::max(last_sequence, result.max_sequence);
 
-        if (auto meta = sstable::FlushMemTable(mem, dir_, next_file_number_++, options_.table_options)) {
-            const TableFileInfo info = TableFileInfo::FromMeta(*meta);
-            tables.push_back(OpenTable(info));
-            VersionEdit add;
-            add.AddFile(info);
-            next.Apply(add);
+        for (auto& [cf, mem] : mems) {
+            const ColumnFamilyData& cfd = *cfs_.at(cf);
+            if (auto meta = sstable::FlushMemTable(mem, dir_, next_file_number_++, cfd.table_options)) {
+                const TableFileInfo info = TableFileInfo::FromMeta(*meta, 0, cf);
+                tables[cf].push_back(OpenTable(info));
+                VersionEdit add;
+                add.AddFile(info);
+                next.Apply(add);
+            }
         }
         FaultPoint("recover:after_log_flushed");
     }
 
     // Check the level invariants before committing anything.
-    auto version = std::make_shared<Version>();
-    for (FileRef& f : tables) version->levels[static_cast<size_t>(f->info.level)].push_back(std::move(f));
-    version->SortAndCheck();
+    std::map<uint32_t, std::shared_ptr<Version>> versions;
+    for (const auto& [id, cfd] : cfs_) {
+        auto version = std::make_shared<Version>();
+        for (FileRef& f : tables[id]) version->levels[static_cast<size_t>(f->info.level)].push_back(std::move(f));
+        version->SortAndCheck();
+        versions[id] = std::move(version);
+    }
 
     // Step 4.
     const uint64_t new_log = next_file_number_++;
     wal_.emplace(LogFileName(dir_, new_log));
     SyncDirectory(dir_);
+    for (const auto& [id, cf] : next.column_families) next.column_families[id].log_number = new_log;
     next.log_number = new_log;
     next.last_sequence = last_sequence;
     WriteNewManifestLocked(next);  // allocates the manifest number, switches CURRENT
@@ -424,12 +591,16 @@ void DB::Recover() {
 
     {
         std::unique_lock lock(mutex_);
-        current_ = std::move(version);
+        for (auto& [id, cfd] : cfs_) {
+            cfd->current = versions.at(id);
+            cfd->mem_log_number = new_log;
+        }
         log_number_ = new_log;
         last_sequence_ = last_sequence;
     }
+    work.unlock();
 
-    Logf(log(), "Recovery done: %zu tables (%s), new WAL #%llu, last sequence %llu", current_->TotalFiles(),
+    Logf(log(), "Recovery done: %zu tables (%s), new WAL #%llu, last sequence %llu", default_cf_->current->TotalFiles(),
          LevelSummary().c_str(), static_cast<unsigned long long>(new_log),
          static_cast<unsigned long long>(last_sequence));
 
@@ -498,7 +669,7 @@ void DB::DeleteObsoleteFiles() {
         bool keep = true;
         switch (parsed.type) {
             case FileType::kLog:
-                keep = parsed.number >= version_.log_number;
+                keep = parsed.number >= version_.MinLogNumber();
                 break;
             case FileType::kTable:
                 keep = version_.files.contains(parsed.number);
@@ -532,7 +703,7 @@ CheckpointInfo DB::CreateCheckpoint(const std::filesystem::path& target) {
     try {
         CheckpointInfo info;
         manifest::VersionState state;
-        std::shared_ptr<const Version> pinned;  // keeps the tables on disk until linked
+        std::vector<std::shared_ptr<const Version>> pinned;  // keeps the tables on disk until linked
         {
             std::lock_guard writer(writer_mutex_);
             std::lock_guard work(work_mutex_);
@@ -548,14 +719,14 @@ CheckpointInfo DB::CreateCheckpoint(const std::filesystem::path& target) {
             state = version_;
             {
                 std::shared_lock lock(mutex_);
-                pinned = current_;
+                for (const auto& [id, cfd] : cfs_) pinned.push_back(cfd->current);
                 info.sequence = last_sequence_;
             }
             // Every WAL the manifest still needs (immutable memtables' and
             // the active one). No writer and no flush can run: their sizes
             // are final for this checkpoint.
             for (const auto& [parsed, path] : ListDbFiles(dir_)) {
-                if (parsed.type != FileType::kLog || parsed.number < state.log_number) continue;
+                if (parsed.type != FileType::kLog || parsed.number < state.MinLogNumber()) continue;
                 info.wal_bytes += fileutil::CopyFile(path, tmp / path.filename()).bytes;
                 ++info.wal_files;
             }
@@ -624,8 +795,14 @@ std::string DB::ReadOnlyReason() const {
 }
 
 // Requires writer_mutex_.
-void DB::SwitchMemTableLocked() {
-    if (mem_->Empty()) {
+void DB::SwitchMemTablesLocked(const std::vector<ColumnFamilyData*>* which) {
+    std::vector<ColumnFamilyData*> freeze;
+    std::vector<ColumnFamilyData*> all;
+    for (const auto& [id, cfd] : cfs_) all.push_back(cfd.get());  // writer_mutex_ is enough to read cfs_
+    for (ColumnFamilyData* cfd : which != nullptr ? *which : all) {
+        if (!cfd->mem->Empty()) freeze.push_back(cfd);  // the writer side owns Empty()
+    }
+    if (freeze.empty()) {
         return;
     }
     // Open the new log first: if that fails, nothing has changed.
@@ -650,119 +827,179 @@ void DB::SwitchMemTableLocked() {
     {
         // Readers that already hold the old memtable keep reading it.
         std::unique_lock lock(mutex_);
-        frozen_bytes = mem_->ApproximateMemoryUsage();
-        imm_.push_back(ImmutableMemTable{std::exchange(mem_, std::make_shared<MemTable>()), log_number_});
+        for (ColumnFamilyData* cfd : freeze) {
+            frozen_bytes += cfd->mem->ApproximateMemoryUsage();
+            cfd->imm.push_back(ColumnFamilyData::ImmutableMemTable{
+                    std::exchange(cfd->mem, std::make_shared<MemTable>()), cfd->mem_log_number});
+            waiting = std::max(waiting, cfd->imm.size());
+        }
+        // A column family with an empty memtable has nothing in the WALs
+        // since its memtable became active (older data is in its immutable
+        // memtables or tables): from now on it needs only the new WAL.
+        for (ColumnFamilyData* cfd : all) {
+            if (cfd->mem->Empty()) cfd->mem_log_number = new_number;
+        }
+        old_wal_bytes_[log_number_] = wal_ ? wal_->size() : 0;
         log_number_ = new_number;
-        waiting = imm_.size();
     }
     wal_.emplace(std::move(writer));
-    Logf(log(), "Memtable frozen (%zu bytes, %zu waiting to flush), new WAL #%llu", frozen_bytes, waiting,
-         static_cast<unsigned long long>(new_number));
+    Logf(log(), "Memtable frozen (%zu column families, %zu bytes, up to %zu waiting to flush), new WAL #%llu",
+         freeze.size(), frozen_bytes, waiting, static_cast<unsigned long long>(new_number));
 }
 
-// Flushes immutable memtables oldest first. Requires flush_mutex_; writers,
-// readers and compactions keep going meanwhile (writers only append to
-// imm_). Per memtable:
-//   1. write the table (tmp file + fsync + rename + dir fsync)
-//   2. append {add table, log_number = WAL of the next memtable} to the
-//      manifest and fsync it                         <- commit point
-//   3. publish the table to readers, drop the memtable
-//   4. delete the memtable's WAL
-// A crash before 2 leaves an orphan table (deleted on Open) and the WAL
-// still replays; a crash after 2 leaves an obsolete WAL (deleted on Open).
+// Requires work_mutex_.
+void DB::AddLogNumbersLocked(VersionEdit& edit, const ColumnFamilyData* flushed, uint64_t flushed_log) const {
+    std::shared_lock lock(mutex_);
+    for (const auto& [id, cfd] : cfs_) {
+        // The oldest WAL that may hold data this column family has only in
+        // memory. Reading it a little early is safe: it only grows.
+        uint64_t n = 0;
+        if (cfd.get() == flushed) {
+            n = flushed_log;
+        } else {
+            n = cfd->imm.empty() ? cfd->mem_log_number : cfd->imm.front().log_number;
+        }
+        const uint64_t recorded = version_.LogNumberOf(id);
+        if (n > recorded) edit.SetLogNumber(id, n);
+    }
+}
+
+// Flushes immutable memtables (of every column family), oldest WAL first.
+// Requires flush_mutex_; writers, readers and compactions keep going
+// meanwhile (writers only append to the imm lists).
 void DB::FlushImmutableMemTablesLocked() {
     for (;;) {
-        ImmutableMemTable imm;
-        uint64_t next_log = 0;
-        SequenceNumber last_sequence = 0;
+        CfdRef oldest;
         {
             std::shared_lock lock(mutex_);
-            if (imm_.empty()) {
-                return;
+            for (const auto& [id, cfd] : cfs_) {
+                if (cfd->imm.empty()) continue;
+                if (!oldest || cfd->imm.front().log_number < oldest->imm.front().log_number) oldest = cfd;
             }
-            imm = imm_.front();
-            // WALs older than the next memtable's (or the active one's) are
-            // fully covered by tables once this flush commits.
-            next_log = imm_.size() > 1 ? imm_[1].log_number : log_number_;
-            last_sequence = last_sequence_;
         }
+        if (!oldest) return;
+        FlushOldestMemTableLocked(*oldest);
+    }
+}
 
-        // Step 1. Readers keep using the memtable concurrently; it is
-        // immutable, so iterating it here without mutex_ is safe.
-        const auto start = std::chrono::steady_clock::now();
-        const uint64_t number = next_file_number_++;
-        FileRef table;
-        VersionEdit edit;
-        std::optional<sstable::FileMetaData> meta;
-        try {
-            meta = sstable::FlushMemTable(*imm.mem, dir_, number, options_.table_options);
-            FaultPoint("flush:after_table_written");
-            if (meta) {
-                table = OpenTable(TableFileInfo::FromMeta(*meta, 0));
-                if (options_.paranoid_checks) {
-                    table->table()->VerifyChecksums();
-                }
-                edit.AddFile(table->info);
+// One memtable of one column family:
+//   1. write the table (tmp file + fsync + rename + dir fsync)
+//   2. append {add table, the column families' new log numbers (the oldest
+//      WAL their in-memory data needs)} to the manifest and fsync it
+//                                                    <- commit point
+//   3. publish the table to readers, drop the memtable
+//   4. delete the WALs no column family needs any more
+// A crash before 2 leaves an orphan table (deleted on Open) and the WAL
+// still replays; a crash after 2 leaves obsolete WALs (deleted on Open).
+bool DB::FlushOldestMemTableLocked(ColumnFamilyData& cfd) {
+    ColumnFamilyData::ImmutableMemTable imm;
+    uint64_t next_log = 0;
+    SequenceNumber last_sequence = 0;
+    {
+        std::shared_lock lock(mutex_);
+        if (cfd.imm.empty()) {
+            return false;
+        }
+        imm = cfd.imm.front();
+        // The column family's remaining data is in WALs from the next
+        // memtable's (or the active one's) on.
+        next_log = cfd.imm.size() > 1 ? cfd.imm[1].log_number : cfd.mem_log_number;
+        last_sequence = last_sequence_;
+    }
+
+    // Step 1. Readers keep using the memtable concurrently; it is
+    // immutable, so iterating it here without mutex_ is safe.
+    const auto start = std::chrono::steady_clock::now();
+    const uint64_t number = next_file_number_++;
+    FileRef table;
+    VersionEdit edit;
+    std::optional<sstable::FileMetaData> meta;
+    try {
+        meta = sstable::FlushMemTable(*imm.mem, dir_, number, cfd.table_options);
+        FaultPoint("flush:after_table_written");
+        if (meta) {
+            table = OpenTable(TableFileInfo::FromMeta(*meta, 0, cfd.id));
+            if (options_.paranoid_checks) {
+                table->table()->VerifyChecksums();
             }
-        } catch (...) {
-            Logf(log(), "Flush of WAL #%llu failed: %s", static_cast<unsigned long long>(imm.log_number),
-                 DescribeCurrentException().c_str());
-            if (meta && !simulated_crash_) {  // a simulated crash leaves its files behind, like a real one
-                std::error_code ec;
-                std::filesystem::remove(meta->path, ec);  // never committed
-            }
-            throw;
+            edit.AddFile(table->info);
         }
-        edit.log_number = next_log;
-        edit.next_file_number = next_file_number_.load();
-        edit.last_sequence = last_sequence;
-
-        {
-            std::lock_guard work(work_mutex_);
-            // Step 2.
-            LogAndApplyLocked(edit);
-
-            // Step 3. From here on the manifest says the table is live, so
-            // the in-memory state must follow even if a test hook "crashes".
-            std::unique_lock lock(mutex_);
-            if (table) {
-                current_ = current_->Apply({}, {table});
-            }
-            imm_.pop_front();
+    } catch (...) {
+        Logf(log(), "Flush of column family '%s' (WAL #%llu) failed: %s", cfd.name.c_str(),
+             static_cast<unsigned long long>(imm.log_number), DescribeCurrentException().c_str());
+        if (meta && !simulated_crash_) {  // a simulated crash leaves its files behind, like a real one
+            std::error_code ec;
+            std::filesystem::remove(meta->path, ec);  // never committed
         }
-        compactions_paused_ = false;  // a failed compaction may be retried now
-        state_changed_.notify_all();  // stalled writers may continue
+        throw;
+    }
+    edit.next_file_number = next_file_number_.load();
+    edit.last_sequence = last_sequence;
 
-        RecordLatency(LatencyType::kFlush, start);
-        if (!options_.listeners.empty()) {
-            FlushJobInfo job;
-            job.table_number = meta ? number : 0;
-            job.file_size = meta ? meta->file_size : 0;
-            job.entries = meta ? meta->num_entries : 0;
-            job.wal_number = imm.log_number;
-            job.duration = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() -
-                                                                                start);
-            Notify([&](EventListener& l) { l.OnFlushCompleted(job); });
+    uint64_t min_log = 0;
+    {
+        std::lock_guard work(work_mutex_);
+        AddLogNumbersLocked(edit, &cfd, next_log);
+        // Step 2.
+        LogAndApplyLocked(edit);
+
+        // Step 3. From here on the manifest says the table is live, so
+        // the in-memory state must follow even if a test hook "crashes".
+        std::unique_lock lock(mutex_);
+        if (table) {
+            cfd.current = cfd.current->Apply({}, {table});
         }
-        Logf(log(), "Flushed WAL #%llu to table #%llu: %llu entries, %llu bytes, %lld ms",
-             static_cast<unsigned long long>(imm.log_number), static_cast<unsigned long long>(number),
-             static_cast<unsigned long long>(meta ? meta->num_entries : 0),
-             static_cast<unsigned long long>(meta ? meta->file_size : 0),
-             static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
-                                            std::chrono::steady_clock::now() - start)
-                                            .count()));
+        cfd.imm.pop_front();
+        min_log = version_.MinLogNumber();
+    }
+    compactions_paused_ = false;  // a failed compaction may be retried now
+    state_changed_.notify_all();  // stalled writers may continue
 
-        // Step 4.
-        FaultPoint("flush:before_log_delete");
+    RecordLatency(LatencyType::kFlush, start);
+    if (!options_.listeners.empty()) {
+        FlushJobInfo job;
+        job.column_family = cfd.name;
+        job.table_number = meta ? number : 0;
+        job.file_size = meta ? meta->file_size : 0;
+        job.entries = meta ? meta->num_entries : 0;
+        job.wal_number = imm.log_number;
+        job.duration = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() -
+                                                                            start);
+        Notify([&](EventListener& l) { l.OnFlushCompleted(job); });
+    }
+    Logf(log(), "Flushed WAL #%llu on of column family '%s' to table #%llu: %llu entries, %llu bytes, %lld ms",
+         static_cast<unsigned long long>(imm.log_number), cfd.name.c_str(), static_cast<unsigned long long>(number),
+         static_cast<unsigned long long>(meta ? meta->num_entries : 0),
+         static_cast<unsigned long long>(meta ? meta->file_size : 0),
+         static_cast<long long>(
+                 std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start)
+                         .count()));
+
+    // Step 4.
+    FaultPoint("flush:before_log_delete");
+    DeleteObsoleteWals(min_log);
+    return true;
+}
+
+void DB::DeleteObsoleteWals(uint64_t min_log) {
+    std::vector<uint64_t> obsolete;
+    {
+        std::unique_lock lock(mutex_);
+        for (auto it = old_wal_bytes_.begin(); it != old_wal_bytes_.end() && it->first < min_log;) {
+            obsolete.push_back(it->first);
+            it = old_wal_bytes_.erase(it);
+        }
+    }
+    for (uint64_t log : obsolete) {
         std::error_code ec;
-        std::filesystem::remove(LogFileName(dir_, imm.log_number), ec);
+        std::filesystem::remove(LogFileName(dir_, log), ec);
     }
 }
 
 void DB::SwitchMemTable() {
     std::lock_guard writer(writer_mutex_);
     ThrowIfWriteFailedLocked();
-    SwitchMemTableLocked();
+    SwitchMemTablesLocked();
 }
 
 // Counts foreground work (a user flush, a manual compaction) that can unblock
@@ -792,7 +1029,7 @@ void DB::Flush() {
     {
         std::lock_guard writer(writer_mutex_);
         ThrowIfWriteFailedLocked();
-        SwitchMemTableLocked();
+        SwitchMemTablesLocked();
     }
     // Flush in this thread, so a failure reaches the caller. If a
     // background thread is flushing right now, this waits for it and then
@@ -813,29 +1050,70 @@ void DB::Flush() {
     ScheduleBackgroundWork();  // compactions the new tables may need
 }
 
-// Makes sure the active memtable has room, stalling or slowing the writer
-// down while background work catches up. Requires writer_mutex_ (and so
-// runs for one writer at a time).
+// Makes sure every column family's active memtable has room, stalling or
+// slowing the writer down while background work catches up. Requires
+// writer_mutex_ (and so runs for one writer at a time). The L0 and
+// memtable limits are checked for every column family, whichever ones this
+// write touches: a column family that falls behind stops all writes (they
+// share the WAL and the background threads).
 void DB::MakeRoomForWrite() {
     bool slowed_down = false;
     bool retried = false;
     for (;;) {
         ThrowIfWriteFailedLocked();
         const MutableOptions mo = Mutable();
-        size_t num_imm = 0;
-        size_t num_l0 = 0;
+        std::vector<std::pair<ColumnFamilyData*, MutableColumnFamilyOptions>> cfs;
+        {
+            std::lock_guard lock(mutable_mutex_);
+            for (const auto& [id, cfd] : cfs_) cfs.emplace_back(cfd.get(), cfd->mutable_options);
+        }
+        // The writer side owns the active memtables' size counters.
+        std::vector<ColumnFamilyData*> full;
+        uint64_t buffer_budget = 0;
+        for (const auto& [cfd, cm] : cfs) {
+            if (cfd->mem->ApproximateMemoryUsage() >= cm.write_buffer_size) full.push_back(cfd);
+            buffer_budget += cm.write_buffer_size;
+        }
+        size_t num_imm = 0;          // waiting memtables, all column families
+        size_t num_l0 = 0;           // most L0 tables of a column family with L0 limits
+        bool full_has_too_many_imm = false;
+        uint64_t wal_bytes = wal_ ? wal_->size() : 0;
+        std::vector<ColumnFamilyData*> holding_oldest_wal;
         {
             std::shared_lock lock(mutex_);
-            num_imm = imm_.size();
-            num_l0 = current_->NumFiles(0);
+            for (const auto& [cfd, cm] : cfs) {
+                num_imm += cfd->imm.size();
+                // Without automatic compactions nothing would ever shrink
+                // L0, so the L0 triggers don't apply.
+                if (!cm.disable_auto_compactions) num_l0 = std::max(num_l0, cfd->current->NumFiles(0));
+                if (cfd->imm.size() >= mo.max_immutable_memtables &&
+                    std::find(full.begin(), full.end(), cfd) != full.end()) {
+                    full_has_too_many_imm = true;
+                }
+            }
+            for (const auto& [number, bytes] : old_wal_bytes_) wal_bytes += bytes;
+            // Too much WAL: freeze the memtables that keep the oldest WAL
+            // alive, so their flush lets it go.
+            const uint64_t wal_limit =
+                    options_.max_total_wal_size > 0 ? options_.max_total_wal_size : 4 * buffer_budget;
+            if (cfs.size() > 1 && wal_bytes > wal_limit && !old_wal_bytes_.empty()) {
+                const uint64_t oldest = old_wal_bytes_.begin()->first;
+                for (const auto& [cfd, cm] : cfs) {
+                    if (cfd->imm.empty() && cfd->mem_log_number <= oldest && !cfd->mem->Empty() &&
+                        std::find(full.begin(), full.end(), cfd) == full.end()) {
+                        holding_oldest_wal.push_back(cfd);
+                    }
+                }
+            }
         }
 
         if (!options_.use_background_thread) {
             // Synchronous mode: do the work right here.
-            if (mem_->ApproximateMemoryUsage() < mo.write_buffer_size) {
+            if (full.empty() && holding_oldest_wal.empty()) {
                 return;
             }
-            SwitchMemTableLocked();
+            full.insert(full.end(), holding_oldest_wal.begin(), holding_oldest_wal.end());
+            SwitchMemTablesLocked(&full);
             {
                 std::lock_guard flush(flush_mutex_);
                 // If the flush fails (e.g. disk full) the write is not
@@ -847,10 +1125,7 @@ void DB::MakeRoomForWrite() {
             return;
         }
 
-        // Without automatic compactions nothing would ever shrink L0, so the
-        // L0 triggers don't apply.
-        const bool l0_limits = !mo.disable_auto_compactions;
-        if (l0_limits && !slowed_down && num_l0 >= static_cast<size_t>(mo.level0_slowdown_writes_trigger)) {
+        if (!slowed_down && num_l0 >= static_cast<size_t>(mo.level0_slowdown_writes_trigger)) {
             // Close to the hard limit: delay each write a little instead of
             // stopping all writes for a long time later. Once per write.
             slowed_down = true;
@@ -860,25 +1135,42 @@ void DB::MakeRoomForWrite() {
             RecordStall(&WriteStallStats::slowdowns, start);
             continue;
         }
-        if (mem_->ApproximateMemoryUsage() < mo.write_buffer_size) {
+        if (full.empty()) {
+            if (!holding_oldest_wal.empty()) {
+                Logf(log(), "Live WALs reached %llu bytes: freezing %zu column families that hold the oldest one",
+                     static_cast<unsigned long long>(wal_bytes), holding_oldest_wal.size());
+                SwitchMemTablesLocked(&holding_oldest_wal);
+                ScheduleBackgroundWork();
+            }
             if (!slowed_down) SetStallCondition(WriteStallCondition::kNormal);
             return;
         }
-        const bool too_many_imm = num_imm >= mo.max_immutable_memtables;
-        const bool too_many_l0 = l0_limits && num_l0 >= static_cast<size_t>(mo.level0_stop_writes_trigger);
+        const bool too_many_imm = full_has_too_many_imm;
+        const bool too_many_l0 = num_l0 >= static_cast<size_t>(mo.level0_stop_writes_trigger);
         if (!too_many_imm && !too_many_l0) {
-            SwitchMemTableLocked();
+            full.insert(full.end(), holding_oldest_wal.begin(), holding_oldest_wal.end());
+            SwitchMemTablesLocked(&full);
             ScheduleBackgroundWork();
             if (!slowed_down) SetStallCondition(WriteStallCondition::kNormal);
             return;
         }
         SetStallCondition(WriteStallCondition::kStopped);
 
-        // Stop: wait for the background thread to flush or compact.
+        // Stop: wait for the background threads to flush or compact.
         if (!retried) {
             Logf(log(), "Stalling writes: %s (%zu memtables waiting, %zu L0 tables)",
                  too_many_imm ? "too many memtables waiting to flush" : "too many L0 tables", num_imm, num_l0);
         }
+        // Progress: fewer memtables waiting, or the fullest L0 shrank.
+        auto counts = [&] {
+            size_t imm = 0;
+            size_t l0 = 0;
+            for (const auto& [cfd, cm] : cfs) {
+                imm += cfd->imm.size();
+                if (!cm.disable_auto_compactions) l0 = std::max(l0, cfd->current->NumFiles(0));
+            }
+            return std::pair{imm, l0};
+        };
         std::unique_lock lock(mutex_);
         if (bg_error_ || (!bg_work_requested_ && bg_active_ == 0 && foreground_work_ == 0)) {
             // Nothing in progress will unblock this write: background work
@@ -900,17 +1192,20 @@ void DB::MakeRoomForWrite() {
             }
             retried = true;
             bg_error_ = nullptr;
+            ++bg_epoch_;  // failures of units that started before this don't count
             compactions_paused_ = false;  // retry a failed compaction too
             bg_work_requested_ = true;
             state_changed_.notify_all();
         }
         const auto start = std::chrono::steady_clock::now();
+        // (No column family can be dropped meanwhile: that takes writer_mutex_.)
         state_changed_.wait(lock, [&] {
-            return write_failed_.load() || shutting_down_ || bg_error_ != nullptr || imm_.size() < num_imm ||
-                   current_->NumFiles(0) < num_l0 ||
+            const auto [imm, l0] = counts();
+            return write_failed_.load() || shutting_down_ || bg_error_ != nullptr || imm < num_imm || l0 < num_l0 ||
                    (!bg_work_requested_ && bg_active_ == 0 && foreground_work_ == 0);
         });
-        if (imm_.size() < num_imm || current_->NumFiles(0) < num_l0) {
+        const auto [imm_now, l0_now] = counts();
+        if (imm_now < num_imm || l0_now < num_l0) {
             retried = false;  // progress: a later stall may retry again
         }
         lock.unlock();
@@ -988,7 +1283,21 @@ void DB::WriteImpl(const WriteOptions& options, const WriteBatch& batch, const s
     if (error) std::rethrow_exception(error);
 }
 
+namespace {
+// Whether every column family `batch` writes to is live (cfs_ readable).
+template <typename Map>
+bool HasColumnFamilies(const Map& cfs, const WriteBatch& batch) {
+    for (uint32_t id : batch.ColumnFamilies()) {
+        if (!cfs.contains(id)) return false;
+    }
+    return true;
+}
+}  // namespace
+
 std::vector<DB::PendingWrite*> DB::CommitGroupLocked(PendingWrite* self) {
+    if (!HasColumnFamilies(cfs_, *self->batch)) {
+        throw std::invalid_argument("write batch updates a column family that does not exist (dropped?)");
+    }
     MakeRoomForWrite();  // may throw: then only `self` fails
     if (self->validate != nullptr) {
         // No write can commit until this one is logged: what the check sees
@@ -1010,6 +1319,7 @@ std::vector<DB::PendingWrite*> DB::CommitGroupLocked(PendingWrite* self) {
             if (w->sync && !self->sync) break;
             if (w->validate != nullptr) break;
             if (w->disable_wal != self->disable_wal) break;  // a group is logged as one record, or not at all
+            if (!HasColumnFamilies(cfs_, *w->batch)) break;  // it fails on its own
             group_bytes += w->batch->ApproximateSize();
             if (group_bytes > max_bytes) break;
             group.push_back(w);
@@ -1053,8 +1363,10 @@ std::vector<DB::PendingWrite*> DB::CommitGroupLocked(PendingWrite* self) {
     // group becomes visible at once.
     std::unique_lock lock(mutex_);
     SequenceNumber seq = first;
-    combined->ForEach([&](ValueType type, std::string_view key, std::string_view value) {
-        mem_->Add(seq++, type, key, value);
+    ColumnFamilyData* cfd = default_cf_;
+    combined->ForEach([&](uint32_t cf, ValueType type, std::string_view key, std::string_view value) {
+        if (cf != cfd->id) cfd = cfs_.at(cf).get();
+        cfd->mem->Add(seq++, type, key, value);
     });
     last_sequence_ = seq - 1;
     write_stats_.writes += group.size();
@@ -1125,6 +1437,7 @@ bool DB::ShuttingDown() const {
 
 void DB::BackgroundLoop() {
     for (;;) {
+        uint64_t epoch = 0;
         {
             std::unique_lock lock(mutex_);
             state_changed_.wait(lock, [&] { return bg_work_requested_ || shutting_down_; });
@@ -1133,6 +1446,7 @@ void DB::BackgroundLoop() {
             }
             bg_work_requested_ = false;
             ++bg_active_;
+            epoch = bg_epoch_;
         }
         bool did_work = false;
         std::exception_ptr error;
@@ -1163,11 +1477,18 @@ void DB::BackgroundLoop() {
             }
             if (error) {
                 // Stays until a flush succeeds; stalled writers and
-                // WaitForBackgroundWork() report it.
+                // WaitForBackgroundWork() report it. Not if a stalled writer
+                // asked for a retry after this unit started: the failure is
+                // older than the retry, which must get its own chance.
                 // Moved, not copied: this thread must hold no reference to
                 // the exception once it lets go of mutex_ (the refcount is
                 // invisible to TSan, and a stalled writer may be reading it).
-                bg_error_ = std::move(error);
+                if (epoch == bg_epoch_) {
+                    bg_error_ = std::move(error);
+                } else {
+                    error = nullptr;
+                    bg_work_requested_ = true;  // run the retry
+                }
                 ++stall_stats_.background_errors;
             }
         }
@@ -1190,7 +1511,7 @@ bool DB::BackgroundWorkUnit() {
             bool has_imm = false;
             {
                 std::shared_lock lock(mutex_);
-                has_imm = !imm_.empty();
+                for (const auto& [id, cfd] : cfs_) has_imm |= !cfd->imm.empty();
             }
             if (has_imm) {
                 ScheduleBackgroundWork();
@@ -1205,69 +1526,144 @@ bool DB::BackgroundWorkUnit() {
         }
     }
     const MutableOptions mo = Mutable();
-    if (mo.disable_auto_compactions) {
-        return false;
-    }
     std::unique_lock work(work_mutex_);
     if (manual_compactions_ > 0 || compactions_paused_ ||
-        compactions_.size() >= static_cast<size_t>(mo.max_background_compactions)) {
+        running_compactions_ >= static_cast<size_t>(mo.max_background_compactions)) {
         return false;
     }
-    std::optional<Compaction> c = PickCompaction(*current_, mo.compaction, compact_pointers_, &compactions_);
-    if (!c) {
+    auto picked = PickCompactionLocked();
+    if (!picked) {
         return false;
     }
     ScheduleBackgroundWork();
-    return CompactOrCount(work, *c);
+    return CompactOrCount(work, *picked->first, picked->second);
+}
+
+// The most urgent compaction of any column family: column families are
+// tried in order of their most urgent level's score (universal style:
+// whether it needs one at all), and each picks what doesn't conflict with
+// its own running compactions.
+std::optional<std::pair<ColumnFamilyData*, Compaction>> DB::PickCompactionLocked() {
+    std::vector<std::pair<ColumnFamilyData*, MutableColumnFamilyOptions>> cfs;
+    {
+        std::lock_guard lock(mutable_mutex_);
+        for (const auto& [id, cfd] : cfs_) {
+            if (!cfd->mutable_options.disable_auto_compactions) cfs.emplace_back(cfd.get(), cfd->mutable_options);
+        }
+    }
+    std::vector<std::tuple<double, ColumnFamilyData*, const MutableColumnFamilyOptions*>> ranked;
+    for (const auto& [cfd, cm] : cfs) {
+        std::shared_ptr<const Version> version;
+        {
+            std::shared_lock lock(mutex_);
+            version = cfd->current;
+        }
+        double score = 0;
+        if (cm.compaction.style == CompactionStyle::kUniversal) {
+            score = static_cast<double>(SortedRuns(*version).size()) /
+                    static_cast<double>(std::max(2, cm.compaction.level0_file_num_compaction_trigger));
+        } else {
+            for (int level = 0; level < kNumLevels - 1; ++level) {
+                score = std::max(score, LevelScore(*version, cm.compaction, level, &cfd->compactions));
+            }
+        }
+        ranked.emplace_back(score, cfd, &cm);
+    }
+    std::stable_sort(ranked.begin(), ranked.end(),
+                     [](const auto& a, const auto& b) { return std::get<0>(a) > std::get<0>(b); });
+    for (const auto& [score, cfd, cm] : ranked) {
+        std::shared_ptr<const Version> version;
+        {
+            std::shared_lock lock(mutex_);
+            version = cfd->current;
+        }
+        std::optional<Compaction> c;
+        if (cm->compaction.style == CompactionStyle::kUniversal) {
+            c = PickUniversalCompaction(*version, cm->compaction, &cfd->compactions);
+        } else {
+            c = PickCompaction(*version, cm->compaction, cfd->compact_pointers, &cfd->compactions);
+        }
+        if (c) {
+            c->column_family = cfd->id;
+            return std::pair{cfd, std::move(*c)};
+        }
+    }
+    return std::nullopt;
 }
 
 void DB::Put(const WriteOptions& options, std::string_view key, std::string_view value) {
-    CheckSizes(key, value);
-    WriteBatch batch;
-    batch.Put(key, value);
-    Write(options, batch);
+    Put(options, nullptr, key, value);
 }
 
 void DB::Delete(const WriteOptions& options, std::string_view key) {
-    CheckSizes(key, {});
-    WriteBatch batch;
-    batch.Delete(key);
-    Write(options, batch);
+    Delete(options, nullptr, key);
 }
 
 void DB::Merge(const WriteOptions& options, std::string_view key, std::string_view operand) {
-    if (!options_.merge_operator) throw std::logic_error("DB::Merge needs Options::merge_operator");
-    CheckSizes(key, operand);
-    WriteBatch batch;
-    batch.Merge(key, operand);
-    Write(options, batch);
+    Merge(options, nullptr, key, operand);
 }
 
 void DB::DeleteRange(const WriteOptions& options, std::string_view begin, std::string_view end) {
+    DeleteRange(options, nullptr, begin, end);
+}
+
+void DB::Put(const WriteOptions& options, ColumnFamilyHandle* column_family, std::string_view key,
+             std::string_view value) {
+    const ColumnFamilyData* cfd = Cfd(column_family);
+    CheckSizes(key, value);
+    WriteBatch batch;
+    batch.Put(&cfd->handle, key, value);
+    Write(options, batch);
+}
+
+void DB::Delete(const WriteOptions& options, ColumnFamilyHandle* column_family, std::string_view key) {
+    const ColumnFamilyData* cfd = Cfd(column_family);
+    CheckSizes(key, {});
+    WriteBatch batch;
+    batch.Delete(&cfd->handle, key);
+    Write(options, batch);
+}
+
+void DB::Merge(const WriteOptions& options, ColumnFamilyHandle* column_family, std::string_view key,
+               std::string_view operand) {
+    const ColumnFamilyData* cfd = Cfd(column_family);
+    if (!cfd->options.merge_operator) {
+        throw std::logic_error("DB::Merge needs a merge operator (column family '" + cfd->name + "')");
+    }
+    CheckSizes(key, operand);
+    WriteBatch batch;
+    batch.Merge(&cfd->handle, key, operand);
+    Write(options, batch);
+}
+
+void DB::DeleteRange(const WriteOptions& options, ColumnFamilyHandle* column_family, std::string_view begin,
+                     std::string_view end) {
+    const ColumnFamilyData* cfd = Cfd(column_family);
     CheckSizes(begin, end);
     if (begin > end) throw std::invalid_argument("DeleteRange: begin > end");
     if (begin == end) return;
     WriteBatch batch;
-    batch.DeleteRange(begin, end);
+    batch.DeleteRange(&cfd->handle, begin, end);
     Write(options, batch);
 }
 
 // Takes references under mutex_; reads then go on without it: memtables are
 // safe for lock-free readers and the Version is immutable, so a slow table
 // read never holds up a writer.
-DB::ReadView DB::GetReadView(const ReadOptions& options) const {
+DB::ReadView DB::GetReadView(const ReadOptions& options, const ColumnFamilyData& cfd) const {
     ReadView view;
     std::shared_lock lock(mutex_);
     view.snapshot = options.snapshot.value_or(last_sequence_);
-    view.memtables.reserve(1 + imm_.size());
-    view.memtables.push_back(mem_);
-    for (auto it = imm_.rbegin(); it != imm_.rend(); ++it) view.memtables.push_back(it->mem);
-    view.version = current_;
+    view.memtables.reserve(1 + cfd.imm.size());
+    view.memtables.push_back(cfd.mem);
+    for (auto it = cfd.imm.rbegin(); it != cfd.imm.rend(); ++it) view.memtables.push_back(it->mem);
+    view.version = cfd.current;
     return view;
 }
 
-std::optional<std::string> DB::LookupKey(const ReadView& view, std::string_view key, bool fill_cache) const {
-    LookupState state(key, view.snapshot, options_.merge_operator.get());
+std::optional<std::string> DB::LookupKey(const ColumnFamilyData& cfd, const ReadView& view, std::string_view key,
+                                         bool fill_cache) const {
+    LookupState state(key, view.snapshot, cfd.options.merge_operator.get());
     for (const auto& mem : view.memtables) {
         state.AddCoveringTombstone(mem->MaxCoveringTombstone(key, view.snapshot));
         mem->ForEachVersion(key, view.snapshot, [&](ValueType type, SequenceNumber seq, std::string_view value) {
@@ -1280,8 +1676,8 @@ std::optional<std::string> DB::LookupKey(const ReadView& view, std::string_view 
     return state.Result();
 }
 
-SequenceNumber DB::NewestSequenceForKey(std::string_view key) const {
-    const ReadView view = GetReadView(ReadOptions{});
+SequenceNumber DB::NewestSequenceForKey(const ColumnFamilyData& cfd, std::string_view key) const {
+    const ReadView view = GetReadView(ReadOptions{}, cfd);
     SequenceNumber newest = 0;
     for (const auto& mem : view.memtables) {
         newest = std::max(newest, mem->MaxCoveringTombstone(key, view.snapshot));
@@ -1295,9 +1691,15 @@ SequenceNumber DB::NewestSequenceForKey(std::string_view key) const {
 }
 
 std::optional<std::string> DB::Get(const ReadOptions& options, std::string_view key) const {
+    return Get(options, nullptr, key);
+}
+
+std::optional<std::string> DB::Get(const ReadOptions& options, ColumnFamilyHandle* column_family,
+                                   std::string_view key) const {
+    const ColumnFamilyData& cfd = *Cfd(column_family);
     const auto start = std::chrono::steady_clock::now();
     ScopeExit record{[&] { RecordLatency(LatencyType::kGet, start); }};
-    return LookupKey(GetReadView(options), key, options.fill_cache);
+    return LookupKey(cfd, GetReadView(options, cfd), key, options.fill_cache);
 }
 
 HistogramData DB::GetLatency(LatencyType type) const {
@@ -1306,11 +1708,17 @@ HistogramData DB::GetLatency(LatencyType type) const {
 
 std::vector<std::optional<std::string>> DB::MultiGet(const ReadOptions& options,
                                                      const std::vector<std::string_view>& keys) const {
+    return MultiGet(options, nullptr, keys);
+}
+
+std::vector<std::optional<std::string>> DB::MultiGet(const ReadOptions& options, ColumnFamilyHandle* column_family,
+                                                     const std::vector<std::string_view>& keys) const {
+    const ColumnFamilyData& cfd = *Cfd(column_family);
     std::vector<std::optional<std::string>> out(keys.size());
     if (keys.empty()) return out;
     const auto start = std::chrono::steady_clock::now();
     ScopeExit record{[&] { RecordLatency(LatencyType::kMultiGet, start); }};
-    const ReadView view = GetReadView(options);
+    const ReadView view = GetReadView(options, cfd);
     std::vector<size_t> order(keys.size());
     for (size_t i = 0; i < order.size(); ++i) order[i] = i;
     std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return keys[a] < keys[b]; });
@@ -1320,16 +1728,21 @@ std::vector<std::optional<std::string>> DB::MultiGet(const ReadOptions& options,
             out[i] = out[order[n - 1]];
             continue;
         }
-        out[i] = LookupKey(view, keys[i], options.fill_cache);
+        out[i] = LookupKey(cfd, view, keys[i], options.fill_cache);
     }
     return out;
 }
 
 std::unique_ptr<DBIterator> DB::NewIterator(const ReadOptions& options) const {
-    ReadView view = GetReadView(options);
+    return NewIterator(options, nullptr);
+}
+
+std::unique_ptr<DBIterator> DB::NewIterator(const ReadOptions& options, ColumnFamilyHandle* column_family) const {
+    const ColumnFamilyData& cfd = *Cfd(column_family);
+    ReadView view = GetReadView(options, cfd);
     return NewDBIterator(view.memtables, view.version, view.snapshot, options.lower_bound, options.upper_bound,
                          options.fill_cache, options_.table_options.prefix_extractor, options.prefix_same_as_start,
-                         options_.merge_operator);
+                         cfd.options.merge_operator);
 }
 
 SequenceNumber DB::LastSequence() const {
@@ -1337,14 +1750,16 @@ SequenceNumber DB::LastSequence() const {
     return last_sequence_;
 }
 
-size_t DB::NumImmutableMemTables() const {
+size_t DB::NumImmutableMemTables(ColumnFamilyHandle* column_family) const {
+    const ColumnFamilyData& cfd = *Cfd(column_family);
     std::shared_lock lock(mutex_);
-    return imm_.size();
+    return cfd.imm.size();
 }
 
-size_t DB::ActiveMemTableUsage() const {
+size_t DB::ActiveMemTableUsage(ColumnFamilyHandle* column_family) const {
+    const ColumnFamilyData& cfd = *Cfd(column_family);
     std::shared_lock lock(mutex_);
-    return mem_->ApproximateMemoryUsage();
+    return cfd.mem->ApproximateMemoryUsage();
 }
 
 uint64_t DB::CurrentLogNumber() const {
@@ -1352,45 +1767,55 @@ uint64_t DB::CurrentLogNumber() const {
     return log_number_;
 }
 
-size_t DB::NumTableFiles() const {
-    std::shared_lock lock(mutex_);
-    return current_->TotalFiles();
+uint64_t DB::MinLogNumber() const {
+    std::lock_guard work(work_mutex_);
+    return version_.MinLogNumber();
 }
 
-std::vector<uint64_t> DB::TableFileNumbers() const {
+size_t DB::NumTableFiles(ColumnFamilyHandle* column_family) const {
+    const ColumnFamilyData& cfd = *Cfd(column_family);
+    std::shared_lock lock(mutex_);
+    return cfd.current->TotalFiles();
+}
+
+std::vector<uint64_t> DB::TableFileNumbers(ColumnFamilyHandle* column_family) const {
     std::vector<uint64_t> out;
-    for (const auto& info : LiveTableInfos()) out.push_back(info.number);
+    for (const auto& info : LiveTableInfos(column_family)) out.push_back(info.number);
     return out;
 }
 
-std::vector<TableFileInfo> DB::LiveTableInfos() const {
+std::vector<TableFileInfo> DB::LiveTableInfos(ColumnFamilyHandle* column_family) const {
+    const ColumnFamilyData& cfd = *Cfd(column_family);
     std::shared_lock lock(mutex_);
     std::vector<TableFileInfo> out;
-    for (const auto& level : current_->levels) {
+    for (const auto& level : cfd.current->levels) {
         for (const FileRef& f : level) out.push_back(f->info);
     }
     return out;
 }
 
-size_t DB::NumFilesAtLevel(int level) const {
+size_t DB::NumFilesAtLevel(int level, ColumnFamilyHandle* column_family) const {
     if (level < 0 || level >= kNumLevels) throw std::out_of_range("level");
+    const ColumnFamilyData& cfd = *Cfd(column_family);
     std::shared_lock lock(mutex_);
-    return current_->NumFiles(level);
+    return cfd.current->NumFiles(level);
 }
 
-uint64_t DB::BytesAtLevel(int level) const {
+uint64_t DB::BytesAtLevel(int level, ColumnFamilyHandle* column_family) const {
     if (level < 0 || level >= kNumLevels) throw std::out_of_range("level");
+    const ColumnFamilyData& cfd = *Cfd(column_family);
     std::shared_lock lock(mutex_);
-    return current_->LevelBytes(level);
+    return cfd.current->LevelBytes(level);
 }
 
-std::string DB::LevelSummary() const {
+std::string DB::LevelSummary(ColumnFamilyHandle* column_family) const {
+    const ColumnFamilyData& cfd = *Cfd(column_family);
     std::shared_lock lock(mutex_);
-    const int max_level = std::max(0, current_->MaxLevelWithFiles());
+    const int max_level = std::max(0, cfd.current->MaxLevelWithFiles());
     std::string out;
     for (int level = 0; level <= max_level; ++level) {
         if (level > 0) out += ' ';
-        out += std::to_string(current_->NumFiles(level));
+        out += std::to_string(cfd.current->NumFiles(level));
     }
     return out;
 }
@@ -1453,9 +1878,6 @@ std::vector<SequenceNumber> DB::LiveSnapshotSequences() const {
 }
 
 void DB::MaybeCompact() {
-    if (Mutable().disable_auto_compactions) {
-        return;
-    }
     std::unique_lock work(work_mutex_);
     // Each compaction moves data down and out of an over-budget level, so
     // this terminates; the cap only guards against a bug spinning forever.
@@ -1463,17 +1885,16 @@ void DB::MaybeCompact() {
         if (manual_compactions_ > 0 || compactions_paused_) {
             return;
         }
-        std::optional<Compaction> c =
-                PickCompaction(*current_, Mutable().compaction, compact_pointers_, &compactions_);
-        if (!c || !CompactOrCount(work, *c)) {
+        auto picked = PickCompactionLocked();
+        if (!picked || !CompactOrCount(work, *picked->first, picked->second)) {
             return;
         }
     }
 }
 
-bool DB::CompactOrCount(std::unique_lock<std::mutex>& work, const Compaction& c) {
+bool DB::CompactOrCount(std::unique_lock<std::mutex>& work, ColumnFamilyData& cfd, const Compaction& c) {
     try {
-        RunCompactionLocked(work, c);
+        RunCompactionLocked(work, cfd, c);
         return true;
     } catch (const CompactionAborted&) {
         throw;
@@ -1507,24 +1928,28 @@ bool DB::CompactOrCount(std::unique_lock<std::mutex>& work, const Compaction& c)
 // still live; after 2, leftover inputs are deleted on Open. Readers that
 // still use the old Version keep the input tables open, which on POSIX keeps
 // their data readable after the unlink.
-void DB::RunCompactionLocked(std::unique_lock<std::mutex>& work, const Compaction& c, bool manual) {
+void DB::RunCompactionLocked(std::unique_lock<std::mutex>& work, ColumnFamilyData& cfd, const Compaction& c,
+                             bool manual) {
     const auto start = std::chrono::steady_clock::now();
     VersionEdit edit;
     std::vector<FileRef> added;
     CompactionResult result;
 
     // Releases the inputs (with work_mutex_ held) however this ends.
-    compactions_.Add(c);
+    cfd.compactions.Add(c);
+    ++running_compactions_;
     struct Release {
         DB& db;
+        ColumnFamilyData& cfd;
         std::unique_lock<std::mutex>& work;
         const Compaction& c;
         ~Release() {
             if (!work.owns_lock()) work.lock();
-            db.compactions_.Remove(c);
+            cfd.compactions.Remove(c);
+            --db.running_compactions_;
             db.work_cv_.notify_all();
         }
-    } release{*this, work, c};
+    } release{*this, cfd, work, c};
 
     if (c.IsTrivialMove()) {
         TableFileInfo moved = c.inputs[0][0]->info;
@@ -1536,13 +1961,17 @@ void DB::RunCompactionLocked(std::unique_lock<std::mutex>& work, const Compactio
                 FileMeta{moved, source.pinned_table, source.table_cache, source.lifetime}));
     } else {
         // Step 1.
-        const std::shared_ptr<const Version> base = current_;
+        const std::shared_ptr<const Version> base = cfd.current;
         std::vector<SequenceNumber> snapshots = LiveSnapshotSequences();
+        uint64_t target_file_size = 0;
+        {
+            std::lock_guard lock(mutable_mutex_);
+            target_file_size = cfd.mutable_options.compaction.target_file_size;
+        }
         work.unlock();
-        result = RunCompaction(c, *base, std::move(snapshots), dir_, options_.table_options,
-                               Mutable().compaction.target_file_size, [this] { return next_file_number_++; },
-                               [this] { return ShuttingDown(); },
-                               CompactionHooks{options_.merge_operator.get(), options_.compaction_filter.get(),
+        result = RunCompaction(c, *base, std::move(snapshots), dir_, cfd.table_options, target_file_size,
+                               [this] { return next_file_number_++; }, [this] { return ShuttingDown(); },
+                               CompactionHooks{cfd.options.merge_operator.get(), cfd.options.compaction_filter.get(),
                                                options_.rate_limiter});
         FaultPoint("compaction:after_tables_written");
         try {
@@ -1550,7 +1979,7 @@ void DB::RunCompactionLocked(std::unique_lock<std::mutex>& work, const Compactio
                 for (const FileRef& f : which) edit.DeleteFile(f->info.number);
             }
             for (const auto& meta : result.outputs) {
-                added.push_back(OpenTable(TableFileInfo::FromMeta(meta, c.output_level)));
+                added.push_back(OpenTable(TableFileInfo::FromMeta(meta, c.output_level, cfd.id)));
                 if (options_.paranoid_checks) {
                     added.back()->table()->VerifyChecksums();
                 }
@@ -1559,7 +1988,7 @@ void DB::RunCompactionLocked(std::unique_lock<std::mutex>& work, const Compactio
             work.lock();
             // Validate before committing: the new version must keep the
             // level invariants.
-            (void)current_->Apply(edit.deleted_files, added);
+            (void)cfd.current->Apply(edit.deleted_files, added);
         } catch (...) {
             for (const auto& meta : result.outputs) {
                 std::error_code ec;
@@ -1576,7 +2005,7 @@ void DB::RunCompactionLocked(std::unique_lock<std::mutex>& work, const Compactio
     // Step 3.
     {
         std::unique_lock lock(mutex_);
-        current_ = current_->Apply(edit.deleted_files, added);
+        cfd.current = cfd.current->Apply(edit.deleted_files, added);
         if (c.IsTrivialMove()) {
             ++stats_.trivial_moves;
         } else {
@@ -1590,12 +2019,13 @@ void DB::RunCompactionLocked(std::unique_lock<std::mutex>& work, const Compactio
     state_changed_.notify_all();  // writers stalled on L0 may continue
 
     if (c.IsTrivialMove()) {
-        Logf(log(), "Moved table #%llu (%llu bytes) from L%d to L%d",
+        Logf(log(), "[%s] Moved table #%llu (%llu bytes) from L%d to L%d", cfd.name.c_str(),
              static_cast<unsigned long long>(c.inputs[0][0]->info.number),
              static_cast<unsigned long long>(c.inputs[0][0]->info.file_size), c.level, c.output_level);
     } else {
-        Logf(log(), "Compacted %zu@L%d + %zu@L%d -> %zu@L%d: %llu bytes read, %llu written, %llu entries dropped",
-             c.inputs[0].size(), c.level, c.inputs[1].size(), c.output_level, result.outputs.size(), c.output_level,
+        Logf(log(), "[%s] %sCompacted %zu@L%d + %zu@L%d -> %zu@L%d: %llu bytes read, %llu written, %llu entries dropped",
+             cfd.name.c_str(), c.universal ? "Universal: " : "", c.inputs[0].size(), c.level, c.inputs[1].size(),
+             c.output_level, result.outputs.size(), c.output_level,
              static_cast<unsigned long long>(c.InputBytes()), static_cast<unsigned long long>(result.bytes_written),
              static_cast<unsigned long long>(result.entries_dropped));
     }
@@ -1614,6 +2044,8 @@ void DB::RunCompactionLocked(std::unique_lock<std::mutex>& work, const Compactio
     RecordLatency(LatencyType::kCompaction, start);
     if (!options_.listeners.empty()) {
         CompactionJobInfo job;
+        job.column_family = cfd.name;
+        job.universal = c.universal;
         job.level = c.level;
         job.output_level = c.output_level;
         job.trivial_move = c.IsTrivialMove();
@@ -1647,7 +2079,7 @@ public:
         if (serialize) manual_ = std::unique_lock(db.manual_mutex_);
         std::unique_lock work(db_.work_mutex_);
         ++db_.manual_compactions_;
-        db_.work_cv_.wait(work, [&] { return db_.compactions_.empty(); });
+        db_.work_cv_.wait(work, [&] { return db_.running_compactions_ == 0; });
     }
     ~ManualCompactionGuard() {
         {
@@ -1685,6 +2117,12 @@ int PickIngestLevel(const Version& version, std::string_view smallest, std::stri
 
 IngestInfo DB::IngestExternalFiles(const std::vector<std::filesystem::path>& files,
                                    const IngestExternalFileOptions& ingest_options) {
+    return IngestExternalFiles(nullptr, files, ingest_options);
+}
+
+IngestInfo DB::IngestExternalFiles(ColumnFamilyHandle* column_family, const std::vector<std::filesystem::path>& files,
+                                   const IngestExternalFileOptions& ingest_options) {
+    ColumnFamilyData& cfd = *Cfd(column_family);
     IngestInfo info;
     if (files.empty()) return info;
 
@@ -1744,7 +2182,11 @@ IngestInfo DB::IngestExternalFiles(const std::vector<std::filesystem::path>& fil
     std::lock_guard writer(writer_mutex_);
     ManualCompactionGuard manual(*this, /*serialize=*/false);
     ThrowIfWriteFailedLocked();
-    SwitchMemTableLocked();
+    (void)Cfd(&cfd.handle);  // not dropped meanwhile
+    {
+        std::vector<ColumnFamilyData*> one{&cfd};
+        SwitchMemTablesLocked(&one);
+    }
     {
         std::lock_guard flush(flush_mutex_);
         FlushImmutableMemTablesLocked();
@@ -1762,7 +2204,7 @@ IngestInfo DB::IngestExternalFiles(const std::vector<std::filesystem::path>& fil
     bool committed = false;
     try {
         for (const Input& in : inputs) {
-            sstable::TableFileWriter out(dir_, next_file_number_++, options_.table_options);
+            sstable::TableFileWriter out(dir_, next_file_number_++, cfd.table_options);
             sstable::Table::Iterator it(in.table.get(), /*fill_cache=*/false);
             for (it.SeekToFirst(); it.Valid(); it.Next()) {
                 const sstable::ParsedInternalKey k = sstable::ParseInternalKey(it.key());
@@ -1776,18 +2218,18 @@ IngestInfo DB::IngestExternalFiles(const std::vector<std::filesystem::path>& fil
         VersionEdit edit;
         std::vector<FileRef> added;
         for (size_t i = 0; i < inputs.size(); ++i) {
-            const int level = PickIngestLevel(*current_, inputs[i].smallest, inputs[i].largest);
-            added.push_back(OpenTable(TableFileInfo::FromMeta(written[i], level)));
+            const int level = PickIngestLevel(*cfd.current, inputs[i].smallest, inputs[i].largest);
+            added.push_back(OpenTable(TableFileInfo::FromMeta(written[i], level, cfd.id)));
             edit.AddFile(added.back()->info);
         }
-        (void)current_->Apply({}, added);  // check the level invariants before committing
+        (void)cfd.current->Apply({}, added);  // check the level invariants before committing
         edit.last_sequence = sequence;
         edit.next_file_number = next_file_number_.load();
         LogAndApplyLocked(edit);
         committed = true;
         {
             std::unique_lock lock(mutex_);
-            current_ = current_->Apply({}, added);
+            cfd.current = cfd.current->Apply({}, added);
             last_sequence_ = sequence;
         }
         for (size_t i = 0; i < inputs.size(); ++i) {
@@ -1834,10 +2276,17 @@ IngestInfo DB::IngestExternalFiles(const std::vector<std::filesystem::path>& fil
 
 std::vector<uint64_t> DB::GetApproximateSizes(
         const std::vector<std::pair<std::optional<std::string>, std::optional<std::string>>>& ranges) const {
+    return GetApproximateSizes(nullptr, ranges);
+}
+
+std::vector<uint64_t> DB::GetApproximateSizes(
+        ColumnFamilyHandle* column_family,
+        const std::vector<std::pair<std::optional<std::string>, std::optional<std::string>>>& ranges) const {
+    const ColumnFamilyData& cfd = *Cfd(column_family);
     std::shared_ptr<const Version> version;
     {
         std::shared_lock lock(mutex_);
-        version = current_;
+        version = cfd.current;
     }
     std::vector<uint64_t> out;
     out.reserve(ranges.size());
@@ -1874,26 +2323,37 @@ std::vector<uint64_t> DB::GetApproximateSizes(
     return out;
 }
 
-void DB::CompactLevel(int level) {
+void DB::CompactLevel(int level, ColumnFamilyHandle* column_family) {
     if (level < 0 || level >= kNumLevels - 1) throw std::out_of_range("level");
+    ColumnFamilyData& cfd = *Cfd(column_family);
     ManualCompactionGuard manual(*this);
     std::unique_lock work(work_mutex_);
     ThrowIfWriteFailedLocked();
-    const auto& files = current_->levels[static_cast<size_t>(level)];
+    (void)Cfd(&cfd.handle);  // not dropped meanwhile
+    const auto& files = cfd.current->levels[static_cast<size_t>(level)];
     if (files.empty()) {
         return;
     }
-    RunCompactionLocked(work, SetupCompaction(*current_, level, files), /*manual=*/true);
+    Compaction c = SetupCompaction(*cfd.current, level, files);
+    c.column_family = cfd.id;
+    RunCompactionLocked(work, cfd, c, /*manual=*/true);
 }
 
 void DB::CompactRange(std::optional<std::string_view> begin, std::optional<std::string_view> end) {
+    CompactRange(nullptr, begin, end);
+}
+
+void DB::CompactRange(ColumnFamilyHandle* column_family, std::optional<std::string_view> begin,
+                      std::optional<std::string_view> end) {
+    ColumnFamilyData& cfd = *Cfd(column_family);
     // Switch and flush before pausing automatic compactions: the writer lock
     // may be held by a writer stopped on too many L0 tables, which only an
     // automatic compaction can unblock at that point.
     {
         std::lock_guard writer(writer_mutex_);
         ThrowIfWriteFailedLocked();
-        SwitchMemTableLocked();
+        std::vector<ColumnFamilyData*> one{&cfd};
+        SwitchMemTablesLocked(&one);
     }
     {
         ForegroundWork fg(*this);
@@ -1904,31 +2364,48 @@ void DB::CompactRange(std::optional<std::string_view> begin, std::optional<std::
     ManualCompactionGuard manual(*this);
     std::unique_lock work(work_mutex_);
     ThrowIfWriteFailedLocked();
-
-    // Push the range down one level at a time. Levels below the deepest
-    // non-empty one have nothing to merge with, so the range stops there.
-    // Level 0 always goes at least to level 1 (L0 tables overlap each other,
-    // L1 tables don't).
+    (void)Cfd(&cfd.handle);  // not dropped meanwhile (dropping takes manual_mutex_)
+    CompactionStyle style = CompactionStyle::kLevel;
+    {
+        std::lock_guard lock(mutable_mutex_);
+        style = cfd.mutable_options.compaction.style;
+    }
+    auto run = [&](Compaction c) {
+        c.column_family = cfd.id;
+        RunCompactionLocked(work, cfd, c, /*manual=*/true);
+    };
     const uint64_t first_new_file = next_file_number_;
-    const int max_level = std::max(1, current_->MaxLevelWithFiles());
-    for (int level = 0; level < max_level; ++level) {
-        std::vector<FileRef> inputs = current_->Overlapping(level, begin, end);
-        if (inputs.empty()) {
-            continue;
+
+    int max_level = 0;
+    if (style == CompactionStyle::kUniversal) {
+        // Everything into one sorted run in the last level.
+        if (std::optional<Compaction> c = UniversalFullCompaction(*cfd.current)) run(std::move(*c));
+        max_level = kNumLevels - 1;
+        begin = end = std::nullopt;
+    } else {
+        // Push the range down one level at a time. Levels below the deepest
+        // non-empty one have nothing to merge with, so the range stops
+        // there. Level 0 always goes at least to level 1 (L0 tables overlap
+        // each other, L1 tables don't).
+        max_level = std::max(1, cfd.current->MaxLevelWithFiles());
+        for (int level = 0; level < max_level; ++level) {
+            std::vector<FileRef> inputs = cfd.current->Overlapping(level, begin, end);
+            if (inputs.empty()) {
+                continue;
+            }
+            run(SetupCompaction(*cfd.current, level, std::move(inputs)));
         }
-        const Compaction c = SetupCompaction(*current_, level, std::move(inputs));
-        RunCompactionLocked(work, c, /*manual=*/true);
     }
 
     // The deepest level has nothing below to merge into, so the loop above
     // never rewrites tables that were already there. Rewrite them in place
     // to drop what live snapshots no longer need. Tables this call just
     // wrote are already clean.
-    std::vector<FileRef> bottom = current_->Overlapping(max_level, begin, end);
+    std::vector<FileRef> bottom = cfd.current->Overlapping(max_level, begin, end);
     const bool has_old = std::any_of(bottom.begin(), bottom.end(),
                                      [&](const FileRef& f) { return f->info.number < first_new_file; });
     if (has_old) {
-        RunCompactionLocked(work, SetupInPlaceCompaction(max_level, std::move(bottom)), /*manual=*/true);
+        run(SetupInPlaceCompaction(max_level, std::move(bottom)));
     }
 }
 
@@ -1959,11 +2436,17 @@ std::string Printf(const char* format, ...) {
 }  // namespace
 
 std::optional<std::string> DB::GetProperty(std::string_view name) const {
+    return GetProperty(nullptr, name);
+}
+
+std::optional<std::string> DB::GetProperty(ColumnFamilyHandle* column_family, std::string_view name) const {
     constexpr std::string_view kPrefix = "kv.";
     if (!name.starts_with(kPrefix)) return std::nullopt;
     const std::string_view what = name.substr(kPrefix.size());
+    const ColumnFamilyData& cfd = *Cfd(column_family);
 
     std::shared_ptr<const Version> version;
+    std::vector<std::pair<std::string, std::shared_ptr<const Version>>> all_versions;
     size_t mem_usage = 0;
     size_t imm_count = 0;
     size_t imm_usage = 0;
@@ -1973,10 +2456,13 @@ std::optional<std::string> DB::GetProperty(std::string_view name) const {
     WriteStats writes;
     {
         std::shared_lock lock(mutex_);
-        version = current_;
-        mem_usage = mem_->ApproximateMemoryUsage();
-        imm_count = imm_.size();
-        for (const auto& imm : imm_) imm_usage += imm.mem->ApproximateMemoryUsage();
+        version = cfd.current;
+        for (const auto& [id, c] : cfs_) {
+            all_versions.emplace_back(c->name, c->current);
+            mem_usage += c->mem->ApproximateMemoryUsage();
+            imm_count += c->imm.size();
+            for (const auto& imm : c->imm) imm_usage += imm.mem->ApproximateMemoryUsage();
+        }
         last_sequence = last_sequence_;
         compaction = stats_;
         stalls = stall_stats_;
@@ -2007,16 +2493,21 @@ std::optional<std::string> DB::GetProperty(std::string_view name) const {
     if (what == "read-only") {
         return IsReadOnly() ? "1: " + ReadOnlyReason() : std::string("0");
     }
+    if (what == "column-families") {
+        std::string out;
+        for (const auto& [cf_name, v] : all_versions) out += cf_name + "\n";
+        return out;
+    }
 
-    auto levels = [&] {
+    auto levels_of = [&](const Version& v) {
         std::string out = "Level  Files        Size\n";
         for (int level = 0; level < kNumLevels; ++level) {
-            if (level > 0 && level > version->MaxLevelWithFiles()) break;
-            out += Printf("L%-5d %5zu %11s\n", level, version->NumFiles(level),
-                          FormatBytes(version->LevelBytes(level)).c_str());
+            if (level > 0 && level > v.MaxLevelWithFiles()) break;
+            out += Printf("L%-5d %5zu %11s\n", level, v.NumFiles(level), FormatBytes(v.LevelBytes(level)).c_str());
         }
         return out;
     };
+    auto levels = [&] { return levels_of(*version); };
     if (what == "levels") return levels();
     if (what == "sstables") {
         std::string out;
@@ -2035,7 +2526,11 @@ std::optional<std::string> DB::GetProperty(std::string_view name) const {
     if (what == "stats") {
         const TableCacheStats tables = table_cache_->Stats();
         std::string out = "** kvstore stats **\n";
-        out += levels();
+        if (all_versions.size() == 1) {
+            out += levels();
+        } else {
+            for (const auto& [cf_name, v] : all_versions) out += "Column family '" + cf_name + "':\n" + levels_of(*v);
+        }
         out += Printf("Memtables: active %s, %zu waiting to flush (%s)\n", FormatBytes(mem_usage).c_str(), imm_count,
                       FormatBytes(imm_usage).c_str());
         out += Printf("Last sequence: %llu, live snapshots: %zu\n", static_cast<unsigned long long>(last_sequence),
@@ -2081,14 +2576,111 @@ std::optional<std::string> DB::GetProperty(std::string_view name) const {
 }
 
 void DB::VerifyChecksums() const {
-    std::shared_ptr<const Version> version;
+    std::vector<std::shared_ptr<const Version>> versions;
     {
         std::shared_lock lock(mutex_);
-        version = current_;
+        for (const auto& [id, cfd] : cfs_) versions.push_back(cfd->current);
     }
-    for (const auto& level : version->levels) {
-        for (const FileRef& f : level) {
-            f->table()->VerifyChecksums();
+    for (const auto& version : versions) {
+        for (const auto& level : version->levels) {
+            for (const FileRef& f : level) {
+                f->table()->VerifyChecksums();
+            }
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Column families
+// ---------------------------------------------------------------------------
+
+std::shared_ptr<const MergeOperator> DB::MergeOperatorOf(ColumnFamilyHandle* column_family) const {
+    return Cfd(column_family)->options.merge_operator;
+}
+
+ColumnFamilyHandle* DB::DefaultColumnFamily() const {
+    return &default_cf_->handle;
+}
+
+ColumnFamilyHandle* DB::GetColumnFamily(std::string_view name) const {
+    std::shared_lock lock(mutex_);
+    for (const auto& [id, cfd] : cfs_) {
+        if (cfd->name == name) return &cfd->handle;
+    }
+    return nullptr;
+}
+
+std::vector<ColumnFamilyHandle*> DB::GetColumnFamilies() const {
+    std::vector<ColumnFamilyHandle*> out;
+    for (const CfdRef& cfd : LiveColumnFamilies()) out.push_back(&cfd->handle);
+    return out;
+}
+
+// A new column family is empty: it needs no WAL older than the current one
+// (its log number), and it is durable once the manifest edit is.
+ColumnFamilyHandle* DB::CreateColumnFamily(const std::string& name, const ColumnFamilyOptions& options) {
+    ValidateColumnFamilyName(name);
+    ValidateColumnFamily(ColumnFamilyPart(options));
+    std::lock_guard writer(writer_mutex_);
+    ThrowIfWriteFailedLocked();
+    std::lock_guard work(work_mutex_);
+    for (const auto& [id, cfd] : cfs_) {
+        if (cfd->name == name) throw std::invalid_argument("column family '" + name + "' already exists");
+    }
+    const uint32_t id = version_.max_column_family + 1;
+    VersionEdit edit;
+    edit.added_column_families.emplace(id, name);
+    edit.max_column_family = id;
+    edit.SetLogNumber(id, log_number_);
+    edit.next_file_number = next_file_number_.load();
+    LogAndApplyLocked(edit);
+    const CfdRef cfd = AddColumnFamilyLocked(id, name, options);
+    Logf(log(), "Created column family '%s' (#%u)%s", name.c_str(), id,
+         options.compaction.style == CompactionStyle::kUniversal ? ", universal compaction" : "");
+    return &cfd->handle;
+}
+
+// Dropping commits one manifest edit that removes the column family and
+// all its tables; the files go once no reader (iterator, snapshot read)
+// still uses them. Its WAL data is skipped by recovery from then on.
+void DB::DropColumnFamily(ColumnFamilyHandle* column_family) {
+    ColumnFamilyData* cfd = Cfd(column_family);
+    if (cfd->id == kDefaultColumnFamilyId) {
+        throw std::invalid_argument("the default column family can't be dropped");
+    }
+    // Every lock: no manual compaction, writer, flush or compaction may be
+    // working on it. (The pause comes after the writer lock, so a writer
+    // stopped on L0 can't hold it up.)
+    std::lock_guard manual(manual_mutex_);
+    std::lock_guard writer(writer_mutex_);
+    ThrowIfWriteFailedLocked();
+    std::lock_guard flush(flush_mutex_);
+    ManualCompactionGuard pause(*this, /*serialize=*/false);
+    (void)Cfd(column_family);  // not dropped meanwhile by another thread
+    std::shared_ptr<const Version> old;
+    uint64_t min_log = 0;
+    {
+        std::lock_guard work(work_mutex_);
+        VersionEdit edit;
+        edit.dropped_column_families.insert(cfd->id);
+        edit.next_file_number = next_file_number_.load();
+        LogAndApplyLocked(edit);
+        std::unique_lock lock(mutex_);
+        cfd->dropped = true;
+        cfs_.erase(cfd->id);
+        old = std::exchange(cfd->current, std::make_shared<Version>());
+        cfd->mem = std::make_shared<MemTable>();
+        cfd->imm.clear();
+        min_log = version_.MinLogNumber();
+    }
+    size_t tables = 0;
+    for (const auto& level : old->levels) {
+        for (const FileRef& f : level) {
+            if (f->lifetime) f->lifetime->MarkObsolete();
+            ++tables;
+        }
+    }
+    Logf(log(), "Dropped column family '%s' (#%u, %zu tables)", cfd->name.c_str(), cfd->id, tables);
+    DeleteObsoleteWals(min_log);
+    state_changed_.notify_all();
 }

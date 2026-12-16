@@ -10,9 +10,16 @@ An embedded key-value store for C++20, built as a log-structured merge tree
   their writes share one WAL append and one `fdatasync`.
 - **Snapshots and range scans.** Iterators go forward and backward, can be
   bounded to a key range, and see a fixed point-in-time view.
-- **Leveled compaction on a thread pool.** Flushes never wait behind a
-  compaction, and several compactions run at once on key ranges that don't
-  overlap. Writes slow down, then stop, only when all of that falls behind.
+- **Column families.** Separate keyspaces in one database, each with its
+  own memtable, levels and compaction settings, sharing one WAL. A batch
+  that spans several families is still atomic, and families can be created
+  and dropped while the database is open.
+- **Leveled or universal compaction on a thread pool.** Leveled keeps reads
+  and space tight; universal (size-tiered) writes each byte fewer times.
+  The style is chosen per column family and can change at runtime. Flushes
+  never wait behind a compaction, and several compactions run at once on
+  key ranges that don't overlap. Writes slow down, then stop, only when all
+  of that falls behind.
 - **Optimistic transactions.** Read your own uncommitted writes (point reads
   and iterators), then commit atomically; the commit fails cleanly if
   another writer changed a key you wrote or read with `GetForUpdate`.
@@ -130,6 +137,8 @@ every option and method.
 | Call | What it does |
 |---|---|
 | `DB::Open(options, dir)` | Opens or creates a database. Recovers from the WAL and manifest after a crash. Holds an exclusive lock on `dir/LOCK` (`flock`, or `LockFileEx` on Windows). |
+| `DB::Open(options, dir, descriptors)` | Same, with per-column-family options (`ColumnFamilyDescriptor{name, options}`); with `create_missing_column_families` it creates the ones that don't exist. `DB::ListColumnFamilies(dir)` names them without opening. |
+| `CreateColumnFamily(name, options)` / `DropColumnFamily(handle)` | Add an empty column family, or remove one and all its data, while the database is open. `GetColumnFamily(name)` and `DefaultColumnFamily()` return handles; every read, write, iterator, compaction and property call has an overload that takes one. |
 | `Put` / `Delete` / `Write(batch)` | Writes. `WriteOptions::sync` waits for `fdatasync`. |
 | `DeleteRange(begin, end)` | Deletes every key in `[begin, end)` with one range tombstone, whatever the range's size. |
 | `Merge(key, operand)` | Stores an operand. Readers and compaction combine operands through `Options::merge_operator`. See [`merge_operator.hpp`](src/engine/merge_operator.hpp). |
@@ -140,7 +149,7 @@ every option and method.
 | `BeginTransaction()` | Optimistic transaction: `Get`, `GetForUpdate`, `Put`, `Delete`, `Merge`, `NewIterator`, `Commit`, `Rollback`. See [`transaction.hpp`](src/engine/transaction.hpp). |
 | `IngestExternalFiles(files)` | Adds tables written by [`SstFileWriter`](src/engine/sst_file_writer.hpp), atomically, newer than every earlier write. |
 | `GetApproximateSizes(ranges)` | Disk bytes used by each key range, from the table indexes. |
-| `SetOptions(m)`, `GetMutableOptions()` | Change the write buffer size, stall triggers, compaction budgets and parallelism while open. |
+| `SetOptions(m)`, `GetMutableOptions()` | Change the write buffer size, stall triggers, compaction budgets and parallelism while open. `SetColumnFamilyOptions(cf, m)` does the same for one column family, including its compaction style. |
 | `DB::Repair(dir)`, `DB::Destroy(dir)` | Rebuild a lost or damaged manifest from the tables and WALs; delete a database. |
 | `Flush()`, `CompactRange(begin, end)` | Manual flush and compaction. |
 | `CreateCheckpoint(dir)` | Writes an openable copy of the DB: tables are hard-linked, the WALs copied. Writers pause only while the WALs are copied. |
@@ -159,7 +168,8 @@ every option and method.
 | `max_open_files` | 1000 | At most `max_open_files - 10` tables stay open. Keep it under `ulimit -n`. |
 | `table_options.compression` | Snappy if built in | `kNone`, `kSnappy` or `kZstd`, per block. |
 | `table_options.bloom_bits_per_key` | 10 | About 1% false positives. 0 turns bloom filters off. |
-| `compaction.*` | | L0 trigger, level size budget and multiplier, target file size. |
+| `compaction.*` | | Style (`kLevel` or `kUniversal`), L0 trigger (in universal style: the most sorted runs), level size budget and multiplier, target file size, and `universal.*` (size ratio, merge width, size amplification limit; see [`column_family.hpp`](src/engine/column_family.hpp)). |
+| `max_total_wal_size` | 4 × the write buffers | Once the WALs add up to more, the column families that keep the oldest one alive are flushed, so a rarely written family doesn't pin old WALs forever. |
 | `level0_slowdown_writes_trigger` / `level0_stop_writes_trigger` | 8 / 12 | Write throttling when L0 piles up. |
 | `info_log` | `dir/LOG` | Human-readable event log. The previous run's log is kept as `LOG.old`. Pass a `NullLogger` to turn it off. |
 | `paranoid_checks` | off | Verify every table on `Open`, and read back every new table before it is committed. |
@@ -209,9 +219,9 @@ work is retried. If flushes keep failing, writers stall and then throw
 
 | File | Contents |
 |---|---|
-| `NNNNNN.log` | WAL for one memtable. CRC32-framed records; a batch is one record. |
+| `NNNNNN.log` | WAL shared by every column family's memtable. CRC32-framed records; a batch is one record, and its updates of non-default families carry the family's id. |
 | `NNNNNN.sst` | Sorted table: data blocks, index, then meta blocks found through a metaindex (bloom filter, range tombstones, properties such as the prefix extractor's name), and a footer. Each block is checksummed; data blocks may be compressed. Format v1 tables (no metaindex) are still read. |
-| `MANIFEST-NNNNNN` | Log of version edits: live tables per level, WAL number, sequence. |
+| `MANIFEST-NNNNNN` | Log of version edits: column families, live tables per family and level, the oldest WAL each family still needs, sequence. |
 | `CURRENT` | Name of the live manifest, replaced atomically. |
 | `LOCK`, `LOG`, `LOG.old` | Process lock, info log. |
 
@@ -235,12 +245,14 @@ must be closed) or on single files:
 ```
 
 `kv_tool --help` lists the rest: `put`, `delete`, `verify`, `compact`,
-`approximate_size`, `wal_dump`, `destroy`.
+`approximate_size`, `wal_dump`, `destroy`, and `list_column_families`,
+`create_column_family`, `drop_column_family`. Commands that read or write
+data take `--cf=NAME` to work on a column family other than the default.
 
 ## Testing
 
 ```sh
-ctest --test-dir build -j                          # everything (about 580 tests)
+ctest --test-dir build -j                          # everything (about 630 tests)
 ./build/unit_tests --gtest_filter='DiskError*'     # one area
 ```
 
@@ -258,10 +270,15 @@ What the suite covers:
     soak that checks no acknowledged write is ever lost.
 - **Crash test.** `tests/test_crash.cpp` SIGKILLs a writer process at random
   points and checks the recovered state against the writes it acknowledged.
+  Every write also goes, in the same batch, to a second column family with
+  a smaller memtable and universal compaction; after each crash the two
+  must match exactly.
 - **Stress.** `db_stress` runs concurrent puts, deletes, range deletes,
   reads, MultiGets, scans, snapshots, transactions and compactions against
   an exact model, with reopens. Shared counters incremented by racing
-  transactions must add up exactly.
+  transactions must add up exactly. It spreads the work over three column
+  families (one of them universal), writes atomic batches across them, and
+  creates and drops scratch column families while the other threads write.
 - **Concurrency.** Parallel compactions are checked with gated background
   threads (a flush completes while a compaction is stuck; three
   compactions run at once), and with concurrent writers against a model.

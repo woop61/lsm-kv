@@ -13,14 +13,21 @@
 // and whose iterator must show its own writes), and increments of a few
 // shared counters ("zc0".."zc7", outside the owned key space) that race
 // with every other thread, retry on conflicts, and must add up exactly.
-// Thread 0 also
-// compacts now and then. The run is split into rounds; between rounds the
+// Thread 0 also compacts now and then.
+//
+// Column families (--column_families=N, default 3): every operation picks
+// one, and the model is kept per column family; with --universal (the
+// default) the last one uses universal compaction. Threads also write
+// atomic batches that put the same key in every column family, and check
+// the copies through one snapshot. Thread 0 creates, fills, checks and
+// drops scratch column families while the others write. The run is split into rounds; between rounds the
 // whole database is verified (Get on every key, a forward and a reverse
 // full scan), closed, and reopened, sometimes with a different compression
 // codec. Exits 1 on the first mismatches, after printing them.
 //
 // Crash writer mode: applies crash_ops::OpAt(seed, i) for i = start, ...
-// forever and prints "i" on stdout after each one returns. Used by the
+// forever (to the default column family and, atomically, to "mirror") and
+// prints "i" on stdout after each one returns. Used by the
 // crash test (tests/test_crash.cpp), which SIGKILLs it at random times.
 
 #include "engine/db.hpp"
@@ -59,6 +66,8 @@ struct Config {
     size_t cache_size = 256 * 1024;
     bool background = true;
     bool sync = false;
+    int column_families = 3;
+    bool universal = true;
 };
 
 std::string Key(int k) {
@@ -89,7 +98,8 @@ std::string Show(const std::optional<std::string>& v) {
 
 struct Counters {
     std::atomic<uint64_t> puts{0}, merges{0}, deletes{0}, range_deletes{0}, gets{0}, multi_gets{0}, scans{0},
-            snapshot_reads{0}, compactions{0}, transactions{0}, increments{0}, conflicts{0};
+            snapshot_reads{0}, compactions{0}, transactions{0}, increments{0}, conflicts{0}, cross_cf_batches{0},
+            cf_churn{0};
 };
 
 // Keys per ownership block (see the file comment).
@@ -113,6 +123,8 @@ ReadOptions OwnedKeysOnly() {
 // touches entries with Owner(k) == t while workers run.
 using Model = std::vector<std::optional<std::string>>;
 
+std::string CfName(int i) { return i == 0 ? std::string(kDefaultColumnFamilyName) : "cf" + std::to_string(i); }
+
 Options MakeOptions(const Config& c, sstable::CompressionType codec) {
     Options o;
     o.write_buffer_size = c.write_buffer_size;
@@ -127,8 +139,21 @@ Options MakeOptions(const Config& c, sstable::CompressionType codec) {
     return o;
 }
 
-void Worker(DB& db, const Config& c, int t, Model& model, Failures& failures, Counters& counters,
-            std::chrono::steady_clock::time_point deadline, uint64_t round) {
+std::vector<ColumnFamilyDescriptor> MakeDescriptors(const Config& c, const Options& o) {
+    std::vector<ColumnFamilyDescriptor> out;
+    for (int i = 0; i < c.column_families; ++i) {
+        ColumnFamilyDescriptor d{CfName(i), o.DefaultColumnFamilyOptions()};
+        if (i > 0 && i == c.column_families - 1 && c.universal) {
+            d.options.compaction.style = CompactionStyle::kUniversal;
+        }
+        if (i % 2 == 1) d.options.write_buffer_size = c.write_buffer_size / 2;  // flush at different times
+        out.push_back(std::move(d));
+    }
+    return out;
+}
+
+void Worker(DB& db, const Config& c, int t, const std::vector<ColumnFamilyHandle*>& cfs, std::vector<Model>& models,
+            Failures& failures, Counters& counters, std::chrono::steady_clock::time_point deadline, uint64_t round) {
     std::mt19937_64 rng(c.seed * 7919 + static_cast<uint64_t>(t) * 104729 + round);
     const WriteOptions wo{.sync = c.sync};
     uint64_t counter = 0;
@@ -153,13 +178,56 @@ void Worker(DB& db, const Config& c, int t, Model& model, Failures& failures, Co
         return Owner(k, c.threads) == t ? k : -1;
     };
 
+    uint64_t churn = 0;
     while (std::chrono::steady_clock::now() < deadline && !failures.failed()) {
         const uint64_t dice = rng() % 100;
+        const size_t ci = static_cast<size_t>(rng() % cfs.size());
+        ColumnFamilyHandle* const cf = cfs[ci];
+        Model& model = models[ci];
         try {
-            if (dice < 37) {
+            if (dice < 3 && cfs.size() > 1) {
+                // Atomic batch: the same key in every column family, then
+                // read back through one snapshot.
+                const int k = own_key();
+                WriteBatch batch;
+                std::vector<std::string> values;
+                for (size_t i = 0; i < cfs.size(); ++i) {
+                    values.push_back(new_value(k) + "/cf" + std::to_string(i));
+                    batch.Put(cfs[i], Key(k), values.back());
+                }
+                db.Write(wo, batch);
+                for (size_t i = 0; i < cfs.size(); ++i) models[i][static_cast<size_t>(k)] = values[i];
+                auto snap = db.GetSnapshot();
+                ReadOptions ro;
+                ro.snapshot = snap->sequence();
+                for (size_t i = 0; i < cfs.size(); ++i) {
+                    const auto got = db.Get(ro, cfs[i], Key(k));
+                    if (got != values[i]) {
+                        failures.Add("batch copy in " + CfName(static_cast<int>(i)) + " of " + Key(k) + " = " +
+                                     Show(got) + ", want " + Show(values[i]));
+                    }
+                }
+                ++counters.cross_cf_batches;
+            } else if (dice < 4 && t == 0) {
+                // Scratch column family: create, fill, check, drop, while
+                // the other threads keep writing.
+                const std::string name = "scratch_" + std::to_string(round) + "_" + std::to_string(churn++);
+                ColumnFamilyOptions o;
+                o.write_buffer_size = 8 * 1024;
+                o.compaction.style = rng() % 2 ? CompactionStyle::kUniversal : CompactionStyle::kLevel;
+                ColumnFamilyHandle* scratch = db.CreateColumnFamily(name, o);
+                const int n = 50 + static_cast<int>(rng() % 400);
+                for (int i = 0; i < n; ++i) db.Put(wo, scratch, Key(i), name);
+                if (rng() % 2) db.Flush();
+                for (int i = 0; i < n; i += 7) {
+                    if (db.Get({}, scratch, Key(i)) != name) failures.Add("scratch column family " + name + " lost " + Key(i));
+                }
+                db.DropColumnFamily(scratch);
+                ++counters.cf_churn;
+            } else if (dice < 37) {
                 const int k = own_key();
                 std::string v = new_value(k);
-                db.Put(wo, Key(k), v);
+                db.Put(wo, cf, Key(k), v);
                 model[static_cast<size_t>(k)] = std::move(v);
                 ++counters.puts;
             } else if (dice < 45) {
@@ -168,12 +236,12 @@ void Worker(DB& db, const Config& c, int t, Model& model, Failures& failures, Co
                 const int k = own_key();
                 const std::string op = "m" + std::to_string(counter++) + "k" + std::to_string(k);
                 auto& cur = model[static_cast<size_t>(k)];
-                db.Merge(wo, Key(k), op);
+                db.Merge(wo, cf, Key(k), op);
                 cur = cur ? *cur + "," + op : op;
                 ++counters.merges;
             } else if (dice < 57) {
                 const int k = own_key();
-                db.Delete(wo, Key(k));
+                db.Delete(wo, cf, Key(k));
                 model[static_cast<size_t>(k)].reset();
                 ++counters.deletes;
             } else if (dice < 60) {
@@ -182,14 +250,14 @@ void Worker(DB& db, const Config& c, int t, Model& model, Failures& failures, Co
                 const int base = own_block() * kBlock;
                 const int a = static_cast<int>(rng() % kBlock);
                 const int b = a + 1 + static_cast<int>(rng() % static_cast<uint64_t>(kBlock - a));
-                db.DeleteRange(wo, Key(base + a), Key(base + b));
+                db.DeleteRange(wo, cf, Key(base + a), Key(base + b));
                 for (int k = base + a; k < base + b && k < c.keys; ++k) model[static_cast<size_t>(k)].reset();
                 ++counters.range_deletes;
             } else if (dice < 66) {
                 std::vector<std::string> keys;
                 for (int i = 0; i < 8; ++i) keys.push_back(Key(own_key()));
                 const std::vector<std::string_view> views(keys.begin(), keys.end());
-                const auto got = db.MultiGet({}, views);
+                const auto got = db.MultiGet({}, cf, views);
                 for (size_t i = 0; i < keys.size(); ++i) {
                     const auto& want = model[static_cast<size_t>(std::stoi(keys[i].substr(1)))];
                     if (got[i] != want) failures.Add("MultiGet(" + keys[i] + ") = " + Show(got[i]) + ", want " + Show(want));
@@ -199,7 +267,7 @@ void Worker(DB& db, const Config& c, int t, Model& model, Failures& failures, Co
                 const int k = own_key();
                 ReadOptions ro;
                 ro.fill_cache = rng() % 4 != 0;
-                const auto got = db.Get(ro, Key(k));
+                const auto got = db.Get(ro, cf, Key(k));
                 if (got != model[static_cast<size_t>(k)]) {
                     failures.Add("Get(" + Key(k) + ") = " + Show(got) + ", want " +
                                  Show(model[static_cast<size_t>(k)]));
@@ -221,33 +289,33 @@ void Worker(DB& db, const Config& c, int t, Model& model, Failures& failures, Co
                 const int n = 1 + static_cast<int>(rng() % 5);
                 for (int i = 0; i < n; ++i) {
                     const int k = base + static_cast<int>(rng() % static_cast<uint64_t>(limit - base));
-                    const auto got = txn->GetForUpdate({}, Key(k));
+                    const auto got = txn->GetForUpdate({}, cf, Key(k));
                     if (got != current(k)) {
                         failures.Add("txn GetForUpdate(" + Key(k) + ") = " + Show(got) + ", want " + Show(current(k)));
                     }
                     switch (rng() % 3) {
                         case 0: {
                             std::string v = new_value(k);
-                            txn->Put(Key(k), v);
+                            txn->Put(cf, Key(k), v);
                             after[k] = std::move(v);
                             break;
                         }
                         case 1: {
                             const std::string op = "x" + std::to_string(counter++);
                             const auto cur = current(k);
-                            txn->Merge(Key(k), op);
+                            txn->Merge(cf, Key(k), op);
                             after[k] = cur ? *cur + "," + op : op;
                             break;
                         }
                         default:
-                            txn->Delete(Key(k));
+                            txn->Delete(cf, Key(k));
                             after[k].reset();
                     }
                 }
                 ReadOptions ro;
                 ro.lower_bound = Key(base);
                 ro.upper_bound = Key(limit);
-                auto it = txn->NewIterator(ro);
+                auto it = txn->NewIterator(ro, cf);
                 int expect = base;
                 for (it->SeekToFirst(); it->Valid(); it->Next()) {
                     const int k = std::stoi(std::string(it->key().substr(1)));
@@ -295,7 +363,7 @@ void Worker(DB& db, const Config& c, int t, Model& model, Failures& failures, Co
                 // model's value, and nothing owned that the model lacks.
                 const int start = static_cast<int>(rng() % static_cast<uint64_t>(c.keys));
                 const bool forward = rng() % 2 == 0;
-                auto it = db.NewIterator(OwnedKeysOnly());
+                auto it = db.NewIterator(OwnedKeysOnly(), cf);
                 if (forward) {
                     it->Seek(Key(start));
                 } else {
@@ -350,7 +418,7 @@ void Worker(DB& db, const Config& c, int t, Model& model, Failures& failures, Co
                 }
                 for (const auto& [k, old] : before) {
                     std::string v = new_value(k);
-                    db.Put(wo, Key(k), v);
+                    db.Put(wo, cf, Key(k), v);
                     model[static_cast<size_t>(k)] = std::move(v);
                     ++counters.puts;
                 }
@@ -361,7 +429,7 @@ void Worker(DB& db, const Config& c, int t, Model& model, Failures& failures, Co
                 std::map<int, std::optional<std::string>> want;
                 for (const auto& [k, old] : before) want.emplace(k, old);
                 for (const auto& [k, old] : want) {
-                    const auto got = db.Get(ro, Key(k));
+                    const auto got = db.Get(ro, cf, Key(k));
                     if (got != old) {
                         failures.Add("snapshot Get(" + Key(k) + ") = " + Show(got) + ", want " + Show(old));
                     }
@@ -371,7 +439,7 @@ void Worker(DB& db, const Config& c, int t, Model& model, Failures& failures, Co
                 const int a = static_cast<int>(rng() % static_cast<uint64_t>(c.keys));
                 const std::string begin = Key(a);
                 const std::string end = Key(a + c.keys / 10);
-                db.CompactRange(begin, end);
+                db.CompactRange(cf, begin, end);
                 ++counters.compactions;
             }
         } catch (const std::exception& e) {
@@ -380,7 +448,11 @@ void Worker(DB& db, const Config& c, int t, Model& model, Failures& failures, Co
     }
 }
 
-void VerifyAll(DB& db, const Model& model, Failures& failures, const Counters& counters) {
+void VerifyColumnFamily(DB& db, ColumnFamilyHandle* cf, const Model& model, Failures& failures);
+
+void VerifyAll(DB& db, const std::vector<ColumnFamilyHandle*>& cfs, const std::vector<Model>& models,
+               Failures& failures, const Counters& counters) {
+    for (size_t i = 0; i < cfs.size(); ++i) VerifyColumnFamily(db, cfs[i], models[i], failures);
     uint64_t sum = 0;
     for (int i = 0; i < kCounters; ++i) {
         if (auto v = db.Get({}, CounterKey(i))) sum += std::stoull(*v);
@@ -389,20 +461,24 @@ void VerifyAll(DB& db, const Model& model, Failures& failures, const Counters& c
         failures.Add("counters add up to " + std::to_string(sum) + ", want " +
                      std::to_string(counters.increments.load()));
     }
+}
+
+void VerifyColumnFamily(DB& db, ColumnFamilyHandle* cf, const Model& model, Failures& failures) {
+    const std::string where = " in " + cf->name();
     for (size_t k = 0; k < model.size(); ++k) {
-        const auto got = db.Get({}, Key(static_cast<int>(k)));
-        if (got != model[k]) failures.Add("verify Get(" + Key(static_cast<int>(k)) + ") = " + Show(got) +
+        const auto got = db.Get({}, cf, Key(static_cast<int>(k)));
+        if (got != model[k]) failures.Add("verify Get(" + Key(static_cast<int>(k)) + ")" + where + " = " + Show(got) +
                                           ", want " + Show(model[k]));
     }
     std::map<std::string, std::string> expected;
     for (size_t k = 0; k < model.size(); ++k) {
         if (model[k]) expected.emplace(Key(static_cast<int>(k)), *model[k]);
     }
-    auto it = db.NewIterator(OwnedKeysOnly());
+    auto it = db.NewIterator(OwnedKeysOnly(), cf);
     auto e = expected.begin();
     for (it->SeekToFirst(); it->Valid(); it->Next(), ++e) {
         if (e == expected.end() || e->first != it->key() || e->second != it->value()) {
-            failures.Add("forward scan diverges at " + std::string(it->key()));
+            failures.Add("forward scan diverges at " + std::string(it->key()) + where);
             return;
         }
     }
@@ -410,7 +486,7 @@ void VerifyAll(DB& db, const Model& model, Failures& failures, const Counters& c
     auto r = expected.rbegin();
     for (it->SeekToLast(); it->Valid(); it->Prev(), ++r) {
         if (r == expected.rend() || r->first != it->key() || r->second != it->value()) {
-            failures.Add("reverse scan diverges at " + std::string(it->key()));
+            failures.Add("reverse scan diverges at " + std::string(it->key()) + where);
             return;
         }
     }
@@ -430,7 +506,7 @@ int RunStress(const Config& c) {
     }
     fs::remove_all(dir);
 
-    Model model(static_cast<size_t>(c.keys));
+    std::vector<Model> models(static_cast<size_t>(c.column_families), Model(static_cast<size_t>(c.keys)));
     Failures failures;
     Counters counters;
     const auto round_time = std::chrono::duration<double>(c.seconds / c.rounds);
@@ -439,24 +515,34 @@ int RunStress(const Config& c) {
     const auto start = std::chrono::steady_clock::now();
     for (int round = 0; round < c.rounds && !failures.failed(); ++round) {
         const auto codec = codecs[rng() % codecs.size()];
-        auto db = DB::Open(MakeOptions(c, codec), dir);
-        VerifyAll(*db, model, failures, counters);  // what the previous round left
+        Options o = MakeOptions(c, codec);
+        o.create_missing_column_families = true;
+        auto db = DB::Open(o, dir, MakeDescriptors(c, o));
+        std::vector<ColumnFamilyHandle*> cfs;
+        for (int i = 0; i < c.column_families; ++i) cfs.push_back(db->GetColumnFamily(CfName(i)));
+        if (db->GetColumnFamilies().size() != cfs.size()) {
+            failures.Add("reopened with " + std::to_string(db->GetColumnFamilies().size()) +
+                         " column families (scratch ones survived a drop?)");
+        }
+        VerifyAll(*db, cfs, models, failures, counters);  // what the previous round left
         const auto deadline =
                 std::chrono::steady_clock::now() + std::chrono::duration_cast<std::chrono::nanoseconds>(round_time);
         std::vector<std::thread> threads;
         for (int t = 0; t < c.threads; ++t) {
-            threads.emplace_back(Worker, std::ref(*db), std::cref(c), t, std::ref(model), std::ref(failures),
-                                 std::ref(counters), deadline, static_cast<uint64_t>(round));
+            threads.emplace_back(Worker, std::ref(*db), std::cref(c), t, std::cref(cfs), std::ref(models),
+                                 std::ref(failures), std::ref(counters), deadline, static_cast<uint64_t>(round));
         }
         for (auto& th : threads) th.join();
         db->WaitForBackgroundWork();
-        VerifyAll(*db, model, failures, counters);
+        VerifyAll(*db, cfs, models, failures, counters);
         const auto cs = db->GetCompactionStats();
         const auto ss = db->GetWriteStallStats();
         const auto bc = db->GetBlockCacheStats();
+        std::string levels;
+        for (ColumnFamilyHandle* h : cfs) levels += (levels.empty() ? "" : " | ") + db->LevelSummary(h);
         std::printf("round %d (%s): levels [%s] compactions %llu trivial_moves %llu stalls %llu/%llu "
                     "cache hit %.0f%%\n",
-                    round, sstable::CompressionName(codec), db->LevelSummary().c_str(),
+                    round, sstable::CompressionName(codec), levels.c_str(),
                     static_cast<unsigned long long>(cs.compactions), static_cast<unsigned long long>(cs.trivial_moves),
                     static_cast<unsigned long long>(ss.slowdowns), static_cast<unsigned long long>(ss.stops),
                     bc.hits + bc.misses ? 100.0 * static_cast<double>(bc.hits) / static_cast<double>(bc.hits + bc.misses)
@@ -466,10 +552,11 @@ int RunStress(const Config& c) {
     const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     const uint64_t total = counters.puts + counters.merges + counters.deletes + counters.range_deletes + counters.gets +
                            counters.multi_gets + counters.scans + counters.snapshot_reads + counters.transactions +
-                           counters.increments;
+                           counters.increments + counters.cross_cf_batches + counters.cf_churn;
     std::printf("%s: %llu ops in %.1fs (%.0f ops/s): %llu puts, %llu merges, %llu deletes, %llu range deletes, %llu gets, "
                 "%llu multigets, %llu scans, %llu snapshot checks, %llu transactions, %llu counter increments "
-                "(%llu conflicts retried), %llu compact ranges\n",
+                "(%llu conflicts retried), %llu compact ranges, %llu cross-column-family batches, %llu column families "
+                "created and dropped\n",
                 failures.failed() ? "FAILED" : "OK", static_cast<unsigned long long>(total), secs,
                 static_cast<double>(total) / secs, static_cast<unsigned long long>(counters.puts.load()),
                 static_cast<unsigned long long>(counters.merges.load()),
@@ -482,7 +569,9 @@ int RunStress(const Config& c) {
                 static_cast<unsigned long long>(counters.transactions.load()),
                 static_cast<unsigned long long>(counters.increments.load()),
                 static_cast<unsigned long long>(counters.conflicts.load()),
-                static_cast<unsigned long long>(counters.compactions.load()));
+                static_cast<unsigned long long>(counters.compactions.load()),
+                static_cast<unsigned long long>(counters.cross_cf_batches.load()),
+                static_cast<unsigned long long>(counters.cf_churn.load()));
     if (temp_dir && !failures.failed()) fs::remove_all(dir);
     if (failures.failed() && temp_dir) std::fprintf(stderr, "database kept in %s\n", dir.string().c_str());
     return failures.failed() ? 1 : 0;
@@ -494,15 +583,28 @@ int RunCrashWriter(const Config& c, uint64_t start, uint64_t num_keys) {
     o.write_buffer_size = 16 * 1024;  // flush and compact constantly
     o.compaction.target_file_size = 32 * 1024;
     o.compaction.max_bytes_for_level_base = 128 * 1024;
-    auto db = DB::Open(o, c.db);
+    // Every op goes to the default column family and, in the same atomic
+    // batch, to "mirror" (universal style, smaller memtable: it flushes at
+    // other times, so recovery has to replay each family from its own WAL
+    // position). The crash test checks that the two always agree.
+    o.create_missing_column_families = true;
+    ColumnFamilyDescriptor mirror{"mirror", o.DefaultColumnFamilyOptions()};
+    mirror.options.write_buffer_size = 10 * 1024;
+    mirror.options.compaction.style = CompactionStyle::kUniversal;
+    auto db = DB::Open(o, c.db, {{std::string(kDefaultColumnFamilyName), o.DefaultColumnFamilyOptions()}, mirror});
+    ColumnFamilyHandle* mirror_cf = db->GetColumnFamily("mirror");
     const WriteOptions wo{.sync = c.sync};
     for (uint64_t i = start;; ++i) {
         const crash_ops::Op op = crash_ops::OpAt(c.seed, i, num_keys);
+        WriteBatch batch;
         if (op.value) {
-            db->Put(wo, op.key, *op.value);
+            batch.Put(op.key, *op.value);
+            batch.Put(mirror_cf, op.key, *op.value);
         } else {
-            db->Delete(wo, op.key);
+            batch.Delete(op.key);
+            batch.Delete(mirror_cf, op.key);
         }
+        db->Write(wo, batch);
         // Unbuffered: the line must be out the moment the op is acknowledged.
         const std::string line = std::to_string(i) + "\n";
         if (std::fwrite(line.data(), 1, line.size(), stdout) != line.size() || std::fflush(stdout) != 0) return 1;
@@ -519,7 +621,8 @@ int main(int argc, char** argv) {
                     "db_stress [--mode=stress|crash_writer] [--db=DIR] [--seconds=10] [--threads=4]\n"
                     "          [--keys=10000] [--rounds=3] [--value_size=100] [--seed=1]\n"
                     "          [--write_buffer_size=65536] [--cache_size=262144] [--background=true]\n"
-                    "          [--sync=false] [--start=0 (crash_writer)]\n");
+                    "          [--sync=false] [--column_families=3] [--universal=true]\n"
+                    "          [--start=0 (crash_writer)]\n");
             return 0;
         }
         Config c;
@@ -535,11 +638,14 @@ int main(int argc, char** argv) {
         c.cache_size = static_cast<size_t>(flags.Int("cache_size", 256 * 1024));
         c.background = flags.Bool("background", true);
         c.sync = flags.Bool("sync", false);
+        c.column_families = static_cast<int>(flags.Int("column_families", 3));
+        c.universal = flags.Bool("universal", true);
         const auto start = static_cast<uint64_t>(flags.Int("start", 0));
         const auto crash_keys = static_cast<uint64_t>(flags.Int("crash_keys", 2000));
         flags.CheckAllUsed();
-        if (c.threads < 1 || c.keys < c.threads * kBlock || c.rounds < 1 || c.seconds <= 0) {
-            throw std::invalid_argument("need threads >= 1, keys >= 16 * threads, rounds >= 1, seconds > 0");
+        if (c.threads < 1 || c.keys < c.threads * kBlock || c.rounds < 1 || c.seconds <= 0 || c.column_families < 1) {
+            throw std::invalid_argument(
+                    "need threads >= 1, keys >= 16 * threads, rounds >= 1, seconds > 0, column_families >= 1");
         }
         if (mode == "stress") return RunStress(c);
         if (mode == "crash_writer") return RunCrashWriter(c, start, crash_keys);
