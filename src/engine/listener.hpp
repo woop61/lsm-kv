@@ -18,14 +18,17 @@
 #include <vector>
 
 struct FlushJobInfo {
+    std::string column_family;   // its name
     uint64_t table_number = 0;   // 0 if the memtable flushed to nothing
     uint64_t file_size = 0;
     uint64_t entries = 0;
-    uint64_t wal_number = 0;     // the WAL the memtable came from (now deleted)
+    uint64_t wal_number = 0;     // the oldest WAL the memtable's data was in
     std::chrono::microseconds duration{0};
 };
 
 struct CompactionJobInfo {
+    std::string column_family;   // its name
+    bool universal = false;      // a universal-style compaction (whole sorted runs)
     int level = 0;
     int output_level = 0;
     bool trivial_move = false;   // a table relabelled to the next level, no I/O

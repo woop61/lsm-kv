@@ -142,6 +142,10 @@ public:
         }
 
         properties.emplace(std::string(kPropNumEntries), std::to_string(num_entries_));
+        if (!options_.column_family_name.empty()) {
+            properties.emplace(std::string(kPropColumnFamilyId), std::to_string(options_.column_family_id));
+            properties.emplace(std::string(kPropColumnFamilyName), options_.column_family_name);
+        }
         add_meta(kPropertiesBlockName, WriteRawBlock(EncodeMetaBlock(properties)));
         footer.meta_handle = WriteRawBlock(EncodeMetaBlock(metaindex));
 

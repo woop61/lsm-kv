@@ -38,6 +38,9 @@
 // memtables or the tables, while other writers wait; keep transactions
 // small (thousands of keys, not millions).
 //
+// Every method has an overload for a column family (engine/column_family.hpp);
+// one transaction may span several, and commits atomically across them.
+//
 // A Transaction is used by one thread at a time and must not outlive its DB.
 
 #include "engine/db.hpp"
@@ -71,22 +74,37 @@ public:
     Transaction& operator=(const Transaction&) = delete;
 
     // Buffered writes, applied at Commit().
-    void Put(std::string_view key, std::string_view value);
-    void Delete(std::string_view key);
-    void Merge(std::string_view key, std::string_view operand);
+    void Put(std::string_view key, std::string_view value) { Put(nullptr, key, value); }
+    void Delete(std::string_view key) { Delete(nullptr, key); }
+    void Merge(std::string_view key, std::string_view operand) { Merge(nullptr, key, operand); }
+    void Put(ColumnFamilyHandle* column_family, std::string_view key, std::string_view value);
+    void Delete(ColumnFamilyHandle* column_family, std::string_view key);
+    void Merge(ColumnFamilyHandle* column_family, std::string_view key, std::string_view operand);
 
     // The key as this transaction sees it: its own writes over the
     // snapshot (or over options.snapshot, if set).
-    [[nodiscard]] std::optional<std::string> Get(const ReadOptions& options, std::string_view key) const;
+    [[nodiscard]] std::optional<std::string> Get(const ReadOptions& options, std::string_view key) const {
+        return Get(options, nullptr, key);
+    }
+    [[nodiscard]] std::optional<std::string> Get(const ReadOptions& options, ColumnFamilyHandle* column_family,
+                                                 std::string_view key) const;
 
     // Get(), and Commit() fails if someone else writes the key after the
     // transaction's snapshot.
-    [[nodiscard]] std::optional<std::string> GetForUpdate(const ReadOptions& options, std::string_view key);
+    [[nodiscard]] std::optional<std::string> GetForUpdate(const ReadOptions& options, std::string_view key) {
+        return GetForUpdate(options, nullptr, key);
+    }
+    [[nodiscard]] std::optional<std::string> GetForUpdate(const ReadOptions& options,
+                                                          ColumnFamilyHandle* column_family, std::string_view key);
 
     // An iterator over the snapshot with this transaction's writes applied
     // (as of this call). Bounds work as for DB::NewIterator;
     // prefix_same_as_start is not supported here.
-    [[nodiscard]] std::unique_ptr<WriteBatchWithIndex::Iterator> NewIterator(const ReadOptions& options) const;
+    [[nodiscard]] std::unique_ptr<WriteBatchWithIndex::Iterator> NewIterator(const ReadOptions& options) const {
+        return NewIterator(options, nullptr);
+    }
+    [[nodiscard]] std::unique_ptr<WriteBatchWithIndex::Iterator> NewIterator(const ReadOptions& options,
+                                                                             ColumnFamilyHandle* column_family) const;
 
     // Checks for conflicts and writes everything atomically, then starts
     // over (empty, fresh snapshot) so the object can be reused. Throws
@@ -100,17 +118,17 @@ public:
     // The sequence number the transaction reads at and checks against.
     [[nodiscard]] SequenceNumber snapshot_sequence() const noexcept { return snapshot_->sequence(); }
     [[nodiscard]] size_t NumWrites() const noexcept { return batch_.Count(); }
-    // Keys Commit() will check.
-    [[nodiscard]] const std::set<std::string, std::less<>>& TrackedKeys() const noexcept { return tracked_; }
+    // Keys Commit() will check, as (column family id, key).
+    [[nodiscard]] const std::set<std::pair<uint32_t, std::string>>& TrackedKeys() const noexcept { return tracked_; }
 
 private:
     ReadOptions WithSnapshot(const ReadOptions& options) const;
-    void Track(std::string_view key);
+    void Track(ColumnFamilyHandle* column_family, std::string_view key);
     void Reset();
 
     DB& db_;
     WriteOptions write_options_;
     std::shared_ptr<const Snapshot> snapshot_;
     WriteBatchWithIndex batch_;
-    std::set<std::string, std::less<>> tracked_;
+    std::set<std::pair<uint32_t, std::string>> tracked_;
 };

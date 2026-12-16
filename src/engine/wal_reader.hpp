@@ -19,6 +19,7 @@
 #include <fcntl.h>
 
 struct WalRecord {
+    uint32_t column_family{0};  // see engine/column_family.hpp
     ValueType type{ValueType::kTypeValue};
     SequenceNumber sequence{0};
     std::string key;
@@ -214,7 +215,15 @@ private:
         std::deque<WalRecord> records;
         for (uint32_t i = 0; i < count; ++i) {
             if (end - p < 9) return false;
-            const auto raw_type = static_cast<uint8_t>(*p++);
+            auto raw_type = static_cast<uint8_t>(*p++);
+            uint32_t column_family = 0;
+            if ((raw_type & 0x80) != 0) {  // kColumnFamilyEntryFlag (write_batch.hpp)
+                raw_type = static_cast<uint8_t>(raw_type & 0x7F);
+                if (end - p < 12) return false;
+                column_family = coding::DecodeFixed32(p);
+                p += 4;
+                if (column_family == 0) return false;  // the default one is never tagged
+            }
             if (!IsKnownValueType(raw_type)) return false;
             const uint32_t key_len = coding::DecodeFixed32(p);
             p += 4;
@@ -225,6 +234,7 @@ private:
             p += 4;
             if (static_cast<size_t>(end - p) < val_len) return false;
             WalRecord r;
+            r.column_family = column_family;
             r.type = static_cast<ValueType>(raw_type);
             r.sequence = first + i;
             r.key.assign(key_ptr, key_len);

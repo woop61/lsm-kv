@@ -8,8 +8,10 @@
 #include "engine/posix_io.hpp"
 #include "engine/wal_recovery.hpp"
 #include "table/flush.hpp"
+#include "table/meta_block.hpp"
 
 #include <algorithm>
+#include <map>
 #include <system_error>
 
 using namespace dbfiles;
@@ -52,18 +54,26 @@ void DB::Destroy(const std::filesystem::path& dir) {
 
 // Repair, in order:
 //   1. Lock the directory. Read every table in full; a table that fails
-//      (bad checksum, bad key order, unreadable) goes to lost/.
-//   2. Replay every WAL into a memtable (up to its first bad record) and
-//      write it out as a table.
-//   3. Merge all of it into new level-1 tables, as one compaction with
-//      nothing below it and no snapshots: per key the newest version wins,
-//      merge operands are combined, tombstones fall away. Inputs go oldest
-//      file first, so an entry that two tables share (leftovers of an
-//      interrupted compaction) is read from the original.
-//   4. Write a new manifest listing exactly those tables, switch CURRENT
-//      (the commit point), then delete the old tables, WALs and manifests.
+//      (bad checksum, bad key order, unreadable) goes to lost/. Its
+//      properties say which column family it belongs to.
+//   2. Replay every WAL into memtables, one per column family (up to the
+//      first bad record), and write them out as tables.
+//   3. Per column family, merge all of it into new level-1 tables, as one
+//      compaction with nothing below it and no snapshots: per key the
+//      newest version wins, merge operands are combined, tombstones fall
+//      away. Inputs go oldest file first, so an entry that two tables share
+//      (leftovers of an interrupted compaction) is read from the original.
+//   4. Write a new manifest listing exactly those tables and the column
+//      families, switch CURRENT (the commit point), then delete the old
+//      tables, WALs and manifests.
 // A crash before 4 leaves the old files in place: run Repair again.
-RepairInfo DB::Repair(const std::filesystem::path& dir, const Options& options) {
+//
+// Column family names come from the old manifest if it can still be read,
+// else from the tables' properties; a column family with neither (only
+// WAL data survived) is named "lost_<id>". Column families whose drop was
+// lost with the manifest come back (their data was still on disk).
+RepairInfo DB::Repair(const std::filesystem::path& dir, const Options& options,
+                      const std::vector<ColumnFamilyDescriptor>& column_families) {
     if (!std::filesystem::is_directory(dir)) throw std::runtime_error("not a directory: " + dir.string());
     const auto lock = LockForAdmin(dir);
     RepairInfo info;
@@ -76,6 +86,7 @@ RepairInfo DB::Repair(const std::filesystem::path& dir, const Options& options) 
     std::vector<uint64_t> table_numbers;
     std::vector<uint64_t> log_numbers;
     std::vector<std::filesystem::path> obsolete;  // deleted once the new manifest is live
+    std::vector<std::filesystem::path> manifests;
     uint64_t max_number = 0;
     for (const auto& [parsed, path] : ListDbFiles(dir)) {
         max_number = std::max(max_number, parsed.number);
@@ -87,6 +98,9 @@ RepairInfo DB::Repair(const std::filesystem::path& dir, const Options& options) 
                 log_numbers.push_back(parsed.number);
                 break;
             case FileType::kManifest:
+                manifests.push_back(path);
+                obsolete.push_back(path);
+                break;
             case FileType::kTableTemp:
             case FileType::kCurrentTemp:
                 obsolete.push_back(path);
@@ -100,6 +114,20 @@ RepairInfo DB::Repair(const std::filesystem::path& dir, const Options& options) 
     std::sort(log_numbers.begin(), log_numbers.end());
     uint64_t next_number = max_number + 1;
 
+    // Column family names: from any manifest that still reads (best
+    // effort), then from table properties.
+    std::map<uint32_t, std::string> names;
+    uint32_t max_column_family = 0;
+    for (const auto& path : manifests) {
+        try {
+            const manifest::ReadResult read = manifest::ReadManifest(path);
+            for (const auto& [id, cf] : read.state.column_families) names.emplace(id, cf.name);
+            max_column_family = std::max(max_column_family, read.state.max_column_family);
+        } catch (const std::exception&) {
+            // That's why we're here.
+        }
+    }
+
     const std::filesystem::path lost_dir = dir / "lost";
     auto move_to_lost = [&](const std::filesystem::path& path) {
         std::filesystem::create_directories(lost_dir);
@@ -109,10 +137,8 @@ RepairInfo DB::Repair(const std::filesystem::path& dir, const Options& options) 
     };
 
     SequenceNumber last_sequence = 0;
-    std::vector<FileRef> inputs;  // oldest file first
-    auto add_input = [&](uint64_t number, const std::filesystem::path& path) {
-        std::shared_ptr<const sstable::Table> table = sstable::Table::Open(path, table_options);
-        (void)table->VerifyChecksums();
+    std::map<uint32_t, std::vector<FileRef>> inputs;  // per column family, oldest file first
+    auto add_input = [&](uint32_t cf, uint64_t number, std::shared_ptr<const sstable::Table> table) {
         sstable::Table::Iterator it(table.get(), /*fill_cache=*/false);
         for (it.SeekToFirst(); it.Valid(); it.Next()) {
             last_sequence = std::max(last_sequence, sstable::ParseInternalKey(it.key()).sequence);
@@ -123,64 +149,114 @@ RepairInfo DB::Repair(const std::filesystem::path& dir, const Options& options) 
         TableFileInfo meta;
         meta.number = number;
         meta.file_size = table->FileSize();
-        inputs.push_back(std::make_shared<const FileMeta>(FileMeta{meta, std::move(table), nullptr, nullptr}));
+        meta.column_family = cf;
+        inputs[cf].push_back(std::make_shared<const FileMeta>(FileMeta{meta, std::move(table), nullptr, nullptr}));
+    };
+    auto open_table = [&](const std::filesystem::path& path) {
+        std::shared_ptr<const sstable::Table> table = sstable::Table::Open(path, table_options);
+        (void)table->VerifyChecksums();
+        return table;
     };
 
     // Step 1.
     for (uint64_t number : table_numbers) {
         const auto path = sstable::TableFileName(dir, number);
+        std::shared_ptr<const sstable::Table> table;
+        uint32_t cf = 0;
         try {
-            add_input(number, path);
-            ++info.tables_read;
-            obsolete.push_back(path);
+            table = open_table(path);
+            const auto& props = table->Properties();
+            auto id = props.find(sstable::kPropColumnFamilyId);
+            auto name = props.find(sstable::kPropColumnFamilyName);
+            if (id != props.end()) {
+                cf = static_cast<uint32_t>(std::stoul(id->second));
+                if (cf != 0 && name != props.end()) names.emplace(cf, name->second);
+            }
         } catch (const std::exception&) {
+            table.reset();
             move_to_lost(path);
+            continue;
         }
+        add_input(cf, number, std::move(table));
+        ++info.tables_read;
+        obsolete.push_back(path);
     }
 
-    // Step 2. WALs hold newer data than any table (a WAL is deleted once its
-    // table is committed), and their sequence numbers say so.
+    auto name_of = [&](uint32_t cf) -> std::string {
+        if (cf == 0) return std::string(kDefaultColumnFamilyName);
+        auto it = names.find(cf);
+        return it != names.end() ? it->second : "lost_" + std::to_string(cf);
+    };
+    auto options_of = [&](uint32_t cf) {
+        sstable::Options o = table_options;
+        o.column_family_id = cf;
+        o.column_family_name = cf == 0 ? std::string() : name_of(cf);
+        return o;
+    };
+
+    // Step 2. WALs hold newer data than any table (a WAL is deleted once
+    // every column family's data in it is in a table), and their sequence
+    // numbers say so.
     for (uint64_t number : log_numbers) {
         const auto path = DB::LogFileName(dir, number);
-        MemTable mem;
+        std::map<uint32_t, MemTable> mems;
         WalRecoveryOptions recovery;
         recovery.mode = WalRecoveryMode::kPointInTime;
         recovery.truncate_invalid_tail = false;
-        const WalRecoveryResult result = RecoverMemTable(path, mem, recovery);
+        const WalRecoveryResult result = RecoverWal(
+                path, [&](const WalRecord& r) { mems[r.column_family].Add(r.sequence, r.type, r.key, r.value); },
+                recovery);
         ++info.logs_replayed;
         info.log_records += result.records_applied;
         last_sequence = std::max(last_sequence, result.max_sequence);
-        if (auto meta = sstable::FlushMemTable(mem, dir, next_number++, table_options)) {
-            add_input(meta->number, meta->path);
-            obsolete.push_back(meta->path);
+        for (auto& [cf, mem] : mems) {
+            if (auto meta = sstable::FlushMemTable(mem, dir, next_number++, options_of(cf))) {
+                add_input(cf, meta->number, open_table(meta->path));
+                obsolete.push_back(meta->path);
+            }
         }
         obsolete.push_back(path);
     }
 
     // Step 3.
     manifest::VersionState state;
-    if (!inputs.empty()) {
+    for (const auto& [id, name] : names) {
+        state.column_families.emplace(id, manifest::VersionState::ColumnFamily{name, 0});
+        max_column_family = std::max(max_column_family, id);
+    }
+    for (const auto& [cf, cf_inputs] : inputs) {
+        if (cf != 0 && !state.column_families.contains(cf)) {
+            state.column_families.emplace(cf, manifest::VersionState::ColumnFamily{name_of(cf), 0});
+        }
+        max_column_family = std::max(max_column_family, cf);
+        std::shared_ptr<const MergeOperator> merge_operator = options.merge_operator;
+        for (const auto& d : column_families) {
+            if (d.name == name_of(cf)) merge_operator = d.options.merge_operator;
+        }
         Compaction c;
         c.level = 0;
         c.output_level = 1;
-        c.inputs[0] = inputs;
+        c.column_family = cf;
+        c.inputs[0] = cf_inputs;
         const Version nothing_below;
         CompactionResult result =
-                RunCompaction(c, nothing_below, {}, dir, table_options, options.compaction.target_file_size,
+                RunCompaction(c, nothing_below, {}, dir, options_of(cf), options.compaction.target_file_size,
                               [&] { return next_number++; }, {},
-                              CompactionHooks{options.merge_operator.get(), nullptr, nullptr});
+                              CompactionHooks{merge_operator.get(), nullptr, nullptr});
         for (const auto& meta : result.outputs) {
-            TableFileInfo out = TableFileInfo::FromMeta(meta, 1);
+            TableFileInfo out = TableFileInfo::FromMeta(meta, 1, cf);
             state.files.emplace(out.number, out);
             info.entries += out.num_entries;
             last_sequence = std::max(last_sequence, out.max_sequence);
         }
-        info.tables_written = result.outputs.size();
+        info.tables_written += result.outputs.size();
     }
+    state.max_column_family = max_column_family;
 
     // Step 4.
     const uint64_t manifest_number = next_number++;
     state.log_number = next_number;  // every WAL is in the tables now
+    for (auto& [id, cf] : state.column_families) cf.log_number = next_number;
     state.next_file_number = next_number + 1;
     state.last_sequence = last_sequence;
     {
