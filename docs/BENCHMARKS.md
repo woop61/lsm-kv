@@ -181,3 +181,57 @@ held, so transactions serialize at commit; that is also why 4 threads don't
 add throughput. Keep commits small. Conflicts are rare unless threads really
 do update the same keys: the counter test in `db_stress` (8 hot keys, 8
 threads) sees about 1 conflict per 100 increments.
+
+## Universal compaction
+
+Same setup: 1,000,000 random writes into a fresh database (`fillrandom`), then
+1,000,000 more over the same keys (`overwrite`), then 200,000 random reads and
+a full scan. "Write amp" is what compactions wrote divided by what the user
+wrote, since the database was opened (so the `overwrite` row covers both
+phases).
+
+| Style | `fillrandom` ops/s | write amp | `overwrite` ops/s | write amp | tables after | `readrandom` ops/s | `readseq` ops/s |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| leveled (default) | 242,800 | 2.25 | 193,500 | 2.70 | 54 MB | 116,000 | 2,397,000 |
+| universal, trigger 4 | 324,300 | 1.62 | 268,800 | 1.64 | 102 MB | 111,300 | 1,181,000 |
+| universal, trigger 8 | 279,500 | 1.11 | 292,400 | 1.05 | 101 MB | 104,900 | 1,124,000 |
+
+```sh
+./build-release/db_bench --num=1000000 --reads=200000 --benchmarks=fillrandom,overwrite,readrandom,readseq --compaction_style=universal --level0_file_num_compaction_trigger=8
+```
+
+- **Writes get cheaper.** Universal merges whole sorted runs of similar size
+  instead of pushing every key down level by level, so each byte is
+  rewritten fewer times: 1.05x against 2.70x for the overwrite workload.
+  Writers stall less and run 40-50% faster.
+- **Space and scans pay for it.** Old versions survive until the runs that
+  hold them are merged; after the overwrite the tables take twice the space
+  (`max_size_amplification_percent = 200` allows up to 3x). A full scan reads
+  every run, so it is half as fast. Point reads barely change (bloom filters
+  skip most runs).
+- **The trigger is the main knob.** It bounds the number of runs, so it
+  bounds read cost, but it must leave room: when every slot holds a run much
+  bigger than a memtable, the newest run absorbs one flush at a time and is
+  rewritten each time. With a data set hundreds of times the write buffer,
+  trigger 8 writes a third less than trigger 4 here.
+
+## Column families
+
+`fillrandom` and `readrandom` with the keys spread over 1 or 4 column families
+(key k in family k % 4), each with its own 4 MiB write buffer:
+
+| Column families | `fillrandom` ops/s | stalls | compactions (MB written) | `readrandom` ops/s |
+|---:|---:|---:|---:|---:|
+| 1 | 240,700 | 1.25 s | 26 (251 MB) | 116,500 |
+| 4 | 248,700 | 0 | 12 (85 MB) | 108,200 |
+
+```sh
+./build-release/db_bench --num=1000000 --reads=200000 --benchmarks=fillrandom,readrandom --column_families=4
+```
+
+Each family is a smaller LSM tree with its own memtable, so with four of them
+there is four times the memtable memory and each tree is a level shallower:
+less compaction and no stalls in this run. The write path itself costs the
+same: every family shares the one WAL and its group commit. Reads were 7%
+slower in this single run; the four trees have more L0 tables between them
+(2 each), so a lookup checks more files.

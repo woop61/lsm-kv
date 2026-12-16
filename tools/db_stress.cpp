@@ -589,7 +589,7 @@ int RunCrashWriter(const Config& c, uint64_t start, uint64_t num_keys) {
     // position). The crash test checks that the two always agree.
     o.create_missing_column_families = true;
     ColumnFamilyDescriptor mirror{"mirror", o.DefaultColumnFamilyOptions()};
-    mirror.options.write_buffer_size = 6 * 1024;
+    mirror.options.write_buffer_size = 10 * 1024;
     mirror.options.compaction.style = CompactionStyle::kUniversal;
     auto db = DB::Open(o, c.db, {{std::string(kDefaultColumnFamilyName), o.DefaultColumnFamilyOptions()}, mirror});
     ColumnFamilyHandle* mirror_cf = db->GetColumnFamily("mirror");

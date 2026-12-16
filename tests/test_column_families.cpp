@@ -14,6 +14,7 @@
 #include "support/temp_dir.hpp"
 
 #include <atomic>
+#include <cstdio>
 #include <map>
 #include <random>
 #include <set>

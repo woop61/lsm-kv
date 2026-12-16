@@ -8,6 +8,7 @@
 #include "engine/db.hpp"
 #include "support/temp_dir.hpp"
 
+#include <cstdio>
 #include <map>
 #include <random>
 #include <string>
