@@ -247,7 +247,9 @@ TEST_P(UniversalDbTest, ModelCheckWithDeletesRangesAndReopen) {
     }
     EXPECT_GT(compactions, 0u);
     // Once compactions have caught up, a universal column family holds at
-    // most `trigger` runs.
+    // most `trigger` runs. (Recovery just flushed the WAL into a new L0
+    // run; in background mode its compaction may still be pending.)
+    db->WaitForBackgroundWork();
     size_t runs = db->NumFilesAtLevel(0);
     for (int level = 1; level < kNumLevels; ++level) runs += db->NumFilesAtLevel(level) > 0 ? 1 : 0;
     EXPECT_LE(runs, 4u) << db->LevelSummary();
