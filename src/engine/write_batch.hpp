@@ -8,14 +8,25 @@
 // a crash, recovery replays either the whole batch or none of it. Within a
 // batch, a later update of a key wins over an earlier one.
 //
+// A batch may update several column families (engine/column_family.hpp);
+// it is atomic across all of them.
+//
 // Encoding (rep_), one entry per update, in order:
 //   type (1 byte: ValueType) | key_len (fixed32) | key | val_len (fixed32) | value
+// or, for a column family other than the default one:
+//   0x80 | type (1) | column family id (fixed32) | key_len | key | val_len | value
 // Deletes carry an empty value; a DeleteRange stores begin as the key and
 // end as the value. The same bytes follow the batch header in a
-// WAL batch record (see wal_format.hpp).
+// WAL batch record (see wal_format.hpp). A batch that only touches the
+// default column family is encoded exactly as before column families
+// existed.
 
 #include "engine/coding.hpp"
+#include "engine/column_family.hpp"
 #include "engine/internal_key.hpp"
+
+#include <algorithm>
+#include <vector>
 
 #include <cstddef>
 #include <cstdint>
@@ -23,32 +34,75 @@
 #include <string>
 #include <string_view>
 
+// Marks an entry of a column family other than the default one.
+inline constexpr uint8_t kColumnFamilyEntryFlag = 0x80;
+
 class WriteBatch {
 public:
-    // Bytes one entry adds besides its key and value.
+    // Bytes one entry adds besides its key and value (default column
+    // family; other column families add 4 more).
     static constexpr size_t kEntryOverhead = 1 + 4 + 4;
 
-    void Put(std::string_view key, std::string_view value) { Add(ValueType::kTypeValue, key, value); }
-    void Delete(std::string_view key) { Add(ValueType::kTypeDeletion, key, {}); }
+    void Put(std::string_view key, std::string_view value) { Add(0, ValueType::kTypeValue, key, value); }
+    void Delete(std::string_view key) { Add(0, ValueType::kTypeDeletion, key, {}); }
     // A merge operand for `key` (see DB::Merge).
-    void Merge(std::string_view key, std::string_view operand) { Add(ValueType::kTypeMerge, key, operand); }
+    void Merge(std::string_view key, std::string_view operand) { Add(0, ValueType::kTypeMerge, key, operand); }
     // Deletes every key in [begin, end). Throws std::invalid_argument if
     // begin > end; an empty range (begin == end) deletes nothing.
     void DeleteRange(std::string_view begin, std::string_view end) {
         if (begin > end) throw std::invalid_argument("DeleteRange: begin > end");
-        Add(ValueType::kTypeRangeDeletion, begin, end);
+        Add(0, ValueType::kTypeRangeDeletion, begin, end);
+    }
+
+    // The same, in column family `cf` (null = the default one).
+    void Put(const ColumnFamilyHandle* cf, std::string_view key, std::string_view value) {
+        Add(Id(cf), ValueType::kTypeValue, key, value);
+    }
+    void Delete(const ColumnFamilyHandle* cf, std::string_view key) { Add(Id(cf), ValueType::kTypeDeletion, key, {}); }
+    void Merge(const ColumnFamilyHandle* cf, std::string_view key, std::string_view operand) {
+        Add(Id(cf), ValueType::kTypeMerge, key, operand);
+    }
+    void DeleteRange(const ColumnFamilyHandle* cf, std::string_view begin, std::string_view end) {
+        if (begin > end) throw std::invalid_argument("DeleteRange: begin > end");
+        Add(Id(cf), ValueType::kTypeRangeDeletion, begin, end);
+    }
+
+    // Adds one update by column family id (for replaying and rebuilding
+    // batches; prefer the methods above).
+    void Add(uint32_t column_family, ValueType type, std::string_view key, std::string_view value) {
+        if (key.size() > UINT32_MAX || value.size() > UINT32_MAX) {
+            throw std::invalid_argument("key or value larger than 4 GiB");
+        }
+        if (column_family == kDefaultColumnFamilyId) {
+            rep_.push_back(static_cast<char>(static_cast<uint8_t>(type)));
+        } else {
+            rep_.push_back(static_cast<char>(kColumnFamilyEntryFlag | static_cast<uint8_t>(type)));
+            coding::PutFixed32(rep_, column_family);
+            NoteColumnFamily(column_family);
+        }
+        coding::PutFixed32(rep_, static_cast<uint32_t>(key.size()));
+        rep_.append(key);
+        coding::PutFixed32(rep_, static_cast<uint32_t>(value.size()));
+        rep_.append(value);
+        ++count_;
     }
 
     void Clear() {
         rep_.clear();
         count_ = 0;
+        column_families_.clear();
     }
 
     // Appends every update of `other`, after the ones already here.
     void Append(const WriteBatch& other) {
         rep_.append(other.rep_);
         count_ += other.count_;
+        for (uint32_t cf : other.column_families_) NoteColumnFamily(cf);
     }
+
+    // The column families other than the default one that the batch
+    // updates, ascending.
+    [[nodiscard]] const std::vector<uint32_t>& ColumnFamilies() const noexcept { return column_families_; }
 
     [[nodiscard]] size_t Count() const noexcept { return count_; }
     [[nodiscard]] bool Empty() const noexcept { return count_ == 0; }
@@ -56,13 +110,19 @@ public:
     [[nodiscard]] size_t ApproximateSize() const noexcept { return rep_.size(); }
     [[nodiscard]] const std::string& Rep() const noexcept { return rep_; }
 
-    // Calls fn(type, key, value) for each update, in order.
+    // Calls fn(column_family_id, type, key, value) for each update, in order.
     template <typename Fn>
     void ForEach(Fn&& fn) const {
         std::string_view in = rep_;
         while (!in.empty()) {
-            const auto type = static_cast<ValueType>(static_cast<uint8_t>(in[0]));
+            const auto raw = static_cast<uint8_t>(in[0]);
             in.remove_prefix(1);
+            uint32_t cf = kDefaultColumnFamilyId;
+            if ((raw & kColumnFamilyEntryFlag) != 0) {
+                cf = coding::DecodeFixed32(in.data());
+                in.remove_prefix(4);
+            }
+            const auto type = static_cast<ValueType>(raw & ~kColumnFamilyEntryFlag);
             const uint32_t key_len = coding::DecodeFixed32(in.data());
             in.remove_prefix(4);
             const std::string_view key = in.substr(0, key_len);
@@ -71,23 +131,18 @@ public:
             in.remove_prefix(4);
             const std::string_view value = in.substr(0, val_len);
             in.remove_prefix(val_len);
-            fn(type, key, value);
+            fn(cf, type, key, value);
         }
     }
 
 private:
-    void Add(ValueType type, std::string_view key, std::string_view value) {
-        if (key.size() > UINT32_MAX || value.size() > UINT32_MAX) {
-            throw std::invalid_argument("key or value larger than 4 GiB");
-        }
-        rep_.push_back(static_cast<char>(static_cast<uint8_t>(type)));
-        coding::PutFixed32(rep_, static_cast<uint32_t>(key.size()));
-        rep_.append(key);
-        coding::PutFixed32(rep_, static_cast<uint32_t>(value.size()));
-        rep_.append(value);
-        ++count_;
+    static uint32_t Id(const ColumnFamilyHandle* cf) { return cf == nullptr ? kDefaultColumnFamilyId : cf->id(); }
+    void NoteColumnFamily(uint32_t cf) {
+        auto it = std::lower_bound(column_families_.begin(), column_families_.end(), cf);
+        if (it == column_families_.end() || *it != cf) column_families_.insert(it, cf);
     }
 
     std::string rep_;
     size_t count_ = 0;
+    std::vector<uint32_t> column_families_;
 };

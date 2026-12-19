@@ -1,5 +1,6 @@
 #pragma once
 
+#include "engine/column_family.hpp"
 #include "engine/compaction.hpp"
 #include "engine/compaction_filter.hpp"
 #include "engine/file_util.hpp"
@@ -25,6 +26,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <exception>
+#include <map>
 #include <thread>
 #include <cstdint>
 #include <deque>
@@ -39,6 +41,28 @@
 #include <string>
 #include <string_view>
 #include <vector>
+
+// Settings of one column family (see engine/column_family.hpp). The
+// default column family takes these from the fields of Options with the
+// same names (unless DB::Open gets a descriptor for it).
+struct ColumnFamilyOptions {
+    // Memtable size at which this column family's memtable is frozen and
+    // flushed.
+    size_t write_buffer_size = 4 * 1024 * 1024;
+    // Level sizes, triggers, output file size, compaction style.
+    CompactionOptions compaction{};
+    // Don't compact automatically (CompactRange still works). Also lifts
+    // the L0 write stall triggers for this column family.
+    bool disable_auto_compactions = false;
+    // See Options::merge_operator / Options::compaction_filter.
+    std::shared_ptr<const MergeOperator> merge_operator;
+    std::shared_ptr<const CompactionFilter> compaction_filter;
+};
+
+struct ColumnFamilyDescriptor {
+    std::string name;
+    ColumnFamilyOptions options;
+};
 
 struct Options {
     // Create the database directory if it does not exist.
@@ -59,6 +83,16 @@ struct Options {
     // Size of the cache of uncompressed data blocks Open() creates when
     // table_options.block_cache is null. 0 disables the cache.
     size_t block_cache_size = 8 * 1024 * 1024;
+    // Column families (see engine/column_family.hpp). DB::Open with
+    // descriptors creates the ones it names that don't exist yet if this is
+    // set, and throws otherwise.
+    bool create_missing_column_families = false;
+    // Once the live WALs add up to more than this many bytes, the column
+    // families that still need the oldest one are flushed so it can be
+    // deleted (only matters with several column families: one that is
+    // rarely written keeps every WAL since its last flush alive). 0: four
+    // times the sum of the column families' write_buffer_size.
+    uint64_t max_total_wal_size = 0;
     // Upper bound on the files the DB keeps open. Tables are opened on
     // demand and the least recently used one is closed once more than
     // max_open_files - 10 are open (the 10 cover the WAL, the manifest, the
@@ -138,6 +172,17 @@ struct Options {
     // clock reads per call.
     bool enable_latency_stats = true;
 
+    // The default column family's settings, from the fields above.
+    [[nodiscard]] ColumnFamilyOptions DefaultColumnFamilyOptions() const {
+        ColumnFamilyOptions cf;
+        cf.write_buffer_size = write_buffer_size;
+        cf.compaction = compaction;
+        cf.disable_auto_compactions = disable_auto_compactions;
+        cf.merge_operator = merge_operator;
+        cf.compaction_filter = compaction_filter;
+        return cf;
+    }
+
     // Testing only. Called with the name of each step of the flush and
     // recovery protocols (see db.cpp, "FaultPoint"). Throwing from it
     // simulates a crash right before that step: the step and everything
@@ -160,8 +205,17 @@ struct WriteOptions {
     bool disable_wal = false;
 };
 
+// The settings of a column family that may change while the DB is open
+// (DB::SetColumnFamilyOptions); same meaning as in ColumnFamilyOptions.
+struct MutableColumnFamilyOptions {
+    size_t write_buffer_size = 0;
+    bool disable_auto_compactions = false;
+    CompactionOptions compaction{};
+};
+
 // The options that may change while the DB is open (DB::SetOptions); same
-// meaning as the fields of Options with the same names.
+// meaning as the fields of Options with the same names. write_buffer_size,
+// disable_auto_compactions and compaction are the default column family's.
 struct MutableOptions {
     size_t write_buffer_size = 0;
     size_t max_immutable_memtables = 0;
@@ -346,17 +400,119 @@ public:
 // throws ManifestCorruptionError. After a failed WAL or manifest write the
 // DB rejects further writes with DbWriteError (reads keep working).
 class Transaction;
+class DB;
+
+// The state of one column family (see engine/column_family.hpp). Internal
+// to the DB; which lock guards what is described at DB::mutex_.
+class ColumnFamilyData {
+public:
+    struct ImmutableMemTable {
+        std::shared_ptr<const MemTable> mem;
+        // Oldest WAL that may hold this memtable's data (a memtable spans
+        // every WAL from the one that was current when it became active).
+        uint64_t log_number;
+    };
+
+    ColumnFamilyData(const DB* owner, uint32_t cf_id, const std::string& cf_name, ColumnFamilyOptions cf_options,
+                     const sstable::Options& base_table_options)
+        : db(owner),
+          id(cf_id),
+          name(cf_name),
+          options(std::move(cf_options)),
+          table_options(base_table_options),
+          handle(cf_id, cf_name, this) {
+        table_options.column_family_id = cf_id;
+        table_options.column_family_name = cf_name;
+        mutable_options.write_buffer_size = this->options.write_buffer_size;
+        mutable_options.disable_auto_compactions = this->options.disable_auto_compactions;
+        mutable_options.compaction = this->options.compaction;
+    }
+    ColumnFamilyData(const ColumnFamilyData&) = delete;
+    ColumnFamilyData& operator=(const ColumnFamilyData&) = delete;
+
+    const DB* const db;
+    const uint32_t id;
+    const std::string name;
+    const ColumnFamilyOptions options;     // merge operator and compaction filter come from here
+    sstable::Options table_options;        // the DB's, tagged with this column family
+    ColumnFamilyHandle handle;
+
+    // DB::mutable_mutex_.
+    MutableColumnFamilyOptions mutable_options;
+
+    // Read state (DB::mutex_; see there for which other locks writers hold).
+    std::shared_ptr<MemTable> mem = std::make_shared<MemTable>();
+    std::deque<ImmutableMemTable> imm;  // oldest first
+    std::shared_ptr<const Version> current = std::make_shared<Version>();
+    // Oldest WAL that may hold data of `mem`.
+    uint64_t mem_log_number = 0;
+
+    // Compaction state (DB::work_mutex_).
+    CompactPointers compact_pointers{};
+    CompactionsInProgress compactions;
+
+    // Set (under every DB lock) when dropped; never cleared.
+    std::atomic<bool> dropped{false};
+};
 
 class DB {
 public:
+    // Opens (or creates) the database with every column family it has. The
+    // default column family uses the settings in `options`; the others use
+    // them too (DefaultColumnFamilyOptions()), so pass descriptors (below)
+    // for column families that need their own merge operator, compaction
+    // filter or compaction settings.
     static std::unique_ptr<DB> Open(const Options& options, const std::filesystem::path& dir);
+    // The same, with settings per column family: each descriptor names a
+    // column family (a descriptor named "default" overrides the default
+    // column family's settings from `options`). Column families that don't
+    // exist are created if options.create_missing_column_families, and
+    // Open throws std::invalid_argument otherwise. Existing column families
+    // without a descriptor are opened with DefaultColumnFamilyOptions().
+    static std::unique_ptr<DB> Open(const Options& options, const std::filesystem::path& dir,
+                                    const std::vector<ColumnFamilyDescriptor>& column_families);
+    // Names of the column families of the (closed or open) database in
+    // `dir`, "default" first. Reads the manifest only.
+    static std::vector<std::string> ListColumnFamilies(const std::filesystem::path& dir);
 
     ~DB();
     DB(const DB&) = delete;
     DB& operator=(const DB&) = delete;
 
+    // Column families (see engine/column_family.hpp). Handles belong to the
+    // DB and stay valid until it is closed.
+    //
+    // CreateColumnFamily adds an empty column family (durable when it
+    // returns); throws std::invalid_argument if the name is taken or empty.
+    // DropColumnFamily removes one and all of its data; the handle then
+    // throws std::invalid_argument on use. The default one can't be dropped.
+    ColumnFamilyHandle* CreateColumnFamily(const std::string& name, const ColumnFamilyOptions& options);
+    void DropColumnFamily(ColumnFamilyHandle* column_family);
+    [[nodiscard]] ColumnFamilyHandle* DefaultColumnFamily() const;
+    // nullptr if there is no such (live) column family.
+    [[nodiscard]] ColumnFamilyHandle* GetColumnFamily(std::string_view name) const;
+    // Every live column family, by id ("default" first).
+    [[nodiscard]] std::vector<ColumnFamilyHandle*> GetColumnFamilies() const;
+
+    // The methods below without a column family argument work on the
+    // default column family; the overloads with one take nullptr for it.
+
     void Put(const WriteOptions& options, std::string_view key, std::string_view value);
     void Delete(const WriteOptions& options, std::string_view key);
+    void Put(const WriteOptions& options, ColumnFamilyHandle* column_family, std::string_view key,
+             std::string_view value);
+    void Delete(const WriteOptions& options, ColumnFamilyHandle* column_family, std::string_view key);
+    void Merge(const WriteOptions& options, ColumnFamilyHandle* column_family, std::string_view key,
+               std::string_view operand);
+    void DeleteRange(const WriteOptions& options, ColumnFamilyHandle* column_family, std::string_view begin,
+                     std::string_view end);
+    [[nodiscard]] std::optional<std::string> Get(const ReadOptions& options, ColumnFamilyHandle* column_family,
+                                                 std::string_view key) const;
+    [[nodiscard]] std::vector<std::optional<std::string>> MultiGet(const ReadOptions& options,
+                                                                   ColumnFamilyHandle* column_family,
+                                                                   const std::vector<std::string_view>& keys) const;
+    [[nodiscard]] std::unique_ptr<DBIterator> NewIterator(const ReadOptions& options,
+                                                          ColumnFamilyHandle* column_family) const;
 
     // Stores `operand` as a merge operand for `key` without reading it:
     // reads return Options::merge_operator's FullMerge of the key's value
@@ -412,11 +568,16 @@ public:
     // SstFileWriter output (and ingests nothing).
     IngestInfo IngestExternalFiles(const std::vector<std::filesystem::path>& files,
                                    const IngestExternalFileOptions& options = {});
+    IngestInfo IngestExternalFiles(ColumnFamilyHandle* column_family, const std::vector<std::filesystem::path>& files,
+                                   const IngestExternalFileOptions& options = {});
 
     // Approximate bytes on disk used by the user keys in each [begin, end)
     // range (nullopt = unbounded), from the tables' index blocks; data
     // still in memtables is not counted.
     [[nodiscard]] std::vector<uint64_t> GetApproximateSizes(
+            const std::vector<std::pair<std::optional<std::string>, std::optional<std::string>>>& ranges) const;
+    [[nodiscard]] std::vector<uint64_t> GetApproximateSizes(
+            ColumnFamilyHandle* column_family,
             const std::vector<std::pair<std::optional<std::string>, std::optional<std::string>>>& ranges) const;
 
     // Deletes a database: every file the DB owns in `dir` (tables, WALs,
@@ -433,9 +594,15 @@ public:
     //     of each key wins, tombstones and range deletes applied, merge
     //     operands combined with options.merge_operator), described by a new
     //     manifest. Old tables and WALs are deleted after that commits.
+    //   * each column family is rebuilt on its own (tables record which one
+    //     they belong to); `column_families` supplies merge operators for
+    //     the ones that need one (by name; the rest use `options`). A column
+    //     family whose name is lost with its tables (only WAL data survives)
+    //     comes back as "lost_<id>".
     // The database must not be open. Writes that were only in a damaged
     // table or after a bad WAL record are lost; everything else is kept.
-    static RepairInfo Repair(const std::filesystem::path& dir, const Options& options = {});
+    static RepairInfo Repair(const std::filesystem::path& dir, const Options& options = {},
+                             const std::vector<ColumnFamilyDescriptor>& column_families = {});
 
     // Starts an optimistic transaction (see engine/transaction.hpp): its
     // writes are buffered and read back by its own reads, and Commit()
@@ -452,10 +619,16 @@ public:
     // max_background_compactions starts more threads. Thread-safe.
     [[nodiscard]] MutableOptions GetMutableOptions() const;
     void SetOptions(const MutableOptions& options);
+    // The same for one column family's settings.
+    [[nodiscard]] MutableColumnFamilyOptions GetColumnFamilyOptions(ColumnFamilyHandle* column_family) const;
+    void SetColumnFamilyOptions(ColumnFamilyHandle* column_family, const MutableColumnFamilyOptions& options);
 
     // The options the DB was opened with (block cache and similar filled
     // in). The fields in MutableOptions show their values at Open().
     [[nodiscard]] const Options& GetOptions() const noexcept { return options_; }
+    // A column family's merge operator (null if none; null handle: the
+    // default column family's).
+    [[nodiscard]] std::shared_ptr<const MergeOperator> MergeOperatorOf(ColumnFamilyHandle* column_family) const;
 
     // Pins the current state: compaction keeps every version this snapshot
     // can see until the returned pointer (and all copies) are gone. Read
@@ -484,12 +657,18 @@ public:
     // until the range lives in the deepest non-empty level, and rewrites the
     // older tables of that level in place. With no live snapshots this
     // removes every overwritten version and tombstone in the range.
+    //
+    // Universal compaction style: merges every sorted run of the column
+    // family into the last level (the whole column family, whatever the
+    // range).
     void CompactRange(std::optional<std::string_view> begin, std::optional<std::string_view> end);
+    void CompactRange(ColumnFamilyHandle* column_family, std::optional<std::string_view> begin,
+                      std::optional<std::string_view> end);
 
     // Merges every table of `level` (0 .. kNumLevels - 2) with the
     // overlapping tables of `level + 1`, as one compaction, regardless of
     // level budgets. Memtables are not flushed. For tests and tools.
-    void CompactLevel(int level);
+    void CompactLevel(int level, ColumnFamilyHandle* column_family = nullptr);
 
     // Sequence number of the most recent write (0 for an empty database).
     [[nodiscard]] SequenceNumber LastSequence() const;
@@ -499,9 +678,9 @@ public:
     // a background thread, may come at any time).
     void SwitchMemTable();
 
-    // Freeze the active memtable and flush every immutable memtable to an
-    // SSTable, in the calling thread. When it returns, all data written
-    // before the call is in tables. Compactions the new tables need run in
+    // Freeze the active memtables and flush every immutable memtable (of
+    // every column family) to an SSTable, in the calling thread. When it
+    // returns, all data written before the call is in tables. Compactions the new tables need run in
     // the background (or, without a background thread, before returning).
     void Flush();
 
@@ -510,20 +689,23 @@ public:
     // failed background round. No-op without a background thread.
     void WaitForBackgroundWork();
 
-    // Introspection, mainly for tests and metrics.
-    [[nodiscard]] size_t NumImmutableMemTables() const;
-    [[nodiscard]] size_t ActiveMemTableUsage() const;
+    // Introspection, mainly for tests and metrics. `column_family` null =
+    // the default one.
+    [[nodiscard]] size_t NumImmutableMemTables(ColumnFamilyHandle* column_family = nullptr) const;
+    [[nodiscard]] size_t ActiveMemTableUsage(ColumnFamilyHandle* column_family = nullptr) const;
     [[nodiscard]] uint64_t CurrentLogNumber() const;
-    [[nodiscard]] size_t NumTableFiles() const;
+    // Oldest WAL still needed (by any column family).
+    [[nodiscard]] uint64_t MinLogNumber() const;
+    [[nodiscard]] size_t NumTableFiles(ColumnFamilyHandle* column_family = nullptr) const;
     // Live table numbers: level 0 newest first, then each deeper level in
     // key order.
-    [[nodiscard]] std::vector<uint64_t> TableFileNumbers() const;
-    [[nodiscard]] size_t NumFilesAtLevel(int level) const;
-    [[nodiscard]] uint64_t BytesAtLevel(int level) const;
+    [[nodiscard]] std::vector<uint64_t> TableFileNumbers(ColumnFamilyHandle* column_family = nullptr) const;
+    [[nodiscard]] size_t NumFilesAtLevel(int level, ColumnFamilyHandle* column_family = nullptr) const;
+    [[nodiscard]] uint64_t BytesAtLevel(int level, ColumnFamilyHandle* column_family = nullptr) const;
     // Live table infos (with levels), same order as TableFileNumbers().
-    [[nodiscard]] std::vector<TableFileInfo> LiveTableInfos() const;
+    [[nodiscard]] std::vector<TableFileInfo> LiveTableInfos(ColumnFamilyHandle* column_family = nullptr) const;
     // Files per level, e.g. "1 0 3" (trailing empty levels omitted).
-    [[nodiscard]] std::string LevelSummary() const;
+    [[nodiscard]] std::string LevelSummary(ColumnFamilyHandle* column_family = nullptr) const;
     [[nodiscard]] CompactionStats GetCompactionStats() const;
     [[nodiscard]] WriteStallStats GetWriteStallStats() const;
     // Block cache counters (all zero without a cache). A cache shared by
@@ -547,7 +729,13 @@ public:
     //   "kv.last-sequence"               sequence number of the latest write
     //   "kv.read-only"                   "0", or "1: <reason>"
     //   "kv.latency"                     latency percentiles per operation
+    //   "kv.column-families"             names of the column families, one per line
+    // The level properties (num-files-at-level, levels, sstables) describe
+    // the default column family; the overload takes another. "kv.stats"
+    // covers every column family.
     [[nodiscard]] std::optional<std::string> GetProperty(std::string_view name) const;
+    [[nodiscard]] std::optional<std::string> GetProperty(ColumnFamilyHandle* column_family,
+                                                         std::string_view name) const;
 
     // Reads every block of every live table, verifying checksums and key
     // order (see Options::paranoid_checks). Throws sstable::CorruptionError
@@ -565,12 +753,19 @@ public:
     static std::filesystem::path LogFileName(const std::filesystem::path& dir, uint64_t number);
 
 private:
-    struct ImmutableMemTable {
-        std::shared_ptr<const MemTable> mem;
-        uint64_t log_number;
-    };
+    using CfdRef = std::shared_ptr<ColumnFamilyData>;
 
     DB(Options options, std::filesystem::path dir);
+
+    // The column family behind a handle (null: the default one). Throws
+    // std::invalid_argument for a dropped one or another DB's.
+    [[nodiscard]] ColumnFamilyData* Cfd(const ColumnFamilyHandle* handle) const;
+    // Live column families, by id (takes mutex_).
+    [[nodiscard]] std::vector<CfdRef> LiveColumnFamilies() const;
+    // Creates the in-memory state of a column family that the manifest has
+    // (Recover, CreateColumnFamily). Requires writer_mutex_ and work_mutex_.
+    CfdRef AddColumnFamilyLocked(uint32_t id, const std::string& name, const ColumnFamilyOptions& options);
+    [[nodiscard]] ColumnFamilyOptions OptionsFor(const std::string& name) const;
 
     // What a read sees: memtables (newest first) and the Version, at a
     // fixed sequence number.
@@ -579,8 +774,9 @@ private:
         std::vector<std::shared_ptr<const MemTable>> memtables;
         std::shared_ptr<const Version> version;
     };
-    ReadView GetReadView(const ReadOptions& options) const;
-    std::optional<std::string> LookupKey(const ReadView& view, std::string_view key, bool fill_cache) const;
+    ReadView GetReadView(const ReadOptions& options, const ColumnFamilyData& cfd) const;
+    std::optional<std::string> LookupKey(const ColumnFamilyData& cfd, const ReadView& view, std::string_view key,
+                                         bool fill_cache) const;
 
     friend class Transaction;
 
@@ -605,7 +801,7 @@ private:
     // Sequence number of the newest write that affects `key` (a point
     // version or a covering range tombstone), 0 if none. Exact as long as a
     // snapshot older than that write is live (compaction keeps it then).
-    [[nodiscard]] SequenceNumber NewestSequenceForKey(std::string_view key) const;
+    [[nodiscard]] SequenceNumber NewestSequenceForKey(const ColumnFamilyData& cfd, std::string_view key) const;
     // Leader side of group commit: requires writer_mutex_; `self` is at the
     // head of writers_. Returns the writers committed with it (self first).
     std::vector<PendingWrite*> CommitGroupLocked(PendingWrite* self);
@@ -627,10 +823,23 @@ private:
     // Runs one automatic compaction (work_mutex_ held through `work`; it is
     // released during the merge). Failures other than a failed manifest
     // write are counted and return false.
-    bool CompactOrCount(std::unique_lock<std::mutex>& work, const Compaction& c);
-    void SwitchMemTableLocked();
-    // Requires flush_mutex_ (takes work_mutex_ for each commit).
+    bool CompactOrCount(std::unique_lock<std::mutex>& work, ColumnFamilyData& cfd, const Compaction& c);
+    // Freezes the active memtable of each column family in `cfds` (null:
+    // all) that has data, starting a new WAL. Requires writer_mutex_.
+    void SwitchMemTablesLocked(const std::vector<ColumnFamilyData*>* cfds = nullptr);
+    // Requires flush_mutex_ (takes work_mutex_ for each commit). Flushes
+    // every immutable memtable of every column family.
     void FlushImmutableMemTablesLocked();
+    // Flushes the oldest immutable memtable of `cfd`; false if it has none.
+    bool FlushOldestMemTableLocked(ColumnFamilyData& cfd);
+    // Deletes the WALs older than `min_log` (closed ones, see old_wal_bytes_).
+    void DeleteObsoleteWals(uint64_t min_log);
+    // Log numbers of every live column family (the oldest WAL it may still
+    // need), as of now; `flushed` gets `flushed_log` instead.
+    void AddLogNumbersLocked(VersionEdit& edit, const ColumnFamilyData* flushed, uint64_t flushed_log) const;
+    // Picks a compaction any column family needs that doesn't conflict with
+    // running ones. Requires work_mutex_.
+    std::optional<std::pair<ColumnFamilyData*, Compaction>> PickCompactionLocked();
     void LogAndApplyLocked(const VersionEdit& edit);
     void WriteNewManifestLocked(const manifest::VersionState& state);
     void DeleteObsoleteFiles();
@@ -643,7 +852,8 @@ private:
     // Runs `c`: registers it in compactions_, merges with work_mutex_
     // released, then commits with it held again. `work` must own
     // work_mutex_, and `c` must not conflict with a running compaction.
-    void RunCompactionLocked(std::unique_lock<std::mutex>& work, const Compaction& c, bool manual = false);
+    void RunCompactionLocked(std::unique_lock<std::mutex>& work, ColumnFamilyData& cfd, const Compaction& c,
+                             bool manual = false);
     // Manual compactions (CompactRange, CompactLevel) run alone: this stops
     // automatic ones from starting and waits for the running ones.
     class ManualCompactionGuard;
@@ -672,6 +882,7 @@ private:
 
     const Options options_;
     const std::filesystem::path dir_;
+    std::vector<ColumnFamilyDescriptor> descriptors_;  // from Open (fixed afterwards)
     // Open tables, at most max_open_files - 10 (see Options).
     const std::shared_ptr<TableCache> table_cache_;
     std::shared_ptr<Logger> logger_;  // set by Open() before anything else runs
@@ -690,10 +901,11 @@ private:
     // flush_mutex_ serializes flushes (they must commit oldest memtable
     // first). Held for a whole flush pass, including its file I/O.
     std::mutex flush_mutex_;
-    // work_mutex_ guards the manifest and what goes with it (version_,
-    // compact_pointers_, compactions_). Held only to pick a compaction and
-    // to commit a flush or compaction, never during a merge or table write.
-    std::mutex work_mutex_;
+    // work_mutex_ guards the manifest and what goes with it (version_, each
+    // column family's compact_pointers and compactions). Held only to pick
+    // a compaction and to commit a flush or compaction, never during a
+    // merge or table write.
+    mutable std::mutex work_mutex_;
     // Signalled (with work_mutex_) when a compaction finishes.
     std::condition_variable work_cv_;
     // mutex_ guards the state readers see, plus the background-thread flags.
@@ -704,16 +916,23 @@ private:
     // WaitForBackgroundWork() wait on it.
     std::condition_variable_any state_changed_;
 
-    // Read by readers (mutex_). mem_, imm_ (push), log_number_ and
-    // last_sequence_ change under writer_mutex_ + mutex_; current_ under
-    // work_mutex_ + mutex_; imm_ (pop) under flush_mutex_ + work_mutex_ +
-    // mutex_.
-    std::shared_ptr<MemTable> mem_ = std::make_shared<MemTable>();
-    std::deque<ImmutableMemTable> imm_;  // oldest first
-    std::shared_ptr<const Version> current_ = std::make_shared<Version>();
+    // Read by readers (mutex_). A column family's mem, imm (push),
+    // mem_log_number, and log_number_ and last_sequence_ change under
+    // writer_mutex_ + mutex_; its current under work_mutex_ + mutex_; its
+    // imm (pop) under flush_mutex_ + work_mutex_ + mutex_.
+    //
+    // cfs_ (the live column families) changes under writer_mutex_ +
+    // work_mutex_ + mutex_ (+ flush_mutex_ to drop one), so holding any of
+    // writer_mutex_, work_mutex_ or mutex_ is enough to read it.
+    std::map<uint32_t, CfdRef> cfs_;
+    std::vector<CfdRef> all_cfs_;  // every one ever opened, for the handles (mutex_)
+    ColumnFamilyData* default_cf_ = nullptr;
     uint64_t log_number_{0};             // number of the current WAL
     SequenceNumber last_sequence_{0};
     uint64_t manifest_number_{0};
+    // Sizes of the WALs before the current one that are still on disk
+    // (max_total_wal_size). mutex_.
+    std::map<uint64_t, uint64_t> old_wal_bytes_;
 
     // Options changeable at runtime. mutable_mutex_ is a leaf lock (also
     // serializes SetOptions).
@@ -738,8 +957,7 @@ private:
     // Work state (work_mutex_).
     std::optional<manifest::Writer> manifest_;
     manifest::VersionState version_;     // what the manifest says right now
-    CompactPointers compact_pointers_{};
-    CompactionsInProgress compactions_;  // running compactions
+    size_t running_compactions_ = 0;     // in every column family
     int manual_compactions_ = 0;         // > 0: no automatic compaction starts
     // Set by a failed automatic compaction: none starts again until the next
     // flush (or a stalled writer's retry), so a compaction that keeps
@@ -767,6 +985,9 @@ private:
     int foreground_work_{0};
     bool shutting_down_{false};
     std::exception_ptr bg_error_;       // last failed background round
+    // Bumped by a stalled writer's retry; a unit that started before it
+    // doesn't report its failure as bg_error_.
+    uint64_t bg_epoch_ = 0;
     CompactionStats stats_{};
     WriteStallStats stall_stats_{};
     mutable std::array<Histogram, kNumLatencyTypes> latency_;  // lock-free

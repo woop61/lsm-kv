@@ -1,12 +1,14 @@
 #pragma once
 
-// Leveled compaction: choosing what to compact, deciding which entries can
-// be dropped, and writing the merged output tables.
+// Compaction: choosing what to compact (leveled or universal style),
+// deciding which entries can be dropped, and writing the merged output
+// tables.
 //
 // The DB (db.cpp) owns the protocol around it: allocate file numbers, run
 // the compaction, commit one VersionEdit {delete inputs, add outputs} to the
 // manifest, install the new Version, then delete the input files.
 
+#include "engine/column_family.hpp"
 #include "engine/compaction_filter.hpp"
 #include "engine/merge_operator.hpp"
 #include "engine/version.hpp"
@@ -27,7 +29,9 @@
 #include <vector>
 
 struct CompactionOptions {
-    // Compact level 0 once it has this many tables.
+    CompactionStyle style = CompactionStyle::kLevel;
+    // Compact level 0 once it has this many tables (universal style: once
+    // there are this many sorted runs).
     int level0_file_num_compaction_trigger = 4;
     // Size budget of level 1; level n+1 gets `level_size_multiplier` times
     // the budget of level n.
@@ -35,6 +39,8 @@ struct CompactionOptions {
     int level_size_multiplier = 10;
     // Compaction output is cut into tables of about this size.
     uint64_t target_file_size = 2 * 1024 * 1024;
+    // CompactionStyle::kUniversal only (see column_family.hpp).
+    UniversalCompactionOptions universal{};
 };
 
 inline uint64_t MaxBytesForLevel(const CompactionOptions& options, int level) {
@@ -49,15 +55,22 @@ inline uint64_t MaxBytesForLevel(const CompactionOptions& options, int level) {
 // The one exception is a manual compaction of the deepest level, which
 // rewrites its tables in place (output_level == level, inputs[1] empty) to
 // purge versions that were kept for snapshots released since.
+//
+// A universal compaction (see PickUniversalCompaction) reads whole sorted
+// runs from several levels: all of them are in inputs[0] (inputs[1] is
+// empty), `level` is the newest of them, and the output goes to
+// output_level >= every input level.
 struct Compaction {
     int level = 0;
     int output_level = 1;
+    uint32_t column_family = 0;
+    bool universal = false;
     std::array<std::vector<FileRef>, 2> inputs;  // [0] = level, [1] = output level
 
     // A single table that overlaps nothing in the next level can simply be
     // re-labelled with the next level: no data needs to be rewritten.
     [[nodiscard]] bool IsTrivialMove() const {
-        return output_level != level && inputs[0].size() == 1 && inputs[1].empty();
+        return !universal && output_level != level && inputs[0].size() == 1 && inputs[1].empty();
     }
 
     [[nodiscard]] uint64_t InputBytes() const {
@@ -267,6 +280,111 @@ inline std::optional<Compaction> PickCompaction(const Version& version, const Co
     return std::nullopt;
 }
 
+// The sorted runs of a universal-style version, newest first: each L0 table
+// on its own, then each non-empty deeper level.
+struct SortedRun {
+    int level = 0;
+    std::vector<FileRef> files;
+    uint64_t bytes = 0;
+};
+
+inline std::vector<SortedRun> SortedRuns(const Version& version) {
+    std::vector<SortedRun> runs;
+    for (const FileRef& f : version.levels[0]) runs.push_back(SortedRun{0, {f}, f->info.file_size});
+    for (int level = 1; level < kNumLevels; ++level) {
+        const auto& files = version.levels[static_cast<size_t>(level)];
+        if (!files.empty()) runs.push_back(SortedRun{level, files, version.LevelBytes(level)});
+    }
+    return runs;
+}
+
+// Builds the compaction of runs [start, start + n) (see
+// UniversalCompactionOptions for where the output goes). Runs are
+// contiguous in age, so the output stays older than every run before
+// `start` and newer than every run after the window.
+inline Compaction SetupUniversalCompaction(const std::vector<SortedRun>& runs, size_t start, size_t n) {
+    Compaction c;
+    c.universal = true;
+    c.level = runs[start].level;
+    for (size_t i = start; i < start + n; ++i) {
+        c.inputs[0].insert(c.inputs[0].end(), runs[i].files.begin(), runs[i].files.end());
+    }
+    if (start + n == runs.size()) {
+        c.output_level = kNumLevels - 1;
+    } else {
+        // Right above the next older run: every level in between is empty
+        // (each non-empty level is a run), and the output, being newer than
+        // that run, must be read before it. Never above the oldest input.
+        const int next = runs[start + n].level;
+        c.output_level = std::max({next == 0 ? 0 : next - 1, runs[start + n - 1].level});
+    }
+    return c;
+}
+
+// Universal-style pick (see UniversalCompactionOptions). One universal
+// compaction runs at a time per column family: windows of runs may share
+// an output level, and the picker would have to track which runs are being
+// merged. nullopt if none is needed or one is already running (`busy` not
+// empty).
+inline std::optional<Compaction> PickUniversalCompaction(const Version& version, const CompactionOptions& options,
+                                                         const CompactionsInProgress* busy = nullptr) {
+    if (busy != nullptr && !busy->empty()) return std::nullopt;
+    const std::vector<SortedRun> runs = SortedRuns(version);
+    const size_t trigger = static_cast<size_t>(std::max(2, options.level0_file_num_compaction_trigger));
+    if (runs.size() < trigger) return std::nullopt;
+    const UniversalCompactionOptions& u = options.universal;
+
+    // 1. Space amplification.
+    uint64_t newer = 0;
+    for (size_t i = 0; i + 1 < runs.size(); ++i) newer += runs[i].bytes;
+    const uint64_t oldest = std::max<uint64_t>(runs.back().bytes, 1);
+    if (static_cast<double>(newer) * 100.0 >=
+        static_cast<double>(oldest) * static_cast<double>(u.max_size_amplification_percent)) {
+        return SetupUniversalCompaction(runs, 0, runs.size());
+    }
+    // 2. Size ratio: the newest window of similarly sized runs.
+    const size_t max_width = static_cast<size_t>(std::max(2, u.max_merge_width));
+    const size_t min_width = static_cast<size_t>(std::max(2, u.min_merge_width));
+    for (size_t start = 0; start + min_width <= runs.size(); ++start) {
+        uint64_t picked = runs[start].bytes;
+        size_t n = 1;
+        while (start + n < runs.size() && n < max_width &&
+               static_cast<double>(runs[start + n].bytes) * 100.0 <=
+                       static_cast<double>(picked) * static_cast<double>(100 + u.size_ratio)) {
+            picked += runs[start + n].bytes;
+            ++n;
+        }
+        if (n >= min_width) return SetupUniversalCompaction(runs, start, n);
+    }
+    // 3. Run count: past the trigger, merge enough adjacent runs to get back
+    // to `trigger`, choosing the window with the fewest bytes. At exactly
+    // `trigger` runs nothing is forced: merging every fresh flush into the
+    // next run would rewrite that run once per flush.
+    if (runs.size() <= trigger) return std::nullopt;
+    const size_t width = std::max<size_t>(2, runs.size() - trigger + 1);
+    size_t best = 0;
+    uint64_t best_bytes = UINT64_MAX;
+    for (size_t start = 0; start + width <= runs.size(); ++start) {
+        uint64_t bytes = 0;
+        for (size_t i = start; i < start + width; ++i) bytes += runs[i].bytes;
+        if (bytes < best_bytes) {
+            best_bytes = bytes;
+            best = start;
+        }
+    }
+    return SetupUniversalCompaction(runs, best, width);
+}
+
+// Every sorted run of a universal-style version merged into the last level
+// (a manual compaction of the whole column family). nullopt if there is
+// nothing to merge (no tables, or one run already in the last level).
+inline std::optional<Compaction> UniversalFullCompaction(const Version& version) {
+    const std::vector<SortedRun> runs = SortedRuns(version);
+    if (runs.empty()) return std::nullopt;
+    if (runs.size() == 1 && runs[0].level == kNumLevels - 1) return std::nullopt;
+    return SetupUniversalCompaction(runs, 0, runs.size());
+}
+
 // Decides, for each entry of a merged compaction input, whether any reader
 // can still see it.
 //
@@ -364,9 +482,11 @@ struct CompactionResult {
 // everything the older ones hide from the same readers), and dropping one in
 // the first stripe when no level below the output overlaps its range (every
 // version it covered was in this compaction and has been dropped).
+template <typename RangeMayExistBelow>
 inline sstable::FragmentedRangeTombstones CompactRangeTombstones(const sstable::FragmentedRangeTombstones& input,
-                                                                 const EntryDropper& dropper, const Version& version,
-                                                                 int output_level, uint64_t* dropped = nullptr) {
+                                                                 const EntryDropper& dropper,
+                                                                 RangeMayExistBelow&& range_may_exist_below,
+                                                                 uint64_t* dropped = nullptr) {
     std::vector<sstable::RangeTombstone> kept;
     for (const auto& f : input.fragments()) {
         size_t last_stripe = SIZE_MAX;
@@ -374,7 +494,7 @@ inline sstable::FragmentedRangeTombstones CompactRangeTombstones(const sstable::
             const size_t stripe = dropper.StripeOf(seq);
             const bool shadowed = stripe == last_stripe;
             last_stripe = stripe;
-            const bool obsolete = stripe == 0 && !version.RangeMayExistBelow(output_level, f.begin, f.end);
+            const bool obsolete = stripe == 0 && !range_may_exist_below(f.begin, f.end);
             if (shadowed || obsolete) {
                 if (dropped != nullptr) ++*dropped;
                 continue;
@@ -650,9 +770,34 @@ inline CompactionResult RunCompaction(const Compaction& c, const Version& versio
     KeyCompactor compactor(dropper, num_snapshots, hooks, c.output_level);
     const sstable::FragmentedRangeTombstones all_tombstones(input_tombstones);
 
+    // Whether data older than the output may exist outside this compaction:
+    // in a deeper level, or (a universal compaction writing level 0) in an
+    // older L0 table it doesn't read.
+    std::set<uint64_t> input_numbers;
+    for (const auto& which : c.inputs) {
+        for (const FileRef& f : which) input_numbers.insert(f->info.number);
+    }
+    auto other_l0 = [&](auto&& overlaps) {
+        if (c.output_level != 0) return false;
+        for (const FileRef& f : version.levels[0]) {
+            if (!input_numbers.contains(f->info.number) && overlaps(*f)) return true;
+        }
+        return false;
+    };
+    auto key_may_exist_below = [&](std::string_view key) {
+        return version.KeyMayExistBelow(c.output_level, key) || other_l0([&](const FileMeta& f) {
+                   return !(key < f.smallest_user_key()) && !f.EndsBefore(key);
+               });
+    };
+    auto range_may_exist_below = [&](std::string_view begin, std::string_view end) {
+        return version.RangeMayExistBelow(c.output_level, begin, end) || other_l0([&](const FileMeta& f) {
+                   return !f.EndsBefore(begin) && f.smallest_user_key() < end;
+               });
+    };
+
     CompactionResult result;
     const sstable::FragmentedRangeTombstones kept_tombstones =
-            CompactRangeTombstones(all_tombstones, dropper, version, c.output_level, &result.entries_dropped);
+            CompactRangeTombstones(all_tombstones, dropper, range_may_exist_below, &result.entries_dropped);
 
     std::optional<sstable::TableFileWriter> out;
     std::optional<std::string> out_begin;  // cut point where the current output starts
@@ -675,11 +820,12 @@ inline CompactionResult RunCompaction(const Compaction& c, const Version& versio
         const auto* fragment = all_tombstones.empty() ? nullptr : all_tombstones.Find(user_key);
         const std::vector<KeyCompactor::KeyVersion> keep =
                 compactor.Compact(user_key, versions, fragment != nullptr ? &fragment->seqs : nullptr,
-                                  [&] { return version.KeyMayExistBelow(c.output_level, user_key); });
+                                  [&] { return key_may_exist_below(user_key); });
         result.entries_dropped += versions.size() - std::min(versions.size(), keep.size());
         versions.clear();
         if (keep.empty()) return;
-        if (out && out->FileSize() >= target_file_size && user_key != last_written_user_key) {
+        // Level 0 tables may overlap each other, so an L0 output is never cut.
+        if (out && c.output_level > 0 && out->FileSize() >= target_file_size && user_key != last_written_user_key) {
             finish_output(user_key);
         }
         if (!out) out.emplace(dir, new_file_number(), output_options);

@@ -5,7 +5,7 @@
 //
 //   Level 0   tables written by memtable flushes. Their key ranges may
 //             overlap, so a lookup checks every L0 table that covers the key,
-//             newest first (higher file number = newer).
+//             newest first (by newest sequence number).
 //   Level 1+  tables written by compaction. Within a level the key ranges are
 //             disjoint and sorted, so a lookup checks at most one table per
 //             level (binary search on the largest key).
@@ -249,8 +249,15 @@ public:
     }
 
     void SortAndCheck() {
-        std::sort(levels[0].begin(), levels[0].end(),
-                  [](const FileRef& a, const FileRef& b) { return a->info.number > b->info.number; });
+        // Newest data first. Flushes and ingestion write L0 tables in
+        // sequence order, so that is file number order too; universal
+        // compaction may also write an L0 table, holding data older than a
+        // table flushed while it ran, so order by the newest sequence
+        // number (the sequence ranges of L0 tables never interleave).
+        std::sort(levels[0].begin(), levels[0].end(), [](const FileRef& a, const FileRef& b) {
+            if (a->info.max_sequence != b->info.max_sequence) return a->info.max_sequence > b->info.max_sequence;
+            return a->info.number > b->info.number;
+        });
         for (int level = 1; level < kNumLevels; ++level) {
             auto& files = levels[static_cast<size_t>(level)];
             std::sort(files.begin(), files.end(), [](const FileRef& a, const FileRef& b) {

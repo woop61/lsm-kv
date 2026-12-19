@@ -37,13 +37,15 @@ public:
     WalWriter(const WalWriter&) = delete;
     WalWriter& operator=(const WalWriter&) = delete;
 
-    WalWriter(WalWriter&& other) noexcept : path_(std::move(other.path_)), fd_(std::exchange(other.fd_, -1)) {}
+    WalWriter(WalWriter&& other) noexcept
+        : path_(std::move(other.path_)), fd_(std::exchange(other.fd_, -1)), size_(other.size_) {}
 
     WalWriter& operator=(WalWriter&& other) noexcept {
         if (this != &other) {
             Close();
             path_ = std::move(other.path_);
             fd_ = std::exchange(other.fd_, -1);
+            size_ = other.size_;
         }
         return *this;
     }
@@ -90,8 +92,8 @@ public:
         if (batch.Empty()) {
             throw std::invalid_argument("WalWriter::AddBatch with an empty batch");
         }
-        if (batch.Count() == 1) {
-            batch.ForEach([&](ValueType type, std::string_view key, std::string_view value) {
+        if (batch.Count() == 1 && batch.ColumnFamilies().empty()) {
+            batch.ForEach([&](uint32_t, ValueType type, std::string_view key, std::string_view value) {
                 AddRecord(first_sequence, type, key, value);
             });
             return;
@@ -142,9 +144,15 @@ private:
                 throw std::system_error(errno, std::generic_category(), "System write failed on WAL file");
             }
             bytes_written += static_cast<size_t>(result);
+            size_ += static_cast<uint64_t>(result);
         }
     }
 
     std::filesystem::path path_;
     int fd_;
+    uint64_t size_ = 0;  // bytes this writer appended
+
+public:
+    // Bytes appended through this writer (the file's size if it was new).
+    [[nodiscard]] uint64_t size() const noexcept { return size_; }
 };

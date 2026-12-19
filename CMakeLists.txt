@@ -154,6 +154,8 @@ if(KVSTORE_BUILD_TESTS)
             tests/test_kv_tool.cpp
             tests/test_listeners.cpp
             tests/test_runtime_options.cpp
+            tests/test_column_families.cpp
+            tests/test_universal_compaction.cpp
     )
     target_link_libraries(unit_tests PRIVATE kvstore_core GTest::gtest_main)
     target_include_directories(unit_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests ${CMAKE_CURRENT_SOURCE_DIR}/tools

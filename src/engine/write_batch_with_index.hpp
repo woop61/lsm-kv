@@ -15,7 +15,8 @@
 // the batch are applied to the database's value with the merge operator.
 //
 // Range deletes can't be indexed per key, so the batch doesn't take them.
-// Not thread-safe.
+// Updates may go to several column families (each has its own index); the
+// methods without a column family use the default one. Not thread-safe.
 
 #include "engine/db.hpp"
 #include "engine/db_iterator.hpp"
@@ -40,41 +41,52 @@ public:
     };
     using Index = std::map<std::string, Entry, std::less<>>;
 
-    void Put(std::string_view key, std::string_view value) {
-        batch_.Put(key, value);
-        Entry& e = index_[std::string(key)];
+    void Put(std::string_view key, std::string_view value) { Put(nullptr, key, value); }
+    void Delete(std::string_view key) { Delete(nullptr, key); }
+    void Merge(std::string_view key, std::string_view operand) { Merge(nullptr, key, operand); }
+
+    void Put(const ColumnFamilyHandle* cf, std::string_view key, std::string_view value) {
+        batch_.Put(cf, key, value);
+        Entry& e = indexes_[Id(cf)][std::string(key)];
         e.kind = Entry::Kind::kPut;
         e.value.assign(value);
         e.operands.clear();
     }
 
-    void Delete(std::string_view key) {
-        batch_.Delete(key);
-        Entry& e = index_[std::string(key)];
+    void Delete(const ColumnFamilyHandle* cf, std::string_view key) {
+        batch_.Delete(cf, key);
+        Entry& e = indexes_[Id(cf)][std::string(key)];
         e.kind = Entry::Kind::kDelete;
         e.value.clear();
         e.operands.clear();
     }
 
-    void Merge(std::string_view key, std::string_view operand) {
-        batch_.Merge(key, operand);
-        index_[std::string(key)].operands.emplace_back(operand);  // a new entry starts as kMergeOnly
+    void Merge(const ColumnFamilyHandle* cf, std::string_view key, std::string_view operand) {
+        batch_.Merge(cf, key, operand);
+        indexes_[Id(cf)][std::string(key)].operands.emplace_back(operand);  // a new entry starts as kMergeOnly
     }
 
     void Clear() {
         batch_.Clear();
-        index_.clear();
+        indexes_.clear();
     }
 
     [[nodiscard]] const WriteBatch& GetWriteBatch() const noexcept { return batch_; }
-    [[nodiscard]] const Index& GetIndex() const noexcept { return index_; }
+    // The index of one column family (null: the default one).
+    [[nodiscard]] const Index& GetIndex(const ColumnFamilyHandle* cf = nullptr) const {
+        static const Index kEmpty;
+        auto it = indexes_.find(Id(cf));
+        return it == indexes_.end() ? kEmpty : it->second;
+    }
     [[nodiscard]] size_t Count() const noexcept { return batch_.Count(); }
     [[nodiscard]] bool Empty() const noexcept { return batch_.Empty(); }
 
     // The batch's entry for `key`, or null if it doesn't touch the key.
-    [[nodiscard]] const Entry* Find(std::string_view key) const {
-        auto it = index_.find(key);
-        return it == index_.end() ? nullptr : &it->second;
+    [[nodiscard]] const Entry* Find(std::string_view key) const { return Find(nullptr, key); }
+    [[nodiscard]] const Entry* Find(const ColumnFamilyHandle* cf, std::string_view key) const {
+        const Index& index = GetIndex(cf);
+        auto it = index.find(key);
+        return it == index.end() ? nullptr : &it->second;
     }
 
     // Resolves `entry` over `base` (the value under the batch, or nullopt).
@@ -102,11 +114,15 @@ public:
     // top of what `options` reads.
     [[nodiscard]] std::optional<std::string> GetFromBatchAndDB(const DB& db, const ReadOptions& options,
                                                                std::string_view key) const {
-        const Entry* e = Find(key);
-        if (e == nullptr) return db.Get(options, key);
+        return GetFromBatchAndDB(db, options, nullptr, key);
+    }
+    [[nodiscard]] std::optional<std::string> GetFromBatchAndDB(const DB& db, const ReadOptions& options,
+                                                               ColumnFamilyHandle* cf, std::string_view key) const {
+        const Entry* e = Find(cf, key);
+        if (e == nullptr) return db.Get(options, cf, key);
         std::optional<std::string> base;
-        if (e->kind == Entry::Kind::kMergeOnly) base = db.Get(options, key);
-        return Resolve(*e, base, db.GetOptions().merge_operator.get(), key);
+        if (e->kind == Entry::Kind::kMergeOnly) base = db.Get(options, cf, key);
+        return Resolve(*e, base, db.MergeOperatorOf(cf).get(), key);
     }
 
     class Iterator;
@@ -117,11 +133,14 @@ public:
     [[nodiscard]] std::unique_ptr<Iterator> NewIteratorWithBase(std::unique_ptr<DBIterator> base,
                                                                 const std::optional<std::string>& lower_bound,
                                                                 const std::optional<std::string>& upper_bound,
-                                                                std::shared_ptr<const MergeOperator> op) const;
+                                                                std::shared_ptr<const MergeOperator> op,
+                                                                const ColumnFamilyHandle* cf = nullptr) const;
 
 private:
+    static uint32_t Id(const ColumnFamilyHandle* cf) { return cf == nullptr ? kDefaultColumnFamilyId : cf->id(); }
+
     WriteBatch batch_;
-    Index index_;
+    std::map<uint32_t, Index> indexes_;
 };
 
 // Merges a DBIterator with a batch's index (the batch wins on equal keys).
@@ -269,9 +288,11 @@ private:
 
 inline std::unique_ptr<WriteBatchWithIndex::Iterator> WriteBatchWithIndex::NewIteratorWithBase(
         std::unique_ptr<DBIterator> base, const std::optional<std::string>& lower_bound,
-        const std::optional<std::string>& upper_bound, std::shared_ptr<const MergeOperator> op) const {
+        const std::optional<std::string>& upper_bound, std::shared_ptr<const MergeOperator> op,
+        const ColumnFamilyHandle* cf) const {
+    const Index& index = GetIndex(cf);
     Index delta;
-    auto it = lower_bound ? index_.lower_bound(*lower_bound) : index_.begin();
-    for (; it != index_.end() && (!upper_bound || it->first < *upper_bound); ++it) delta.insert(*it);
+    auto it = lower_bound ? index.lower_bound(*lower_bound) : index.begin();
+    for (; it != index.end() && (!upper_bound || it->first < *upper_bound); ++it) delta.insert(*it);
     return std::make_unique<Iterator>(std::move(base), std::move(delta), std::move(op));
 }

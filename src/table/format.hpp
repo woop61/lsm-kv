@@ -87,6 +87,10 @@ struct Options {
     // Charged for every byte a TableBuilder with these options writes
     // (compaction outputs; see table/rate_limiter.hpp). Null = unlimited.
     std::shared_ptr<RateLimiter> rate_limiter;
+    // Recorded in the table's properties (kv.column_family.*), so DB::Repair
+    // can tell which column family a table belongs to. Empty name: none.
+    uint32_t column_family_id = 0;
+    std::string column_family_name;
 
 #ifdef KVSTORE_HAVE_SNAPPY
     static constexpr CompressionType kDefaultCompression = CompressionType::kSnappy;

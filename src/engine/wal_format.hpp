@@ -17,6 +17,9 @@
 //   write batch (several updates committed atomically, see write_batch.hpp):
 //   payload = kBatchRecordType (1) | first sequence (8) | count (4) | entries
 //   entry   = type (1) | key_len (4) | key | val_len (4) | value
+//        or   0x80 | type (1) | column family (4) | key_len (4) | key | val_len (4) | value
+//   (the second form for column families other than the default one; a
+//   single update to one of them is always written as a batch record)
 //   The i-th entry (from 0) has sequence first + i. The whole batch is one
 //   record under one CRC, so recovery replays all of it or none of it.
 //

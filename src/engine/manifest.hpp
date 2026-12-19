@@ -21,6 +21,7 @@
 #include "engine/version_edit.hpp"
 
 #include <cerrno>
+#include <algorithm>
 #include <charconv>
 #include <cstdint>
 #include <cstdio>
@@ -148,10 +149,32 @@ private:
 
 // Result of folding every edit of a manifest together.
 struct VersionState {
-    uint64_t log_number = 0;
+    // A column family other than the default one.
+    struct ColumnFamily {
+        std::string name;
+        uint64_t log_number = 0;
+        bool operator==(const ColumnFamily&) const = default;
+    };
+
+    uint64_t log_number = 0;  // the default column family's
     uint64_t next_file_number = 0;
     SequenceNumber last_sequence = 0;
-    std::map<uint64_t, TableFileInfo> files;  // live tables by file number
+    std::map<uint64_t, TableFileInfo> files;  // live tables (all column families) by file number
+    std::map<uint32_t, ColumnFamily> column_families;  // live ones other than the default
+    uint32_t max_column_family = 0;
+
+    // WALs older than this hold nothing that isn't in a table.
+    [[nodiscard]] uint64_t MinLogNumber() const {
+        uint64_t n = log_number;
+        for (const auto& [id, cf] : column_families) n = std::min(n, cf.log_number);
+        return n;
+    }
+    [[nodiscard]] uint64_t LogNumberOf(uint32_t column_family) const {
+        if (column_family == 0) return log_number;
+        auto it = column_families.find(column_family);
+        return it == column_families.end() ? 0 : it->second.log_number;
+    }
+    [[nodiscard]] bool HasColumnFamily(uint32_t id) const { return id == 0 || column_families.contains(id); }
 
     // Applies `edit` on top of this state. Throws ManifestCorruptionError if
     // the edit is inconsistent with the state.
@@ -159,15 +182,40 @@ struct VersionState {
         if (edit.log_number) log_number = *edit.log_number;
         if (edit.next_file_number) next_file_number = *edit.next_file_number;
         if (edit.last_sequence) last_sequence = *edit.last_sequence;
+        if (edit.max_column_family) max_column_family = std::max(max_column_family, *edit.max_column_family);
+        for (const auto& [id, name] : edit.added_column_families) {
+            if (HasColumnFamily(id)) {
+                throw ManifestCorruptionError("column family " + std::to_string(id) + " added twice");
+            }
+            column_families.emplace(id, ColumnFamily{name, 0});
+            max_column_family = std::max(max_column_family, id);
+        }
+        for (const auto& [id, number] : edit.column_family_log_numbers) {
+            auto it = column_families.find(id);
+            if (it == column_families.end()) {
+                throw ManifestCorruptionError("log number for unknown column family " + std::to_string(id));
+            }
+            it->second.log_number = number;
+        }
         for (uint64_t number : edit.deleted_files) {
             if (files.erase(number) == 0) {
                 throw ManifestCorruptionError("deleting unknown table " + std::to_string(number));
             }
         }
         for (const auto& f : edit.new_files) {
+            if (!HasColumnFamily(f.column_family)) {
+                throw ManifestCorruptionError("table " + std::to_string(f.number) + " of unknown column family " +
+                                              std::to_string(f.column_family));
+            }
             if (!files.emplace(f.number, f).second) {
                 throw ManifestCorruptionError("table " + std::to_string(f.number) + " added twice");
             }
+        }
+        for (uint32_t id : edit.dropped_column_families) {
+            if (column_families.erase(id) == 0) {
+                throw ManifestCorruptionError("dropping unknown column family " + std::to_string(id));
+            }
+            std::erase_if(files, [&](const auto& entry) { return entry.second.column_family == id; });
         }
     }
 
@@ -178,6 +226,11 @@ struct VersionState {
         edit.log_number = log_number;
         edit.next_file_number = next_file_number;
         edit.last_sequence = last_sequence;
+        if (max_column_family > 0) edit.max_column_family = max_column_family;
+        for (const auto& [id, cf] : column_families) {
+            edit.added_column_families.emplace(id, cf.name);
+            edit.column_family_log_numbers.emplace(id, cf.log_number);
+        }
         for (const auto& [number, f] : files) edit.AddFile(f);
         return edit;
     }

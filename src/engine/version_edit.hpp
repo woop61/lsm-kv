@@ -25,6 +25,20 @@
 //                    that have range tombstones, so a database that never
 //                    used DeleteRange stays readable by older binaries.
 //
+// Column families (engine/column_family.hpp). The fields above describe the
+// default column family (id 0): kLogNumber is its log number, and its
+// tables use the tags above. Other column families use
+//   kNewFileForColumnFamily  varint32 column family, varint32 level, the
+//                            kNewFile fields, varint64 num_range_deletions
+//   kColumnFamilyAdd         varint32 id, length-prefixed name
+//   kColumnFamilyDrop        varint32 id (its tables go with it)
+//   kColumnFamilyLogNumber   varint32 id, varint64 log number: WALs with a
+//                            smaller number hold none of its unflushed data
+//   kMaxColumnFamily         varint32 highest id ever used (ids of dropped
+//                            column families are never reused)
+// so a database that never created a column family is written exactly as
+// before, and one that did is refused by older binaries (unknown tag).
+//
 // Level-0 files are written with kNewFile, so a database that never
 // compacted stays readable by binaries that predate levels; files in deeper
 // levels use kNewFileAtLevel. kNewFile decodes as level 0.
@@ -38,6 +52,7 @@
 #include "table/format.hpp"
 
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <set>
 #include <stdexcept>
@@ -60,13 +75,14 @@ struct TableFileInfo {
     InternalKey smallest;
     InternalKey largest;
     int level = 0;  // LSM level, 0 .. kNumLevels - 1
+    uint32_t column_family = 0;  // see engine/column_family.hpp
     // Range tombstones in the table. Readers only open tables with some to
     // collect them (iterators), so the manifest remembers the count.
     uint64_t num_range_deletions = 0;
 
-    static TableFileInfo FromMeta(const sstable::FileMetaData& meta, int level = 0) {
-        return TableFileInfo{meta.number,   meta.file_size, meta.num_entries, meta.max_sequence,
-                             meta.smallest, meta.largest,   level,            meta.num_range_deletions};
+    static TableFileInfo FromMeta(const sstable::FileMetaData& meta, int level = 0, uint32_t column_family = 0) {
+        return TableFileInfo{meta.number, meta.file_size, meta.num_entries, meta.max_sequence, meta.smallest,
+                             meta.largest, level,         column_family,    meta.num_range_deletions};
     }
 
     bool operator==(const TableFileInfo&) const = default;
@@ -82,6 +98,11 @@ public:
         kDeletedFile = 5,
         kNewFileAtLevel = 6,
         kNewFileWithRangeDeletions = 7,
+        kNewFileForColumnFamily = 8,
+        kColumnFamilyAdd = 9,
+        kColumnFamilyDrop = 10,
+        kColumnFamilyLogNumber = 11,
+        kMaxColumnFamily = 12,
     };
 
     // Levels a table may live in. Kept here because the manifest validates it.
@@ -92,9 +113,22 @@ public:
     std::optional<SequenceNumber> last_sequence;
     std::vector<TableFileInfo> new_files;
     std::set<uint64_t> deleted_files;
+    // Column families other than the default one.
+    std::map<uint32_t, std::string> added_column_families;  // id -> name
+    std::set<uint32_t> dropped_column_families;
+    std::map<uint32_t, uint64_t> column_family_log_numbers;
+    std::optional<uint32_t> max_column_family;
 
     void AddFile(TableFileInfo file) { new_files.push_back(std::move(file)); }
     void DeleteFile(uint64_t number) { deleted_files.insert(number); }
+    // The log number of any column family (the default one: log_number).
+    void SetLogNumber(uint32_t column_family, uint64_t number) {
+        if (column_family == 0) {
+            log_number = number;
+        } else {
+            column_family_log_numbers[column_family] = number;
+        }
+    }
 
     [[nodiscard]] std::string Encode() const {
         std::string out;
@@ -110,12 +144,30 @@ public:
             coding::PutVarint32(out, kLastSequence);
             coding::PutVarint64(out, *last_sequence);
         }
+        if (max_column_family) {
+            coding::PutVarint32(out, kMaxColumnFamily);
+            coding::PutVarint32(out, *max_column_family);
+        }
+        for (const auto& [id, name] : added_column_families) {
+            coding::PutVarint32(out, kColumnFamilyAdd);
+            coding::PutVarint32(out, id);
+            coding::PutLengthPrefixed(out, name);
+        }
+        for (const auto& [id, number] : column_family_log_numbers) {
+            coding::PutVarint32(out, kColumnFamilyLogNumber);
+            coding::PutVarint32(out, id);
+            coding::PutVarint64(out, number);
+        }
         for (uint64_t number : deleted_files) {
             coding::PutVarint32(out, kDeletedFile);
             coding::PutVarint64(out, number);
         }
         for (const auto& f : new_files) {
-            if (f.num_range_deletions > 0) {
+            if (f.column_family != 0) {
+                coding::PutVarint32(out, kNewFileForColumnFamily);
+                coding::PutVarint32(out, f.column_family);
+                coding::PutVarint32(out, static_cast<uint32_t>(f.level));
+            } else if (f.num_range_deletions > 0) {
                 coding::PutVarint32(out, kNewFileWithRangeDeletions);
                 coding::PutVarint32(out, static_cast<uint32_t>(f.level));
             } else if (f.level == 0) {
@@ -130,7 +182,11 @@ public:
             coding::PutVarint64(out, f.max_sequence);
             coding::PutLengthPrefixed(out, sstable::EncodeInternalKey(f.smallest));
             coding::PutLengthPrefixed(out, sstable::EncodeInternalKey(f.largest));
-            if (f.num_range_deletions > 0) coding::PutVarint64(out, f.num_range_deletions);
+            if (f.num_range_deletions > 0 || f.column_family != 0) coding::PutVarint64(out, f.num_range_deletions);
+        }
+        for (uint32_t id : dropped_column_families) {
+            coding::PutVarint32(out, kColumnFamilyDrop);
+            coding::PutVarint32(out, id);
         }
         return out;
     }
@@ -173,11 +229,17 @@ public:
                     break;
                 case kNewFile:
                 case kNewFileAtLevel:
-                case kNewFileWithRangeDeletions: {
+                case kNewFileWithRangeDeletions:
+                case kNewFileForColumnFamily: {
                     TableFileInfo f;
+                    if (*tag == kNewFileForColumnFamily) {
+                        auto cf = coding::GetVarint32(input);
+                        if (!cf || *cf == 0) fail("column family");
+                        f.column_family = *cf;
+                    }
                     if (*tag != kNewFile) {
                         auto level = coding::GetVarint32(input);
-                        const bool zero_ok = *tag == kNewFileWithRangeDeletions;
+                        const bool zero_ok = *tag == kNewFileWithRangeDeletions || *tag == kNewFileForColumnFamily;
                         if (!level || (*level == 0 && !zero_ok) || *level >= static_cast<uint32_t>(kNumLevels)) {
                             fail("level");
                         }
@@ -192,6 +254,8 @@ public:
                     if (*tag == kNewFileWithRangeDeletions) {
                         f.num_range_deletions = varint("range deletion count");
                         if (f.num_range_deletions == 0) fail("range deletion count");
+                    } else if (*tag == kNewFileForColumnFamily) {
+                        f.num_range_deletions = varint("range deletion count");
                     }
                     edit.new_files.push_back(std::move(f));
                     break;
@@ -199,6 +263,31 @@ public:
                 case kDeletedFile:
                     edit.deleted_files.insert(varint("deleted file number"));
                     break;
+                case kColumnFamilyAdd: {
+                    auto id = coding::GetVarint32(input);
+                    auto name = coding::GetLengthPrefixed(input);
+                    if (!id || *id == 0 || !name || name->empty()) fail("column family");
+                    if (!edit.added_column_families.emplace(*id, std::string(*name)).second) fail("column family");
+                    break;
+                }
+                case kColumnFamilyDrop: {
+                    auto id = coding::GetVarint32(input);
+                    if (!id || *id == 0) fail("dropped column family");
+                    edit.dropped_column_families.insert(*id);
+                    break;
+                }
+                case kColumnFamilyLogNumber: {
+                    auto id = coding::GetVarint32(input);
+                    if (!id || *id == 0) fail("column family log number");
+                    edit.column_family_log_numbers[*id] = varint("column family log number");
+                    break;
+                }
+                case kMaxColumnFamily: {
+                    auto id = coding::GetVarint32(input);
+                    if (!id) fail("max column family");
+                    edit.max_column_family = *id;
+                    break;
+                }
                 default:
                     fail("unknown tag " + std::to_string(*tag));
             }

@@ -23,7 +23,7 @@ using Entry = std::tuple<ValueType, std::string, std::string>;
 
 std::vector<Entry> Entries(const WriteBatch& b) {
     std::vector<Entry> out;
-    b.ForEach([&](ValueType t, std::string_view k, std::string_view v) { out.emplace_back(t, k, v); });
+    b.ForEach([&](uint32_t, ValueType t, std::string_view k, std::string_view v) { out.emplace_back(t, k, v); });
     return out;
 }
 
