@@ -14,15 +14,22 @@ An embedded key-value store for C++20, built as a log-structured merge tree
   own memtable, levels and compaction settings, sharing one WAL. A batch
   that spans several families is still atomic, and families can be created
   and dropped while the database is open.
-- **Leveled or universal compaction on a thread pool.** Leveled keeps reads
-  and space tight; universal (size-tiered) writes each byte fewer times.
-  The style is chosen per column family and can change at runtime. Flushes
-  never wait behind a compaction, and several compactions run at once on
-  key ranges that don't overlap. Writes slow down, then stop, only when all
-  of that falls behind.
-- **Optimistic transactions.** Read your own uncommitted writes (point reads
-  and iterators), then commit atomically; the commit fails cleanly if
-  another writer changed a key you wrote or read with `GetForUpdate`.
+- **Leveled, universal or FIFO compaction on a thread pool.** Leveled keeps
+  reads and space tight; universal (size-tiered) writes each byte fewer
+  times; FIFO never merges and simply deletes the oldest tables past a size
+  or age limit (logs, metrics). The style is chosen per column family and
+  can change at runtime. Flushes never wait behind a compaction, several
+  compactions run at once on key ranges that don't overlap, and one large
+  compaction can be split into subcompactions that run in parallel. Writes
+  slow down, then stop, only when all of that falls behind.
+- **Optimistic and pessimistic transactions.** Read your own uncommitted
+  writes (point reads and iterators), then commit atomically. Optimistic
+  transactions fail cleanly at commit if another writer changed a key you
+  wrote or read with `GetForUpdate`; a `TransactionDB` locks keys as they
+  are written instead, with lock timeouts and deadlock detection.
+- **Read-only and secondary instances.** Any number of processes can open a
+  database read-only next to the writer; a secondary instance follows the
+  writer's flushes and compactions with `TryCatchUpWithPrimary`.
 - **Bulk loading.** `SstFileWriter` builds sorted tables outside the
   database; `IngestExternalFiles` adds them in one atomic step, straight
   into the deepest level they fit in.
@@ -147,6 +154,9 @@ every option and method.
 | `NewIterator(read_options)` | Ordered iterator: `Seek`, `SeekForPrev`, `Next`, `Prev`, optional `[lower_bound, upper_bound)`. |
 | `GetSnapshot()` | Pins a consistent view. Read it with `ReadOptions::snapshot = s->sequence()`. |
 | `BeginTransaction()` | Optimistic transaction: `Get`, `GetForUpdate`, `Put`, `Delete`, `Merge`, `NewIterator`, `Commit`, `Rollback`. See [`transaction.hpp`](src/engine/transaction.hpp). |
+| `TransactionDB::Open(options, txn_db_options, dir)` | Pessimistic transactions: each write or `GetForUpdate` locks its key until commit or rollback. A lock waits up to `lock_timeout` (`TransactionLockTimeout`), and a wait that would close a cycle throws `TransactionDeadlock` at once. Savepoints, snapshots (`set_snapshot` turns a write after a concurrent change into `TransactionConflict`), column families. See [`transaction_db.hpp`](src/engine/transaction_db.hpp). |
+| `DB::OpenForReadOnly(options, dir)` | Opens without the lock and without writing anything, next to a running writer if there is one. Sees the tables and WALs as they were at open. |
+| `DB::OpenAsSecondary(options, primary_dir)`, `TryCatchUpWithPrimary()` | A read-only instance that catches up with the writer on request: it re-reads the manifest and replays the newer WAL records, keeping the tables it reads open even after the writer deletes them. |
 | `IngestExternalFiles(files)` | Adds tables written by [`SstFileWriter`](src/engine/sst_file_writer.hpp), atomically, newer than every earlier write. |
 | `GetApproximateSizes(ranges)` | Disk bytes used by each key range, from the table indexes. |
 | `SetOptions(m)`, `GetMutableOptions()` | Change the write buffer size, stall triggers, compaction budgets and parallelism while open. `SetColumnFamilyOptions(cf, m)` does the same for one column family, including its compaction style. |
@@ -154,7 +164,7 @@ every option and method.
 | `Flush()`, `CompactRange(begin, end)` | Manual flush and compaction. |
 | `CreateCheckpoint(dir)` | Writes an openable copy of the DB: tables are hard-linked, the WALs copied. Writers pause only while the WALs are copied. |
 | `BackupEngine` | Incremental backups in a directory: `CreateNewBackup`, `VerifyBackup`, `RestoreDBFromBackup`, `PurgeOldBackups`. See [`backup_engine.hpp`](src/engine/backup_engine.hpp). |
-| `GetProperty(name)` | `"kv.stats"`, `"kv.levels"`, `"kv.sstables"`, `"kv.latency"`, `"kv.num-files-at-level<N>"`, `"kv.approximate-memory-usage"`, `"kv.read-only"`, ... |
+| `GetProperty(name)` | `"kv.stats"`, `"kv.levels"`, `"kv.sstables"`, `"kv.latency"`, `"kv.num-files-at-level<N>"`, `"kv.total-sst-size"`, `"kv.approximate-memory-usage"`, `"kv.read-only"`, ... |
 | `GetLatency(type)` | p50/p95/p99/p99.9 of `Get`, `MultiGet`, writes, flushes and compactions. |
 | `VerifyChecksums()` | Reads every block of every table and checks it. |
 | `IsReadOnly()`, `ReadOnlyReason()` | See [errors](#errors-and-durability). |
@@ -168,9 +178,11 @@ every option and method.
 | `max_open_files` | 1000 | At most `max_open_files - 10` tables stay open. Keep it under `ulimit -n`. |
 | `table_options.compression` | Snappy if built in | `kNone`, `kSnappy` or `kZstd`, per block. |
 | `table_options.bloom_bits_per_key` | 10 | About 1% false positives. 0 turns bloom filters off. |
-| `compaction.*` | | Style (`kLevel` or `kUniversal`), L0 trigger (in universal style: the most sorted runs), level size budget and multiplier, target file size, and `universal.*` (size ratio, merge width, size amplification limit; see [`column_family.hpp`](src/engine/column_family.hpp)). |
+| `compaction.*` | | Style (`kLevel`, `kUniversal` or `kFifo`), L0 trigger (in universal style: the most sorted runs), level size budget and multiplier, target file size, `universal.*` (size ratio, merge width, size amplification limit) and `fifo.*` (`max_table_files_size`, `ttl_seconds`); see [`column_family.hpp`](src/engine/column_family.hpp). |
+| `max_subcompactions` | 1 | Split one large compaction into up to this many key ranges compacted in parallel. |
 | `max_total_wal_size` | 4 × the write buffers | Once the WALs add up to more, the column families that keep the oldest one alive are flushed, so a rarely written family doesn't pin old WALs forever. |
-| `level0_slowdown_writes_trigger` / `level0_stop_writes_trigger` | 8 / 12 | Write throttling when L0 piles up. |
+| `level0_slowdown_writes_trigger` / `level0_stop_writes_trigger` | 8 / 12 | Write throttling when L0 piles up. Universal families count sorted runs, so set these above their compaction trigger; FIFO families never stall on them. |
+| `periodic_work_interval` | 60 s | How often an idle background thread checks for time-based work (FIFO TTL). |
 | `info_log` | `dir/LOG` | Human-readable event log. The previous run's log is kept as `LOG.old`. Pass a `NullLogger` to turn it off. |
 | `paranoid_checks` | off | Verify every table on `Open`, and read back every new table before it is committed. |
 | `prefix_extractor` | none | E.g. `sstable::NewFixedPrefixExtractor(8)`. Adds key prefixes to the bloom filters. With `ReadOptions::prefix_same_as_start`, a seek stays within the target's prefix and skips tables without it. |
@@ -232,8 +244,10 @@ The format comments are at the top of
 
 ## Command-line tool
 
-`kv_tool` works on a database directory (it takes the lock, so the database
-must be closed) or on single files:
+`kv_tool` works on a database directory or on single files. The read
+commands (`get`, `scan`, `stats`, `verify`, `approximate_size`) open the
+database read-only and work while another process has it open; the others
+take the lock, so the database must be closed:
 
 ```sh
 ./build/kv_tool scan /var/lib/myapp/db --from=user: --to=user\; --limit=10
@@ -252,7 +266,7 @@ data take `--cf=NAME` to work on a column family other than the default.
 ## Testing
 
 ```sh
-ctest --test-dir build -j                          # everything (about 630 tests)
+ctest --test-dir build -j                          # everything (about 660 tests)
 ./build/unit_tests --gtest_filter='DiskError*'     # one area
 ```
 
@@ -321,12 +335,15 @@ CI runs on every pull request:
 features: `multireadrandom`, `prefixscan` and `prefixmiss` (with
 `--prefix_len`), `mergerandom`, `readwhilecompacting` (with
 `--compaction_rate`), `ingest` (bulk load through `SstFileWriter`) and
-`txnrandom` (optimistic transactions).
+`txnrandom` (optimistic transactions). `--compaction_style=fifo`,
+`--max_subcompactions` and `--column_families` select the newer engine
+modes.
 
 [docs/BENCHMARKS.md](docs/BENCHMARKS.md) has measured numbers and what they
 mean: MultiGet, prefix bloom filters (seeks to absent prefixes are 4.5x
-faster), merge throughput, and how accurately the compaction rate limiter
-holds its rate.
+faster), merge throughput, how accurately the compaction rate limiter
+holds its rate, the three compaction styles side by side, and what
+subcompactions do to a full compaction.
 
 ## License
 
