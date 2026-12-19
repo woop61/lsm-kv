@@ -40,6 +40,7 @@ add_library(kvstore_core STATIC
         src/engine/db.cpp
         src/engine/backup_engine.cpp
         src/engine/transaction.cpp
+        src/engine/transaction_db.cpp
         src/engine/db_admin.cpp
 )
 add_library(kvstore::kvstore ALIAS kvstore_core)
@@ -157,6 +158,7 @@ if(KVSTORE_BUILD_TESTS)
             tests/test_column_families.cpp
             tests/test_universal_compaction.cpp
             tests/test_read_only_secondary.cpp
+            tests/test_transaction_db.cpp
     )
     target_link_libraries(unit_tests PRIVATE kvstore_core GTest::gtest_main)
     target_include_directories(unit_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests ${CMAKE_CURRENT_SOURCE_DIR}/tools

@@ -816,6 +816,7 @@ private:
                                          bool fill_cache) const;
 
     friend class Transaction;
+    friend class PessimisticTransaction;
 
     // A writer waiting in writers_ (lives on the writer's stack).
     struct PendingWrite {
