@@ -220,7 +220,7 @@ TEST_P(UniversalDbTest, ModelCheckWithDeletesRangesAndReopen) {
     for (int round = 0; round < 3; ++round) {
         for (int i = 0; i < 6000; ++i) {
             const int k = static_cast<int>(rng() % 2000);
-            const unsigned op = rng() % 100;
+            const auto op = static_cast<unsigned>(rng() % 100);
             if (op < 70) {
                 const std::string v = "v" + std::to_string(round) + "_" + std::to_string(i) + std::string(40, 'x');
                 db->Put({}, Key(k), v);
@@ -298,7 +298,7 @@ TEST_P(UniversalDbTest, CompactRangeLeavesOneRunInTheLastLevelAndDropsTombstones
 }
 
 INSTANTIATE_TEST_SUITE_P(SyncAndBackground, UniversalDbTest, ::testing::Bool(),
-                         [](const auto& info) { return info.param ? "Background" : "Sync"; });
+                         [](const auto& p) { return p.param ? "Background" : "Sync"; });
 
 // Same random-overwrite workload in both styles: universal rewrites each
 // byte fewer times.

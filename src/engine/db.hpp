@@ -402,6 +402,9 @@ public:
 class Transaction;
 class DB;
 
+// How a DB was opened: DB::Open, DB::OpenForReadOnly or DB::OpenAsSecondary.
+enum class OpenMode { kReadWrite, kReadOnly, kSecondary };
+
 // The state of one column family (see engine/column_family.hpp). Internal
 // to the DB; which lock guards what is described at DB::mutex_.
 class ColumnFamilyData {
@@ -474,6 +477,40 @@ public:
     // Names of the column families of the (closed or open) database in
     // `dir`, "default" first. Reads the manifest only.
     static std::vector<std::string> ListColumnFamilies(const std::filesystem::path& dir);
+
+    // Read-only and secondary instances. Neither takes the directory lock
+    // nor writes, renames or deletes any file (not even LOG: logging goes to
+    // options.info_log, or nowhere), so they can run next to a primary
+    // opened with Open(), in this process or another one. Every write,
+    // Flush, compaction, ingest, checkpoint and column family change throws
+    // DbWriteError; IsReadOnly() is true. The database must exist, and so
+    // must every column family a descriptor names.
+    //
+    // OpenForReadOnly loads the database once: the tables the manifest
+    // lists, plus the WALs replayed into memtables (a torn WAL tail is
+    // skipped, not truncated). It is meant for a database that is closed or
+    // whose primary doesn't change it; on a live primary, use a secondary.
+    static std::unique_ptr<DB> OpenForReadOnly(const Options& options, const std::filesystem::path& dir,
+                                               const std::vector<ColumnFamilyDescriptor>& column_families = {});
+    // OpenAsSecondary follows a live primary: TryCatchUpWithPrimary() reads
+    // the primary's current manifest and WALs again and switches readers to
+    // that state. Between catch-ups it shows the state of the last one.
+    // Tables stay open from the moment a catch-up sees them, so files the
+    // primary deletes after a compaction keep working for iterators and
+    // reads that still use them. Column families the primary creates appear
+    // (GetColumnFamily) after a catch-up; dropped ones throw like dropped
+    // handles. Snapshots on a secondary are only stable until the next
+    // catch-up (the primary doesn't know about them and may compact away
+    // what they see); iterators keep their state for as long as they live.
+    static std::unique_ptr<DB> OpenAsSecondary(const Options& options, const std::filesystem::path& primary_dir,
+                                               const std::vector<ColumnFamilyDescriptor>& column_families = {});
+    // Secondary only (std::logic_error otherwise). Starts over if the
+    // primary deleted a file or moved on to newer WALs while they were read
+    // (up to 100 attempts); throws the last error if every attempt fails,
+    // keeping the previous state. Each attempt reads the whole current
+    // manifest twice and replays every WAL the primary still needs.
+    void TryCatchUpWithPrimary();
+    [[nodiscard]] OpenMode mode() const noexcept { return mode_; }
 
     ~DB();
     DB(const DB&) = delete;
@@ -797,6 +834,14 @@ private:
     };
 
     void Recover();
+    // Read-only and secondary instances (see OpenForReadOnly).
+    struct LoadedState;
+    static std::unique_ptr<DB> OpenWithoutWriting(const Options& options, const std::filesystem::path& dir,
+                                                  const std::vector<ColumnFamilyDescriptor>& column_families,
+                                                  OpenMode mode);
+    [[nodiscard]] LoadedState LoadState(const std::map<uint64_t, FileRef>& open_tables) const;
+    void InstallState(LoadedState& state);
+    void ThrowIfNotWritable() const;
     void WriteImpl(const WriteOptions& options, const WriteBatch& batch, const std::function<void()>* validate);
     // Sequence number of the newest write that affects `key` (a point
     // version or a covering range tombstone), 0 if none. Exact as long as a
@@ -886,7 +931,11 @@ private:
     // Open tables, at most max_open_files - 10 (see Options).
     const std::shared_ptr<TableCache> table_cache_;
     std::shared_ptr<Logger> logger_;  // set by Open() before anything else runs
-    std::unique_ptr<fileutil::FileLock> dir_lock_;  // LOCK, held while open
+    std::unique_ptr<fileutil::FileLock> dir_lock_;  // LOCK, held while open (Open() only)
+    OpenMode mode_ = OpenMode::kReadWrite;           // fixed by the Open* function
+    // Secondary: serializes catch-ups; the tables the last one opened.
+    std::mutex catch_up_mutex_;
+    std::map<uint64_t, FileRef> secondary_tables_;
 
     // Lock order: manual_mutex_, writer_mutex_, flush_mutex_, work_mutex_,
     // then mutex_.

@@ -254,28 +254,31 @@ std::vector<std::string> DB::ListColumnFamilies(const std::filesystem::path& dir
     return names;
 }
 
-std::unique_ptr<DB> DB::Open(const Options& options, const std::filesystem::path& dir,
-                             const std::vector<ColumnFamilyDescriptor>& column_families) {
+namespace {
+void ValidateOpen(const Options& options, const std::vector<ColumnFamilyDescriptor>& column_families) {
     ValidateMutable(MutablePart(options));
-    {
-        std::set<std::string> names;
-        for (const auto& d : column_families) {
-            ValidateColumnFamilyName(d.name);
-            ValidateColumnFamily(ColumnFamilyPart(d.options));
-            if (!names.insert(d.name).second) {
-                throw std::invalid_argument("column family '" + d.name + "' described twice");
-            }
+    std::set<std::string> names;
+    for (const auto& d : column_families) {
+        ValidateColumnFamilyName(d.name);
+        ValidateColumnFamily(ColumnFamilyPart(d.options));
+        if (!names.insert(d.name).second) {
+            throw std::invalid_argument("column family '" + d.name + "' described twice");
         }
     }
     if (options.max_open_files <= 0) {
         throw std::invalid_argument("max_open_files must be > 0");
     }
-
     if (!sstable::CompressionSupported(options.table_options.compression)) {
         throw std::invalid_argument(std::string("compression '") +
                                     sstable::CompressionName(options.table_options.compression) +
                                     "' is not available in this build");
     }
+}
+}  // namespace
+
+std::unique_ptr<DB> DB::Open(const Options& options, const std::filesystem::path& dir,
+                             const std::vector<ColumnFamilyDescriptor>& column_families) {
+    ValidateOpen(options, column_families);
 
     const bool existed = std::filesystem::exists(dir / kLockFileName) ||
                          std::filesystem::exists(dir / manifest::kCurrentFileName);
@@ -309,6 +312,218 @@ std::unique_ptr<DB> DB::Open(const Options& options, const std::filesystem::path
     }
     db->StartBackgroundThread();
     return db;
+}
+
+// ---------------------------------------------------------------------------
+// Read-only and secondary instances
+// ---------------------------------------------------------------------------
+
+std::unique_ptr<DB> DB::OpenForReadOnly(const Options& options, const std::filesystem::path& dir,
+                                        const std::vector<ColumnFamilyDescriptor>& column_families) {
+    return OpenWithoutWriting(options, dir, column_families, OpenMode::kReadOnly);
+}
+
+std::unique_ptr<DB> DB::OpenAsSecondary(const Options& options, const std::filesystem::path& primary_dir,
+                                        const std::vector<ColumnFamilyDescriptor>& column_families) {
+    return OpenWithoutWriting(options, primary_dir, column_families, OpenMode::kSecondary);
+}
+
+namespace {
+// A secondary's open or catch-up races the primary (files deleted, the
+// oldest needed WAL moving on); each attempt is short, so a busy primary
+// gets many.
+constexpr int kSecondaryAttempts = 100;
+}  // namespace
+
+// What one pass over the manifest and WALs found (LoadState), ready to be
+// installed (InstallState).
+struct DB::LoadedState {
+    manifest::VersionState state;
+    std::map<uint32_t, std::shared_ptr<Version>> versions;
+    std::map<uint32_t, std::shared_ptr<MemTable>> mems;
+    std::map<uint64_t, FileRef> tables;  // by number
+    SequenceNumber last_sequence = 0;
+    std::string manifest_name;
+    size_t wals = 0;
+    uint64_t wal_records = 0;
+};
+
+std::unique_ptr<DB> DB::OpenWithoutWriting(const Options& options, const std::filesystem::path& dir,
+                                           const std::vector<ColumnFamilyDescriptor>& column_families,
+                                           OpenMode mode) {
+    ValidateOpen(options, column_families);
+    if (!manifest::ReadCurrentFile(dir)) {
+        throw std::runtime_error("no database in " + dir.string());
+    }
+    std::unique_ptr<DB> db(new DB(options, dir));
+    db->mode_ = mode;
+    db->descriptors_ = column_families;
+    // Never touch the primary's LOG.
+    db->logger_ = options.info_log ? options.info_log : std::make_shared<NullLogger>();
+    const char* what = mode == OpenMode::kReadOnly ? "read-only" : "secondary";
+    Logf(db->log(), "Opening %s as a %s instance", dir.string().c_str(), what);
+
+    std::lock_guard catch_up(db->catch_up_mutex_);
+    LoadedState state;
+    for (int attempt = 0;; ++attempt) {
+        try {
+            state = db->LoadState({});
+            break;
+        } catch (const std::exception& e) {
+            // A secondary may race the primary deleting a file; a read-only
+            // instance of a database nobody changes has nothing to retry.
+            if (mode == OpenMode::kReadOnly || attempt >= kSecondaryAttempts) throw;
+            Logf(db->log(), "Secondary open: retrying after %s", e.what());
+        }
+    }
+    for (const auto& d : column_families) {
+        bool exists = d.name == kDefaultColumnFamilyName;
+        for (const auto& [id, cf] : state.state.column_families) exists |= cf.name == d.name;
+        if (!exists) {
+            throw std::invalid_argument("column family '" + d.name + "' does not exist (a " + std::string(what) +
+                                        " instance can't create it)");
+        }
+    }
+    db->InstallState(state);
+    return db;
+}
+
+// Reads the manifest CURRENT names and every WAL it still needs, without
+// writing anything. Tables already in `open_tables` are reused; a
+// secondary opens the others itself and keeps them open (pinned), so the
+// primary deleting them doesn't matter; a read-only instance opens them
+// through the table cache.
+DB::LoadedState DB::LoadState(const std::map<uint64_t, FileRef>& open_tables) const {
+    LoadedState s;
+    const std::optional<std::string> current = manifest::ReadCurrentFile(dir_);
+    if (!current) throw std::runtime_error("no database in " + dir_.string());
+    s.manifest_name = *current;
+    const manifest::ReadResult read = manifest::ReadManifest(dir_ / *current);  // a torn tail is skipped
+    s.state = read.state;
+    SequenceNumber last = s.state.last_sequence;
+
+    s.versions[kDefaultColumnFamilyId] = std::make_shared<Version>();
+    for (const auto& [id, cf] : s.state.column_families) s.versions[id] = std::make_shared<Version>();
+    for (const auto& [number, info] : s.state.files) {
+        FileRef f;
+        if (auto it = open_tables.find(number); it != open_tables.end() && it->second->info == info) {
+            f = it->second;
+        } else if (mode_ == OpenMode::kSecondary) {
+            std::shared_ptr<const sstable::Table> table =
+                    sstable::Table::Open(sstable::TableFileName(dir_, number), options_.table_options);
+            f = std::make_shared<const FileMeta>(FileMeta{info, std::move(table)});
+        } else {
+            f = OpenTable(info);  // never marked obsolete here, so never deleted
+        }
+        s.versions.at(info.column_family)->levels[static_cast<size_t>(info.level)].push_back(f);
+        s.tables[number] = std::move(f);
+        last = std::max(last, info.max_sequence);
+    }
+    for (auto& [id, version] : s.versions) version->SortAndCheck();
+
+    std::vector<uint64_t> logs;
+    for (const auto& [parsed, path] : ListDbFiles(dir_)) {
+        if (parsed.type == FileType::kLog && parsed.number >= s.state.MinLogNumber()) logs.push_back(parsed.number);
+    }
+    std::sort(logs.begin(), logs.end());
+    for (size_t i = 0; i < logs.size(); ++i) {
+        const uint64_t number = logs[i];
+        WalRecoveryOptions recovery;
+        recovery.mode = WalRecoveryMode::kTolerateTornTail;
+        recovery.truncate_invalid_tail = false;  // never write: the primary may be appending to it
+        const WalRecoveryResult result = RecoverWal(
+                LogFileName(dir_, number),
+                [&](const WalRecord& r) {
+                    if (!s.state.HasColumnFamily(r.column_family) || number < s.state.LogNumberOf(r.column_family)) {
+                        return;
+                    }
+                    auto& mem = s.mems[r.column_family];
+                    if (!mem) mem = std::make_shared<MemTable>();
+                    mem->Add(r.sequence, r.type, r.key, r.value);
+                },
+                recovery);
+        if (i + 1 < logs.size() && result.stop_status != WalReadStatus::kEof) {
+            throw WalCorruptionError("WAL " + LogFileName(dir_, number).string() + " ends early at offset " +
+                                             std::to_string(result.valid_bytes) + ": " + result.error,
+                                     result.valid_bytes);
+        }
+        last = std::max(last, result.max_sequence);
+        ++s.wals;
+        s.wal_records += result.records_applied;
+    }
+    // The primary deletes a WAL only after its manifest moves the oldest
+    // needed WAL past it. If that didn't move while we read, every WAL we
+    // needed was still there when we listed them; otherwise one may have
+    // gone between reading the manifest and listing the WALs, and its data
+    // would be missing from both. Then the caller starts over.
+    if (mode_ == OpenMode::kSecondary) {
+        const std::optional<std::string> again = manifest::ReadCurrentFile(dir_);
+        if (!again || manifest::ReadManifest(dir_ / *again).state.MinLogNumber() != s.state.MinLogNumber()) {
+            throw std::runtime_error("the primary moved on to newer WALs while they were read");
+        }
+    }
+    s.last_sequence = last;
+    return s;
+}
+
+// Switches readers to `s`. Column families the primary created get
+// handles; dropped ones are marked dropped (their handles stay valid and
+// throw).
+void DB::InstallState(LoadedState& s) {
+    std::lock_guard writer(writer_mutex_);
+    std::lock_guard work(work_mutex_);
+    for (const auto& [id, cf] : s.state.column_families) {
+        if (!cfs_.contains(id)) AddColumnFamilyLocked(id, cf.name, OptionsFor(cf.name));
+    }
+    if (!cfs_.contains(kDefaultColumnFamilyId)) {
+        AddColumnFamilyLocked(kDefaultColumnFamilyId, std::string(kDefaultColumnFamilyName),
+                              OptionsFor(std::string(kDefaultColumnFamilyName)));
+    }
+    std::unique_lock lock(mutex_);
+    for (auto it = cfs_.begin(); it != cfs_.end();) {
+        if (!s.state.HasColumnFamily(it->first)) {
+            it->second->dropped = true;
+            it = cfs_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    for (auto& [id, cfd] : cfs_) {
+        cfd->current = s.versions.at(id);
+        auto mem = s.mems.find(id);
+        cfd->mem = mem != s.mems.end() ? mem->second : std::make_shared<MemTable>();
+        cfd->imm.clear();
+    }
+    version_ = s.state;
+    last_sequence_ = std::max(last_sequence_, s.last_sequence);
+    secondary_tables_ = s.tables;
+    Logf(log(), "Loaded manifest %s: %zu column families, %zu tables, %zu WALs (%llu records), last sequence %llu",
+         s.manifest_name.c_str(), cfs_.size(), s.tables.size(), s.wals,
+         static_cast<unsigned long long>(s.wal_records), static_cast<unsigned long long>(s.last_sequence));
+}
+
+void DB::TryCatchUpWithPrimary() {
+    if (mode_ != OpenMode::kSecondary) {
+        throw std::logic_error("TryCatchUpWithPrimary on a database not opened with OpenAsSecondary");
+    }
+    std::lock_guard catch_up(catch_up_mutex_);
+    for (int attempt = 0;; ++attempt) {
+        try {
+            LoadedState state = LoadState(secondary_tables_);
+            InstallState(state);
+            return;
+        } catch (const std::exception& e) {
+            if (attempt >= kSecondaryAttempts) throw;
+            Logf(log(), "Catch-up: retrying after %s", e.what());
+        }
+    }
+}
+
+void DB::ThrowIfNotWritable() const {
+    if (mode_ != OpenMode::kReadWrite) {
+        throw DbWriteError(std::string("database was opened ") +
+                           (mode_ == OpenMode::kReadOnly ? "read-only" : "as a secondary"));
+    }
 }
 
 void DB::LockDirectory() {
@@ -693,6 +908,7 @@ void DB::DeleteObsoleteFiles() {
 }
 
 CheckpointInfo DB::CreateCheckpoint(const std::filesystem::path& target) {
+    ThrowIfNotWritable();  // it switches the WAL and may flush
     if (std::filesystem::exists(target)) {
         throw std::invalid_argument("checkpoint directory already exists: " + target.string());
     }
@@ -759,6 +975,7 @@ CheckpointInfo DB::CreateCheckpoint(const std::filesystem::path& target) {
 }
 
 void DB::ThrowIfWriteFailedLocked() const {
+    ThrowIfNotWritable();
     if (write_failed_.load()) {
         throw DbWriteError("database is read-only: " + ReadOnlyReason());
     }
@@ -786,10 +1003,12 @@ void DB::SetStallCondition(WriteStallCondition c) {
 }
 
 bool DB::IsReadOnly() const {
-    return write_failed_.load();
+    return mode_ != OpenMode::kReadWrite || write_failed_.load();
 }
 
 std::string DB::ReadOnlyReason() const {
+    if (mode_ == OpenMode::kReadOnly) return "opened read-only";
+    if (mode_ == OpenMode::kSecondary) return "opened as a secondary";
     std::lock_guard lock(read_only_mutex_);
     return read_only_reason_;
 }
@@ -1236,6 +1455,7 @@ ScopeExit(Fn) -> ScopeExit<Fn>;
 }  // namespace
 
 void DB::WriteImpl(const WriteOptions& options, const WriteBatch& batch, const std::function<void()>* validate) {
+    ThrowIfNotWritable();
     if (batch.Empty()) {
         return;
     }
@@ -2122,6 +2342,7 @@ IngestInfo DB::IngestExternalFiles(const std::vector<std::filesystem::path>& fil
 
 IngestInfo DB::IngestExternalFiles(ColumnFamilyHandle* column_family, const std::vector<std::filesystem::path>& files,
                                    const IngestExternalFileOptions& ingest_options) {
+    ThrowIfNotWritable();
     ColumnFamilyData& cfd = *Cfd(column_family);
     IngestInfo info;
     if (files.empty()) return info;

@@ -118,6 +118,7 @@ TEST_F(KvToolTest, ColumnFamilies) {
     EXPECT_EQ(Run("create_column_family " + Db() + " logs").first, 0);
     EXPECT_EQ(Run("put " + Db() + " l1 x --cf=logs").first, 0);
     EXPECT_EQ(Run("scan " + Db() + " --cf=logs").second, "l1 => x\n");
+    EXPECT_EQ(Run("compact " + Db() + " --cf=logs").first, 0);  // into a table (scan only reads)
     const auto manifest = Run("manifest_dump " + Db());
     EXPECT_NE(manifest.second.find("'users'"), std::string::npos);
     EXPECT_NE(manifest.second.find("[logs] L"), std::string::npos) << manifest.second;
@@ -139,4 +140,14 @@ TEST_F(KvToolTest, ColumnFamilies) {
         }
     }
     ADD_FAILURE() << "no WAL holds l2";
+}
+
+TEST_F(KvToolTest, ReadCommandsWorkWhileTheDatabaseIsOpen) {
+    Options o;
+    auto db = DB::Open(o, tmp_.path() / "db");
+    db->Put({}, "k", "v");
+    EXPECT_EQ(Run("get " + Db() + " k"), std::make_pair(0, std::string("v\n")));
+    EXPECT_EQ(Run("scan " + Db()).second, "k => v\n");
+    EXPECT_EQ(Run("verify " + Db()).first, 0);
+    EXPECT_EQ(Run("put " + Db() + " k w").first, 1);  // writes need the lock
 }
