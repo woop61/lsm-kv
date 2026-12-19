@@ -140,6 +140,12 @@ struct Options {
     // filters and rate limiters are then called from several threads at
     // once (they already have to be thread-safe). Must be >= 1.
     int max_background_compactions = 2;
+    // Splits one large compaction into up to this many key ranges that run
+    // on threads of their own (subcompactions), so a big L0 -> L1 or
+    // universal merge, which no other compaction can run beside, still uses
+    // several cores. A range gets at least two output files' worth of input.
+    // Output to level 0 is never split. 1 turns it off. Must be in [1, 64].
+    int max_subcompactions = 1;
     // Writes stop while this many memtables are waiting to be flushed.
     size_t max_immutable_memtables = 2;
     // Each write is delayed by 1 ms once level 0 has this many tables...
@@ -223,6 +229,7 @@ struct MutableOptions {
     int level0_stop_writes_trigger = 0;
     bool disable_auto_compactions = false;
     int max_background_compactions = 0;
+    int max_subcompactions = 1;
     CompactionOptions compaction{};
 };
 

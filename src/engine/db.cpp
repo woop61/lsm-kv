@@ -110,6 +110,7 @@ MutableOptions MutablePart(const Options& o) {
     m.level0_stop_writes_trigger = o.level0_stop_writes_trigger;
     m.disable_auto_compactions = o.disable_auto_compactions;
     m.max_background_compactions = o.max_background_compactions;
+    m.max_subcompactions = o.max_subcompactions;
     m.compaction = o.compaction;
     return m;
 }
@@ -144,6 +145,7 @@ void ValidateMutable(const MutableOptions& m) {
     Require(m.max_immutable_memtables >= 1, "max_immutable_memtables must be >= 1");
     Require(m.max_background_compactions >= 1, "max_background_compactions must be >= 1");
     Require(m.max_background_compactions <= 64, "max_background_compactions must be <= 64");
+    Require(m.max_subcompactions >= 1 && m.max_subcompactions <= 64, "max_subcompactions must be in [1, 64]");
     Require(m.level0_slowdown_writes_trigger >= 1 && m.level0_stop_writes_trigger >= 1,
             "level-0 write triggers must be >= 1");
 }
@@ -208,11 +210,12 @@ void DB::SetOptions(const MutableOptions& options) {
     }
     Logf(log(),
          "SetOptions: write_buffer_size=%zu max_immutable_memtables=%zu l0_slowdown=%d l0_stop=%d "
-         "disable_auto_compactions=%d max_background_compactions=%d l0_trigger=%d level_base=%llu multiplier=%d "
-         "target_file_size=%llu",
+         "disable_auto_compactions=%d max_background_compactions=%d max_subcompactions=%d l0_trigger=%d "
+         "level_base=%llu multiplier=%d target_file_size=%llu",
          options.write_buffer_size, options.max_immutable_memtables, options.level0_slowdown_writes_trigger,
          options.level0_stop_writes_trigger, options.disable_auto_compactions ? 1 : 0,
-         options.max_background_compactions, options.compaction.level0_file_num_compaction_trigger,
+         options.max_background_compactions, options.max_subcompactions,
+         options.compaction.level0_file_num_compaction_trigger,
          static_cast<unsigned long long>(options.compaction.max_bytes_for_level_base),
          options.compaction.level_size_multiplier,
          static_cast<unsigned long long>(options.compaction.target_file_size));
@@ -2154,6 +2157,7 @@ void DB::RunCompactionLocked(std::unique_lock<std::mutex>& work, ColumnFamilyDat
     VersionEdit edit;
     std::vector<FileRef> added;
     CompactionResult result;
+    std::vector<std::string> subcompactions;  // split points, if it ran in pieces
 
     // Releases the inputs (with work_mutex_ held) however this ends.
     cfd.compactions.Add(c);
@@ -2184,15 +2188,19 @@ void DB::RunCompactionLocked(std::unique_lock<std::mutex>& work, ColumnFamilyDat
         const std::shared_ptr<const Version> base = cfd.current;
         std::vector<SequenceNumber> snapshots = LiveSnapshotSequences();
         uint64_t target_file_size = 0;
+        int max_subcompactions = 1;
         {
             std::lock_guard lock(mutable_mutex_);
             target_file_size = cfd.mutable_options.compaction.target_file_size;
+            max_subcompactions = mutable_.max_subcompactions;
         }
         work.unlock();
-        result = RunCompaction(c, *base, std::move(snapshots), dir_, cfd.table_options, target_file_size,
-                               [this] { return next_file_number_++; }, [this] { return ShuttingDown(); },
-                               CompactionHooks{cfd.options.merge_operator.get(), cfd.options.compaction_filter.get(),
-                                               options_.rate_limiter});
+        subcompactions = SubcompactionBoundaries(c, static_cast<size_t>(max_subcompactions), target_file_size);
+        result = RunSubcompactions(c, *base, snapshots, dir_, cfd.table_options, target_file_size,
+                                   [this] { return next_file_number_++; }, [this] { return ShuttingDown(); },
+                                   CompactionHooks{cfd.options.merge_operator.get(),
+                                                   cfd.options.compaction_filter.get(), options_.rate_limiter},
+                                   subcompactions);
         FaultPoint("compaction:after_tables_written");
         try {
             for (const auto& which : c.inputs) {
@@ -2243,11 +2251,12 @@ void DB::RunCompactionLocked(std::unique_lock<std::mutex>& work, ColumnFamilyDat
              static_cast<unsigned long long>(c.inputs[0][0]->info.number),
              static_cast<unsigned long long>(c.inputs[0][0]->info.file_size), c.level, c.output_level);
     } else {
-        Logf(log(), "[%s] %sCompacted %zu@L%d + %zu@L%d -> %zu@L%d: %llu bytes read, %llu written, %llu entries dropped",
+        Logf(log(), "[%s] %sCompacted %zu@L%d + %zu@L%d -> %zu@L%d: %llu bytes read, %llu written, %llu entries dropped%s",
              cfd.name.c_str(), c.universal ? "Universal: " : "", c.inputs[0].size(), c.level, c.inputs[1].size(),
              c.output_level, result.outputs.size(), c.output_level,
              static_cast<unsigned long long>(c.InputBytes()), static_cast<unsigned long long>(result.bytes_written),
-             static_cast<unsigned long long>(result.entries_dropped));
+             static_cast<unsigned long long>(result.entries_dropped),
+             subcompactions.empty() ? "" : (" (" + std::to_string(subcompactions.size() + 1) + " subcompactions)").c_str());
     }
 
     // Step 4. Readers of older Versions may still need the inputs, so each
@@ -2277,6 +2286,7 @@ void DB::RunCompactionLocked(std::unique_lock<std::mutex>& work, ColumnFamilyDat
         job.bytes_read = c.IsTrivialMove() ? 0 : c.InputBytes();
         job.bytes_written = result.bytes_written;
         job.entries_dropped = result.entries_dropped;
+        job.subcompactions = c.IsTrivialMove() ? 0 : subcompactions.size() + 1;
         job.duration =
                 std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start);
         work.unlock();  // listeners run without the manifest lock

@@ -38,6 +38,7 @@ struct CompactionJobInfo {
     uint64_t bytes_read = 0;
     uint64_t bytes_written = 0;
     uint64_t entries_dropped = 0;
+    size_t subcompactions = 0;   // key ranges it ran as in parallel (1: whole; 0: trivial move)
     std::chrono::microseconds duration{0};
 };
 

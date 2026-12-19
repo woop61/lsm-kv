@@ -6,7 +6,7 @@
 //            [--db=DIR] [--use_existing_db=false] [--batch_size=32] [--prefix_len=0]
 //            [--prefix_bloom=true] [--compaction_rate=0] [--max_background_compactions=2]
 //            [--compaction_style=level|universal] [--level0_file_num_compaction_trigger=4]
-//            [--column_families=1]
+//            [--column_families=1] [--max_subcompactions=1]
 //
 // --column_families=N spreads the keys over N column families (key k lives
 // in family k % N) for the fill, overwrite and random-read benchmarks; the
@@ -80,6 +80,7 @@ struct Config {
     CompactionStyle compaction_style = CompactionStyle::kLevel;
     int level0_trigger = 4;
     int column_families = 1;
+    int max_subcompactions = 1;
 };
 
 std::string Key(uint64_t k) {
@@ -187,6 +188,7 @@ private:
         o.table_options.compression = c_.compression;
         o.merge_operator = std::make_shared<UInt64AddOperator>();
         o.max_background_compactions = c_.max_background_compactions;
+        o.max_subcompactions = c_.max_subcompactions;
         o.compaction.style = c_.compaction_style;
         o.compaction.level0_file_num_compaction_trigger = c_.level0_trigger;
         o.create_missing_column_families = true;
@@ -560,7 +562,7 @@ int main(int argc, char** argv) {
                     "         [--db=DIR] [--use_existing_db=false] [--batch_size=32] [--prefix_len=0]\n"
                     "         [--prefix_bloom=true] [--compaction_rate=0] [--max_background_compactions=2]\n"
                     "         [--compaction_style=level|universal] [--level0_file_num_compaction_trigger=4]\n"
-                    "         [--column_families=1]\n"
+                    "         [--column_families=1] [--max_subcompactions=1]\n"
                     "Other benchmark names: multireadrandom, prefixscan, prefixmiss, mergerandom,\n"
                     "readwhilecompacting, compact, ingest, txnrandom (see the top of tools/db_bench.cpp).\n");
             return 0;
@@ -593,6 +595,7 @@ int main(int argc, char** argv) {
         }
         c.level0_trigger = static_cast<int>(flags.Int("level0_file_num_compaction_trigger", 4));
         c.column_families = static_cast<int>(flags.Int("column_families", 1));
+        c.max_subcompactions = static_cast<int>(flags.Int("max_subcompactions", 1));
         if (c.column_families < 1) throw std::invalid_argument("--column_families must be >= 1");
         if (c.batch_size == 0) throw std::invalid_argument("--batch_size must be positive");
         std::string db = flags.Str("db", "");

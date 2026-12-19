@@ -136,6 +136,7 @@ Options MakeOptions(const Config& c, sstable::CompressionType codec) {
     o.table_options.sync = c.sync;
     o.compaction.target_file_size = 4 * c.write_buffer_size;
     o.compaction.max_bytes_for_level_base = 4 * c.write_buffer_size;
+    o.max_subcompactions = 3;  // big compactions run in pieces, on threads of their own
     return o;
 }
 

@@ -26,6 +26,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 struct CompactionOptions {
@@ -737,15 +738,24 @@ private:
 // `should_stop` is polled every few thousand entries; when it returns true
 // the compaction throws CompactionAborted.
 //
+// With a `range`, only the user keys in [range.begin, range.end) are
+// compacted (and the range tombstones clipped to it): one subcompaction
+// (see RunSubcompactions).
+//
 // On failure every output written so far is removed and the exception is
 // rethrown; the database itself is not touched.
+struct SubcompactionRange {
+    std::optional<std::string> begin;  // nullopt: unbounded
+    std::optional<std::string> end;    // exclusive; nullopt: unbounded
+};
+
 inline CompactionResult RunCompaction(const Compaction& c, const Version& version,
                                       std::vector<SequenceNumber> snapshots,
                                       const std::filesystem::path& dir, const sstable::Options& table_options,
                                       uint64_t target_file_size,
                                       const std::function<uint64_t()>& new_file_number,
                                       const std::function<bool()>& should_stop = {},
-                                      const CompactionHooks& hooks = {}) {
+                                      const CompactionHooks& hooks = {}, const SubcompactionRange& range = {}) {
     sstable::Options output_options = table_options;
     output_options.rate_limiter = hooks.rate_limiter;
     std::vector<std::unique_ptr<sstable::InternalIterator>> children;
@@ -796,11 +806,14 @@ inline CompactionResult RunCompaction(const Compaction& c, const Version& versio
     };
 
     CompactionResult result;
-    const sstable::FragmentedRangeTombstones kept_tombstones =
+    sstable::FragmentedRangeTombstones kept_tombstones =
             CompactRangeTombstones(all_tombstones, dropper, range_may_exist_below, &result.entries_dropped);
+    if (range.begin || range.end) {
+        kept_tombstones = ClipRangeTombstones(kept_tombstones, range.begin, range.end);
+    }
 
     std::optional<sstable::TableFileWriter> out;
-    std::optional<std::string> out_begin;  // cut point where the current output starts
+    std::optional<std::string> out_begin = range.begin;  // cut point where the current output starts
     std::string last_written_user_key;
     auto finish_output = [&](const std::optional<std::string>& end) {
         if (!kept_tombstones.empty()) {
@@ -833,7 +846,13 @@ inline CompactionResult RunCompaction(const Compaction& c, const Version& versio
         last_written_user_key = user_key;
     };
     try {
-        for (input.SeekToFirst(); input.Valid(); input.Next()) {
+        if (range.begin) {
+            input.Seek(sstable::EncodeInternalKey(*range.begin, kMaxSequenceNumber, kValueTypeForSeek));
+        } else {
+            input.SeekToFirst();
+        }
+        for (; input.Valid(); input.Next()) {
+            if (range.end && !(sstable::ParseInternalKey(input.key()).user_key < *range.end)) break;
             ++result.entries_read;
             if (should_stop && result.entries_read % 4096 == 0 && should_stop()) {
                 throw CompactionAborted();
@@ -856,7 +875,7 @@ inline CompactionResult RunCompaction(const Compaction& c, const Version& versio
         if (!out && !kept_tombstones.empty()) {
             out.emplace(dir, new_file_number(), output_options);  // tombstones only
         }
-        if (out) finish_output(std::nullopt);
+        if (out) finish_output(range.end);
     } catch (...) {
         out.reset();  // removes its .tmp file
         for (const auto& meta : result.outputs) {
@@ -868,4 +887,105 @@ inline CompactionResult RunCompaction(const Compaction& c, const Version& versio
     for (const auto& meta : result.outputs) result.bytes_written += meta.file_size;
     result.entries_filtered = compactor.filtered();
     return result;
+}
+
+// Where to split `c` into up to `max_subcompactions` key ranges of about
+// equal input size: at the smallest user keys of input tables, walking them
+// in key order. Empty (run it whole) when max_subcompactions <= 1, when the
+// inputs are smaller than two output files, or when the output goes to
+// level 0 (an L0 output is one table, never cut).
+inline std::vector<std::string> SubcompactionBoundaries(const Compaction& c, size_t max_subcompactions,
+                                                        uint64_t target_file_size) {
+    if (max_subcompactions <= 1 || c.output_level == 0) return {};
+    std::vector<const FileMeta*> files;
+    uint64_t total = 0;
+    for (const auto& which : c.inputs) {
+        for (const FileRef& f : which) {
+            files.push_back(f.get());
+            total += f->info.file_size;
+        }
+    }
+    const uint64_t by_size = target_file_size == 0 ? 1 : total / target_file_size;
+    const size_t n = static_cast<size_t>(std::min<uint64_t>(max_subcompactions, by_size));
+    if (n <= 1) return {};
+    std::sort(files.begin(), files.end(), [](const FileMeta* a, const FileMeta* b) {
+        return a->smallest_user_key() < b->smallest_user_key();
+    });
+    const std::string_view first = files.front()->smallest_user_key();
+    std::vector<std::string> out;
+    uint64_t seen = 0;
+    for (const FileMeta* f : files) {
+        // Split before f once the files before it hold the next share.
+        if (seen * n >= total * (out.size() + 1) && f->smallest_user_key() > first &&
+            (out.empty() || f->smallest_user_key() > out.back())) {
+            out.emplace_back(f->smallest_user_key());
+            if (out.size() + 1 == n) break;
+        }
+        seen += f->info.file_size;
+    }
+    return out;
+}
+
+// RunCompaction split at `boundaries` into subcompactions that run on
+// threads of their own (the first on the calling thread). The ranges cover
+// disjoint user keys, so they are independent: each drops versions,
+// resolves merges and filters on its own, and its outputs fall between the
+// others'. The outputs come back in key order, as one result. If any
+// subcompaction fails, every output of all of them is removed and the first
+// error is rethrown. hooks.compaction_filter and the merge operator are
+// called from several threads at once.
+inline CompactionResult RunSubcompactions(const Compaction& c, const Version& version,
+                                          const std::vector<SequenceNumber>& snapshots,
+                                          const std::filesystem::path& dir, const sstable::Options& table_options,
+                                          uint64_t target_file_size,
+                                          const std::function<uint64_t()>& new_file_number,
+                                          const std::function<bool()>& should_stop, const CompactionHooks& hooks,
+                                          const std::vector<std::string>& boundaries) {
+    if (boundaries.empty()) {
+        return RunCompaction(c, version, snapshots, dir, table_options, target_file_size, new_file_number,
+                             should_stop, hooks);
+    }
+    const size_t n = boundaries.size() + 1;
+    std::vector<CompactionResult> results(n);
+    std::vector<std::exception_ptr> errors(n);
+    auto run = [&](size_t i) {
+        SubcompactionRange range;
+        if (i > 0) range.begin = boundaries[i - 1];
+        if (i + 1 < n) range.end = boundaries[i];
+        try {
+            results[i] = RunCompaction(c, version, snapshots, dir, table_options, target_file_size, new_file_number,
+                                       should_stop, hooks, range);
+        } catch (...) {
+            errors[i] = std::current_exception();
+        }
+    };
+    std::vector<std::thread> threads;
+    threads.reserve(n - 1);
+    try {
+        for (size_t i = 1; i < n; ++i) threads.emplace_back(run, i);
+    } catch (...) {
+        // Couldn't start a thread: run the rest here.
+        for (size_t i = threads.size() + 1; i < n; ++i) run(i);
+    }
+    run(0);
+    for (auto& t : threads) t.join();
+
+    CompactionResult total;
+    std::exception_ptr first_error;
+    for (size_t i = 0; i < n; ++i) {
+        if (errors[i] && !first_error) first_error = errors[i];
+        total.outputs.insert(total.outputs.end(), results[i].outputs.begin(), results[i].outputs.end());
+        total.entries_read += results[i].entries_read;
+        total.entries_dropped += results[i].entries_dropped;
+        total.bytes_written += results[i].bytes_written;
+        total.entries_filtered += results[i].entries_filtered;
+    }
+    if (first_error) {
+        for (const auto& meta : total.outputs) {
+            std::error_code ec;
+            std::filesystem::remove(meta.path, ec);
+        }
+        std::rethrow_exception(first_error);
+    }
+    return total;
 }
