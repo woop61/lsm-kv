@@ -50,6 +50,33 @@ enum class CompactionStyle {
     // cost of more runs to read and up to max_size_amplification_percent of
     // extra space. See UniversalCompactionOptions.
     kUniversal,
+    // FIFO: tables stay in level 0 and are never merged; once they add up to
+    // more than FifoCompactionOptions::max_table_files_size, or are older
+    // than its ttl_seconds, the oldest are deleted. For data that is only
+    // useful while it is recent (logs, metrics, caches): writes cost one
+    // flush, and the oldest data disappears without any rewriting. Reads
+    // check every table that may hold the key, so keep the table count
+    // modest (large write buffers) and use bloom filters.
+    kFifo,
+};
+
+// Settings for CompactionStyle::kFifo.
+//
+// Age order: level-0 tables newest first by sequence number. Tables left in
+// deeper levels (a column family switched from another style) count as
+// older than every L0 table, the deepest level oldest, and are dropped
+// first.
+struct FifoCompactionOptions {
+    // Delete the oldest tables while the column family's tables add up to
+    // more than this. Must be > 0.
+    uint64_t max_table_files_size = 1ull << 30;
+    // Also delete tables created more than this many seconds ago (0: no age
+    // limit). A table's creation time is recorded in the manifest when it is
+    // written (Options::now_seconds); tables written before that was
+    // recorded, or rebuilt by DB::Repair, have none and only the size limit
+    // applies to them. Checked after flushes, on CompactRange, and every
+    // Options::periodic_work_interval while the DB is idle.
+    uint64_t ttl_seconds = 0;
 };
 
 // Settings for CompactionStyle::kUniversal. The sorted runs are taken

@@ -157,6 +157,7 @@ if(KVSTORE_BUILD_TESTS)
             tests/test_runtime_options.cpp
             tests/test_column_families.cpp
             tests/test_universal_compaction.cpp
+            tests/test_fifo_compaction.cpp
             tests/test_read_only_secondary.cpp
             tests/test_transaction_db.cpp
             tests/test_subcompactions.cpp

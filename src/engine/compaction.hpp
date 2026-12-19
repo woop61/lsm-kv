@@ -42,6 +42,8 @@ struct CompactionOptions {
     uint64_t target_file_size = 2 * 1024 * 1024;
     // CompactionStyle::kUniversal only (see column_family.hpp).
     UniversalCompactionOptions universal{};
+    // CompactionStyle::kFifo only (see column_family.hpp).
+    FifoCompactionOptions fifo{};
 };
 
 inline uint64_t MaxBytesForLevel(const CompactionOptions& options, int level) {
@@ -66,12 +68,15 @@ struct Compaction {
     int output_level = 1;
     uint32_t column_family = 0;
     bool universal = false;
+    // A FIFO deletion (see PickFifoCompaction): the tables in inputs[0] are
+    // deleted, nothing is written. level == output_level == 0.
+    bool deletion = false;
     std::array<std::vector<FileRef>, 2> inputs;  // [0] = level, [1] = output level
 
     // A single table that overlaps nothing in the next level can simply be
     // re-labelled with the next level: no data needs to be rewritten.
     [[nodiscard]] bool IsTrivialMove() const {
-        return !universal && output_level != level && inputs[0].size() == 1 && inputs[1].empty();
+        return !universal && !deletion && output_level != level && inputs[0].size() == 1 && inputs[1].empty();
     }
 
     [[nodiscard]] uint64_t InputBytes() const {
@@ -384,6 +389,69 @@ inline std::optional<Compaction> UniversalFullCompaction(const Version& version)
     if (runs.empty()) return std::nullopt;
     if (runs.size() == 1 && runs[0].level == kNumLevels - 1) return std::nullopt;
     return SetupUniversalCompaction(runs, 0, runs.size());
+}
+
+// What the level-0 write triggers (Options::level0_slowdown_writes_trigger,
+// level0_stop_writes_trigger) count for a column family: L0 tables in
+// leveled style; sorted runs in universal style (every L0 table and every
+// non-empty level is one more table a read checks, and only a compaction
+// lowers the count, which can be above the L0 count when deeper levels
+// hold runs). Zero when no compaction will ever lower it: automatic
+// compactions off, or FIFO style (whose deletions follow size and age, not
+// table counts).
+inline size_t WriteStallCount(const Version& version, const CompactionOptions& options, bool auto_compactions) {
+    if (!auto_compactions) return 0;
+    switch (options.style) {
+        case CompactionStyle::kLevel:
+            return version.NumFiles(0);
+        case CompactionStyle::kUniversal:
+            return SortedRuns(version).size();
+        case CompactionStyle::kFifo:
+            return 0;
+    }
+    return 0;
+}
+
+// Every table of a version, oldest first (see FifoCompactionOptions):
+// deeper levels before shallower ones, and within a level by the newest
+// sequence number a table holds.
+inline std::vector<FileRef> TablesOldestFirst(const Version& version) {
+    std::vector<FileRef> out;
+    for (int level = kNumLevels - 1; level >= 0; --level) {
+        std::vector<FileRef> files = version.levels[static_cast<size_t>(level)];
+        std::stable_sort(files.begin(), files.end(), [](const FileRef& a, const FileRef& b) {
+            return a->info.max_sequence < b->info.max_sequence;
+        });
+        out.insert(out.end(), files.begin(), files.end());
+    }
+    return out;
+}
+
+// FIFO-style pick: delete the tables past their TTL, then the oldest ones
+// until the rest fit in max_table_files_size. `now` is in Unix seconds.
+// One FIFO deletion runs at a time per column family (nullopt while `busy`
+// is not empty), and nullopt if nothing has to go.
+inline std::optional<Compaction> PickFifoCompaction(const Version& version, const CompactionOptions& options,
+                                                    uint64_t now, const CompactionsInProgress* busy = nullptr) {
+    if (busy != nullptr && !busy->empty()) return std::nullopt;
+    const FifoCompactionOptions& f = options.fifo;
+    const std::vector<FileRef> tables = TablesOldestFirst(version);
+    uint64_t total = 0;
+    for (const FileRef& t : tables) total += t->info.file_size;
+    Compaction c;
+    c.deletion = true;
+    c.level = 0;
+    c.output_level = 0;
+    for (const FileRef& t : tables) {
+        const bool expired = f.ttl_seconds > 0 && t->info.creation_time > 0 &&
+                             t->info.creation_time <= now && now - t->info.creation_time >= f.ttl_seconds;
+        const bool too_big = total > f.max_table_files_size;
+        if (!expired && !too_big) continue;
+        c.inputs[0].push_back(t);
+        total -= t->info.file_size;
+    }
+    if (c.inputs[0].empty()) return std::nullopt;
+    return c;
 }
 
 // Decides, for each entry of a merged compaction input, whether any reader

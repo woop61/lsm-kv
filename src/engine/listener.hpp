@@ -32,6 +32,7 @@ struct CompactionJobInfo {
     int level = 0;
     int output_level = 0;
     bool trivial_move = false;   // a table relabelled to the next level, no I/O
+    bool deletion = false;       // FIFO: input_tables deleted, nothing written
     bool manual = false;         // CompactRange / CompactLevel
     std::vector<uint64_t> input_tables;
     std::vector<uint64_t> output_tables;

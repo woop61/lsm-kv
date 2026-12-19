@@ -79,10 +79,16 @@ struct TableFileInfo {
     // Range tombstones in the table. Readers only open tables with some to
     // collect them (iterators), so the manifest remembers the count.
     uint64_t num_range_deletions = 0;
+    // When the table's data was first written to a table, in Unix seconds
+    // (0: unknown). Compaction outputs keep the oldest time of their inputs.
+    // Used by FIFO compaction's TTL.
+    uint64_t creation_time = 0;
 
-    static TableFileInfo FromMeta(const sstable::FileMetaData& meta, int level = 0, uint32_t column_family = 0) {
-        return TableFileInfo{meta.number, meta.file_size, meta.num_entries, meta.max_sequence, meta.smallest,
-                             meta.largest, level,         column_family,    meta.num_range_deletions};
+    static TableFileInfo FromMeta(const sstable::FileMetaData& meta, int level = 0, uint32_t column_family = 0,
+                                  uint64_t creation_time = 0) {
+        return TableFileInfo{meta.number, meta.file_size, meta.num_entries, meta.max_sequence,
+                             meta.smallest, meta.largest, level, column_family, meta.num_range_deletions,
+                             creation_time};
     }
 
     bool operator==(const TableFileInfo&) const = default;
@@ -103,6 +109,8 @@ public:
         kColumnFamilyDrop = 10,
         kColumnFamilyLogNumber = 11,
         kMaxColumnFamily = 12,
+        // Follows the new-file record it belongs to: file number, Unix seconds.
+        kFileCreationTime = 13,
     };
 
     // Levels a table may live in. Kept here because the manifest validates it.
@@ -183,6 +191,11 @@ public:
             coding::PutLengthPrefixed(out, sstable::EncodeInternalKey(f.smallest));
             coding::PutLengthPrefixed(out, sstable::EncodeInternalKey(f.largest));
             if (f.num_range_deletions > 0 || f.column_family != 0) coding::PutVarint64(out, f.num_range_deletions);
+            if (f.creation_time != 0) {
+                coding::PutVarint32(out, kFileCreationTime);
+                coding::PutVarint64(out, f.number);
+                coding::PutVarint64(out, f.creation_time);
+            }
         }
         for (uint32_t id : dropped_column_families) {
             coding::PutVarint32(out, kColumnFamilyDrop);
@@ -286,6 +299,15 @@ public:
                     auto id = coding::GetVarint32(input);
                     if (!id) fail("max column family");
                     edit.max_column_family = *id;
+                    break;
+                }
+                case kFileCreationTime: {
+                    const uint64_t number = varint("creation time file number");
+                    const uint64_t time = varint("creation time");
+                    if (edit.new_files.empty() || edit.new_files.back().number != number || time == 0) {
+                        fail("creation time");
+                    }
+                    edit.new_files.back().creation_time = time;
                     break;
                 }
                 default:

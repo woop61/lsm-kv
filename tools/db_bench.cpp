@@ -5,8 +5,14 @@
 //            [--cache_size=8388608] [--write_buffer_size=4194304] [--threads=1] [--sync=false]
 //            [--db=DIR] [--use_existing_db=false] [--batch_size=32] [--prefix_len=0]
 //            [--prefix_bloom=true] [--compaction_rate=0] [--max_background_compactions=2]
-//            [--compaction_style=level|universal] [--level0_file_num_compaction_trigger=4]
+//            [--compaction_style=level|universal|fifo] [--level0_file_num_compaction_trigger=4]
+//            [--level0_slowdown_writes_trigger=N] [--level0_stop_writes_trigger=N]
+//            [--fifo_max_table_files_size=1073741824] [--fifo_ttl=0]
 //            [--column_families=1] [--max_subcompactions=1]
+//
+// The write triggers default to 8 / 12, and for universal style to the
+// compaction trigger + 12 / + 20 (universal families stall on sorted runs
+// and may rest at `trigger` of them).
 //
 // --column_families=N spreads the keys over N column families (key k lives
 // in family k % N) for the fill, overwrite and random-read benchmarks; the
@@ -79,6 +85,10 @@ struct Config {
     int max_background_compactions = 2;
     CompactionStyle compaction_style = CompactionStyle::kLevel;
     int level0_trigger = 4;
+    int slowdown_trigger = 8;
+    int stop_trigger = 12;
+    uint64_t fifo_max_size = 1ull << 30;
+    uint64_t fifo_ttl = 0;
     int column_families = 1;
     int max_subcompactions = 1;
 };
@@ -191,6 +201,10 @@ private:
         o.max_subcompactions = c_.max_subcompactions;
         o.compaction.style = c_.compaction_style;
         o.compaction.level0_file_num_compaction_trigger = c_.level0_trigger;
+        o.compaction.fifo.max_table_files_size = c_.fifo_max_size;
+        o.compaction.fifo.ttl_seconds = c_.fifo_ttl;
+        o.level0_slowdown_writes_trigger = c_.slowdown_trigger;
+        o.level0_stop_writes_trigger = c_.stop_trigger;
         o.create_missing_column_families = true;
         if (c_.prefix_len > 0 && c_.prefix_bloom) o.prefix_extractor = sstable::NewFixedPrefixExtractor(c_.prefix_len);
         if (c_.compaction_rate > 0) {
@@ -561,7 +575,9 @@ int main(int argc, char** argv) {
                     "         [--write_buffer_size=4194304] [--threads=1] [--sync=false]\n"
                     "         [--db=DIR] [--use_existing_db=false] [--batch_size=32] [--prefix_len=0]\n"
                     "         [--prefix_bloom=true] [--compaction_rate=0] [--max_background_compactions=2]\n"
-                    "         [--compaction_style=level|universal] [--level0_file_num_compaction_trigger=4]\n"
+                    "         [--compaction_style=level|universal|fifo] [--level0_file_num_compaction_trigger=4]\n"
+                    "         [--level0_slowdown_writes_trigger=N] [--level0_stop_writes_trigger=N]\n"
+                    "         [--fifo_max_table_files_size=1073741824] [--fifo_ttl=0]\n"
                     "         [--column_families=1] [--max_subcompactions=1]\n"
                     "Other benchmark names: multireadrandom, prefixscan, prefixmiss, mergerandom,\n"
                     "readwhilecompacting, compact, ingest, txnrandom (see the top of tools/db_bench.cpp).\n");
@@ -590,10 +606,19 @@ int main(int argc, char** argv) {
         const std::string style = flags.Str("compaction_style", "level");
         if (style == "universal") {
             c.compaction_style = CompactionStyle::kUniversal;
+        } else if (style == "fifo") {
+            c.compaction_style = CompactionStyle::kFifo;
         } else if (style != "level") {
             throw std::invalid_argument("unknown --compaction_style " + style);
         }
         c.level0_trigger = static_cast<int>(flags.Int("level0_file_num_compaction_trigger", 4));
+        const bool universal = c.compaction_style == CompactionStyle::kUniversal;
+        c.slowdown_trigger = static_cast<int>(
+                flags.Int("level0_slowdown_writes_trigger", universal ? c.level0_trigger + 12 : 8));
+        c.stop_trigger = static_cast<int>(
+                flags.Int("level0_stop_writes_trigger", universal ? c.level0_trigger + 20 : 12));
+        c.fifo_max_size = static_cast<uint64_t>(flags.Int("fifo_max_table_files_size", 1ll << 30));
+        c.fifo_ttl = static_cast<uint64_t>(flags.Int("fifo_ttl", 0));
         c.column_families = static_cast<int>(flags.Int("column_families", 1));
         c.max_subcompactions = static_cast<int>(flags.Int("max_subcompactions", 1));
         if (c.column_families < 1) throw std::invalid_argument("--column_families must be >= 1");

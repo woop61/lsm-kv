@@ -130,6 +130,23 @@ void ValidateColumnFamily(const MutableColumnFamilyOptions& m) {
     Require(u.min_merge_width >= 2 && u.max_merge_width >= u.min_merge_width,
             "universal merge widths must satisfy 2 <= min_merge_width <= max_merge_width");
     Require(u.max_size_amplification_percent >= 0, "universal max_size_amplification_percent must be >= 0");
+    Require(m.compaction.fifo.max_table_files_size > 0, "fifo max_table_files_size must be > 0");
+}
+
+const char* StyleName(CompactionStyle style) {
+    switch (style) {
+        case CompactionStyle::kLevel:
+            return "level";
+        case CompactionStyle::kUniversal:
+            return "universal";
+        case CompactionStyle::kFifo:
+            return "fifo";
+    }
+    return "?";
+}
+
+size_t StallCount(const Version& version, const MutableColumnFamilyOptions& cm) {
+    return WriteStallCount(version, cm.compaction, !cm.disable_auto_compactions);
 }
 
 MutableColumnFamilyOptions ColumnFamilyPart(const MutableOptions& m) {
@@ -187,7 +204,7 @@ void DB::SetColumnFamilyOptions(ColumnFamilyHandle* column_family, const Mutable
     }
     Logf(log(), "SetColumnFamilyOptions(%s): write_buffer_size=%zu disable_auto_compactions=%d style=%s",
          cfd->name.c_str(), options.write_buffer_size, options.disable_auto_compactions ? 1 : 0,
-         options.compaction.style == CompactionStyle::kUniversal ? "universal" : "level");
+         StyleName(options.compaction.style));
     {
         std::unique_lock lock(mutex_);  // writers stalled on the old limits re-check
     }
@@ -204,7 +221,7 @@ void DB::SetOptions(const MutableOptions& options) {
         // More compaction slots need more threads (one stays for flushes).
         if (options_.use_background_thread && !bg_threads_.empty()) {
             while (bg_threads_.size() < static_cast<size_t>(1 + options.max_background_compactions)) {
-                bg_threads_.emplace_back([this] { BackgroundLoop(); });
+                bg_threads_.emplace_back([this] { BackgroundLoop(/*periodic=*/false); });
             }
         }
     }
@@ -599,6 +616,15 @@ DB::CfdRef DB::AddColumnFamilyLocked(uint32_t id, const std::string& name, const
         all_cfs_.push_back(cfd);
         if (id == kDefaultColumnFamilyId) default_cf_ = cfd.get();
     }
+    const MutableOptions mo = Mutable();
+    if (options.compaction.style == CompactionStyle::kUniversal &&
+        mo.level0_slowdown_writes_trigger <= options.compaction.level0_file_num_compaction_trigger) {
+        // Universal families may rest at `trigger` sorted runs, and the
+        // write triggers count runs: every write would be slowed down.
+        Logf(log(), "Warning: column family '%s' is universal with level0_file_num_compaction_trigger=%d but "
+                    "level0_slowdown_writes_trigger=%d; set the write triggers above the compaction trigger",
+             name.c_str(), options.compaction.level0_file_num_compaction_trigger, mo.level0_slowdown_writes_trigger);
+    }
     return cfd;
 }
 
@@ -778,7 +804,7 @@ void DB::Recover() {
         for (auto& [cf, mem] : mems) {
             const ColumnFamilyData& cfd = *cfs_.at(cf);
             if (auto meta = sstable::FlushMemTable(mem, dir_, next_file_number_++, cfd.table_options)) {
-                const TableFileInfo info = TableFileInfo::FromMeta(*meta, 0, cf);
+                const TableFileInfo info = TableFileInfo::FromMeta(*meta, 0, cf, NowSeconds());
                 tables[cf].push_back(OpenTable(info));
                 VersionEdit add;
                 add.AddFile(info);
@@ -1140,7 +1166,7 @@ bool DB::FlushOldestMemTableLocked(ColumnFamilyData& cfd) {
         meta = sstable::FlushMemTable(*imm.mem, dir_, number, cfd.table_options);
         FaultPoint("flush:after_table_written");
         if (meta) {
-            table = OpenTable(TableFileInfo::FromMeta(*meta, 0, cfd.id));
+            table = OpenTable(TableFileInfo::FromMeta(*meta, 0, cfd.id, NowSeconds()));
             if (options_.paranoid_checks) {
                 table->table()->VerifyChecksums();
             }
@@ -1297,7 +1323,7 @@ void DB::MakeRoomForWrite() {
             buffer_budget += cm.write_buffer_size;
         }
         size_t num_imm = 0;          // waiting memtables, all column families
-        size_t num_l0 = 0;           // most L0 tables of a column family with L0 limits
+        size_t num_l0 = 0;           // highest StallCount of any column family
         bool full_has_too_many_imm = false;
         uint64_t wal_bytes = wal_ ? wal_->size() : 0;
         std::vector<ColumnFamilyData*> holding_oldest_wal;
@@ -1305,9 +1331,7 @@ void DB::MakeRoomForWrite() {
             std::shared_lock lock(mutex_);
             for (const auto& [cfd, cm] : cfs) {
                 num_imm += cfd->imm.size();
-                // Without automatic compactions nothing would ever shrink
-                // L0, so the L0 triggers don't apply.
-                if (!cm.disable_auto_compactions) num_l0 = std::max(num_l0, cfd->current->NumFiles(0));
+                num_l0 = std::max(num_l0, StallCount(*cfd->current, cm));
                 if (cfd->imm.size() >= mo.max_immutable_memtables &&
                     std::find(full.begin(), full.end(), cfd) != full.end()) {
                     full_has_too_many_imm = true;
@@ -1380,7 +1404,7 @@ void DB::MakeRoomForWrite() {
 
         // Stop: wait for the background threads to flush or compact.
         if (!retried) {
-            Logf(log(), "Stalling writes: %s (%zu memtables waiting, %zu L0 tables)",
+            Logf(log(), "Stalling writes: %s (%zu memtables waiting, %zu L0 tables or sorted runs)",
                  too_many_imm ? "too many memtables waiting to flush" : "too many L0 tables", num_imm, num_l0);
         }
         // Progress: fewer memtables waiting, or the fullest L0 shrank.
@@ -1389,7 +1413,7 @@ void DB::MakeRoomForWrite() {
             size_t l0 = 0;
             for (const auto& [cfd, cm] : cfs) {
                 imm += cfd->imm.size();
-                if (!cm.disable_auto_compactions) l0 = std::max(l0, cfd->current->NumFiles(0));
+                l0 = std::max(l0, StallCount(*cfd->current, cm));
             }
             return std::pair{imm, l0};
         };
@@ -1616,7 +1640,7 @@ void DB::StartBackgroundThread() {
     // One thread more than compactions may run: it is always free to flush.
     const int threads = 1 + options_.max_background_compactions;
     for (int i = 0; i < threads; ++i) {
-        bg_threads_.emplace_back([this] { BackgroundLoop(); });
+        bg_threads_.emplace_back([this, i] { BackgroundLoop(/*periodic=*/i == 0); });
     }
     ScheduleBackgroundWork();  // compactions recovery may have made necessary
 }
@@ -1653,17 +1677,32 @@ void DB::WaitForBackgroundWork() {
     }
 }
 
+uint64_t DB::NowSeconds() const {
+    if (options_.now_seconds) return options_.now_seconds();
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(
+                                         std::chrono::system_clock::now().time_since_epoch())
+                                         .count());
+}
+
 bool DB::ShuttingDown() const {
     std::shared_lock lock(mutex_);
     return shutting_down_;
 }
 
-void DB::BackgroundLoop() {
+void DB::BackgroundLoop(bool periodic) {
+    const auto interval = options_.periodic_work_interval;
     for (;;) {
         uint64_t epoch = 0;
         {
             std::unique_lock lock(mutex_);
-            state_changed_.wait(lock, [&] { return bg_work_requested_ || shutting_down_; });
+            auto ready = [&] { return bg_work_requested_ || shutting_down_; };
+            if (periodic && interval.count() > 0) {
+                // One thread also wakes on a timer: FIFO TTLs expire with no
+                // write to notice them.
+                if (!state_changed_.wait_for(lock, interval, ready)) bg_work_requested_ = true;
+            } else {
+                state_changed_.wait(lock, ready);
+            }
             if (shutting_down_) {
                 return;
             }
@@ -1785,6 +1824,10 @@ std::optional<std::pair<ColumnFamilyData*, Compaction>> DB::PickCompactionLocked
         if (cm.compaction.style == CompactionStyle::kUniversal) {
             score = static_cast<double>(SortedRuns(*version).size()) /
                     static_cast<double>(std::max(2, cm.compaction.level0_file_num_compaction_trigger));
+        } else if (cm.compaction.style == CompactionStyle::kFifo) {
+            uint64_t bytes = 0;
+            for (int level = 0; level < kNumLevels; ++level) bytes += version->LevelBytes(level);
+            score = static_cast<double>(bytes) / static_cast<double>(cm.compaction.fifo.max_table_files_size);
         } else {
             for (int level = 0; level < kNumLevels - 1; ++level) {
                 score = std::max(score, LevelScore(*version, cm.compaction, level, &cfd->compactions));
@@ -1803,6 +1846,8 @@ std::optional<std::pair<ColumnFamilyData*, Compaction>> DB::PickCompactionLocked
         std::optional<Compaction> c;
         if (cm->compaction.style == CompactionStyle::kUniversal) {
             c = PickUniversalCompaction(*version, cm->compaction, &cfd->compactions);
+        } else if (cm->compaction.style == CompactionStyle::kFifo) {
+            c = PickFifoCompaction(*version, cm->compaction, NowSeconds(), &cfd->compactions);
         } else {
             c = PickCompaction(*version, cm->compaction, cfd->compact_pointers, &cfd->compactions);
         }
@@ -2175,7 +2220,10 @@ void DB::RunCompactionLocked(std::unique_lock<std::mutex>& work, ColumnFamilyDat
         }
     } release{*this, cfd, work, c};
 
-    if (c.IsTrivialMove()) {
+    if (c.deletion) {
+        // FIFO: the tables just leave the version.
+        for (const FileRef& f : c.inputs[0]) edit.DeleteFile(f->info.number);
+    } else if (c.IsTrivialMove()) {
         TableFileInfo moved = c.inputs[0][0]->info;
         edit.DeleteFile(moved.number);
         moved.level = c.output_level;
@@ -2206,8 +2254,19 @@ void DB::RunCompactionLocked(std::unique_lock<std::mutex>& work, ColumnFamilyDat
             for (const auto& which : c.inputs) {
                 for (const FileRef& f : which) edit.DeleteFile(f->info.number);
             }
+            // Outputs hold data as old as the oldest input (for FIFO's TTL
+            // after a change of style).
+            uint64_t creation_time = 0;
+            for (const auto& which : c.inputs) {
+                for (const FileRef& f : which) {
+                    if (f->info.creation_time != 0 && (creation_time == 0 || f->info.creation_time < creation_time)) {
+                        creation_time = f->info.creation_time;
+                    }
+                }
+            }
+            if (creation_time == 0) creation_time = NowSeconds();
             for (const auto& meta : result.outputs) {
-                added.push_back(OpenTable(TableFileInfo::FromMeta(meta, c.output_level, cfd.id)));
+                added.push_back(OpenTable(TableFileInfo::FromMeta(meta, c.output_level, cfd.id, creation_time)));
                 if (options_.paranoid_checks) {
                     added.back()->table()->VerifyChecksums();
                 }
@@ -2234,7 +2293,10 @@ void DB::RunCompactionLocked(std::unique_lock<std::mutex>& work, ColumnFamilyDat
     {
         std::unique_lock lock(mutex_);
         cfd.current = cfd.current->Apply(edit.deleted_files, added);
-        if (c.IsTrivialMove()) {
+        if (c.deletion) {
+            ++stats_.fifo_deletions;
+            stats_.tables_deleted += c.inputs[0].size();
+        } else if (c.IsTrivialMove()) {
             ++stats_.trivial_moves;
         } else {
             ++stats_.compactions;
@@ -2246,7 +2308,10 @@ void DB::RunCompactionLocked(std::unique_lock<std::mutex>& work, ColumnFamilyDat
     }
     state_changed_.notify_all();  // writers stalled on L0 may continue
 
-    if (c.IsTrivialMove()) {
+    if (c.deletion) {
+        Logf(log(), "[%s] FIFO: deleted %zu tables (%llu bytes), the oldest past the size or age limit",
+             cfd.name.c_str(), c.inputs[0].size(), static_cast<unsigned long long>(c.InputBytes()));
+    } else if (c.IsTrivialMove()) {
         Logf(log(), "[%s] Moved table #%llu (%llu bytes) from L%d to L%d", cfd.name.c_str(),
              static_cast<unsigned long long>(c.inputs[0][0]->info.number),
              static_cast<unsigned long long>(c.inputs[0][0]->info.file_size), c.level, c.output_level);
@@ -2278,15 +2343,16 @@ void DB::RunCompactionLocked(std::unique_lock<std::mutex>& work, ColumnFamilyDat
         job.level = c.level;
         job.output_level = c.output_level;
         job.trivial_move = c.IsTrivialMove();
+        job.deletion = c.deletion;
         job.manual = manual;
         for (const auto& which : c.inputs) {
             for (const FileRef& f : which) job.input_tables.push_back(f->info.number);
         }
         for (const FileRef& f : added) job.output_tables.push_back(f->info.number);
-        job.bytes_read = c.IsTrivialMove() ? 0 : c.InputBytes();
+        job.bytes_read = c.IsTrivialMove() || c.deletion ? 0 : c.InputBytes();
         job.bytes_written = result.bytes_written;
         job.entries_dropped = result.entries_dropped;
-        job.subcompactions = c.IsTrivialMove() ? 0 : subcompactions.size() + 1;
+        job.subcompactions = c.IsTrivialMove() || c.deletion ? 0 : subcompactions.size() + 1;
         job.duration =
                 std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start);
         work.unlock();  // listeners run without the manifest lock
@@ -2356,6 +2422,11 @@ IngestInfo DB::IngestExternalFiles(ColumnFamilyHandle* column_family, const std:
     ColumnFamilyData& cfd = *Cfd(column_family);
     IngestInfo info;
     if (files.empty()) return info;
+    CompactionStyle ingest_style = CompactionStyle::kLevel;
+    {
+        std::lock_guard lock(mutable_mutex_);
+        ingest_style = cfd.mutable_options.compaction.style;
+    }
 
     // 1. Check every input before touching the database.
     struct Input {
@@ -2449,8 +2520,11 @@ IngestInfo DB::IngestExternalFiles(ColumnFamilyHandle* column_family, const std:
         VersionEdit edit;
         std::vector<FileRef> added;
         for (size_t i = 0; i < inputs.size(); ++i) {
-            const int level = PickIngestLevel(*cfd.current, inputs[i].smallest, inputs[i].largest);
-            added.push_back(OpenTable(TableFileInfo::FromMeta(written[i], level, cfd.id)));
+            // FIFO keeps every table in L0, where the age order holds.
+            const int level = ingest_style == CompactionStyle::kFifo
+                                      ? 0
+                                      : PickIngestLevel(*cfd.current, inputs[i].smallest, inputs[i].largest);
+            added.push_back(OpenTable(TableFileInfo::FromMeta(written[i], level, cfd.id, NowSeconds())));
             edit.AddFile(added.back()->info);
         }
         (void)cfd.current->Apply({}, added);  // check the level invariants before committing
@@ -2608,7 +2682,16 @@ void DB::CompactRange(ColumnFamilyHandle* column_family, std::optional<std::stri
     const uint64_t first_new_file = next_file_number_;
 
     int max_level = 0;
-    if (style == CompactionStyle::kUniversal) {
+    if (style == CompactionStyle::kFifo) {
+        // Nothing is ever merged: only drop what is past the limits now.
+        CompactionOptions co;
+        {
+            std::lock_guard lock(mutable_mutex_);
+            co = cfd.mutable_options.compaction;
+        }
+        if (std::optional<Compaction> c = PickFifoCompaction(*cfd.current, co, NowSeconds())) run(std::move(*c));
+        return;  // and no in-place rewrite either
+    } else if (style == CompactionStyle::kUniversal) {
         // Everything into one sorted run in the last level.
         if (std::optional<Compaction> c = UniversalFullCompaction(*cfd.current)) run(std::move(*c));
         max_level = kNumLevels - 1;
@@ -2713,6 +2796,11 @@ std::optional<std::string> DB::GetProperty(ColumnFamilyHandle* column_family, st
     if (what == "last-sequence") {
         return std::to_string(last_sequence);
     }
+    if (what == "total-sst-size") {
+        uint64_t bytes = 0;
+        for (int level = 0; level < kNumLevels; ++level) bytes += version->LevelBytes(level);
+        return std::to_string(bytes);
+    }
     if (what == "latency") {
         std::string out;
         static constexpr const char* kNames[] = {"get", "multiget", "write", "flush", "compaction"};
@@ -2782,6 +2870,11 @@ std::optional<std::string> DB::GetProperty(ColumnFamilyHandle* column_family, st
                       static_cast<unsigned long long>(compaction.failed), FormatBytes(compaction.bytes_read).c_str(),
                       FormatBytes(compaction.bytes_written).c_str(),
                       static_cast<unsigned long long>(compaction.entries_dropped));
+        if (compaction.fifo_deletions > 0) {
+            out += Printf("FIFO: %llu deletions, %llu tables deleted\n",
+                          static_cast<unsigned long long>(compaction.fifo_deletions),
+                          static_cast<unsigned long long>(compaction.tables_deleted));
+        }
         if (options_.rate_limiter) {
             const auto rl = options_.rate_limiter->GetStats();
             out += Printf("Rate limiter: %s/s, %s charged, %llu of %llu requests waited (%.3f s)\n",
@@ -2866,8 +2959,8 @@ ColumnFamilyHandle* DB::CreateColumnFamily(const std::string& name, const Column
     edit.next_file_number = next_file_number_.load();
     LogAndApplyLocked(edit);
     const CfdRef cfd = AddColumnFamilyLocked(id, name, options);
-    Logf(log(), "Created column family '%s' (#%u)%s", name.c_str(), id,
-         options.compaction.style == CompactionStyle::kUniversal ? ", universal compaction" : "");
+    Logf(log(), "Created column family '%s' (#%u), %s compaction", name.c_str(), id,
+         StyleName(options.compaction.style));
     return &cfd->handle;
 }
 

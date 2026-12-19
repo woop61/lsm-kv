@@ -146,11 +146,21 @@ struct Options {
     // several cores. A range gets at least two output files' worth of input.
     // Output to level 0 is never split. 1 turns it off. Must be in [1, 64].
     int max_subcompactions = 1;
+    // Background threads wake at least this often to look for work that the
+    // passing of time alone creates (FIFO compaction's TTL) when nothing else
+    // wakes them. 0: only when writes, flushes or compactions do.
+    std::chrono::milliseconds periodic_work_interval{std::chrono::seconds(60)};
+    // Wall clock in Unix seconds, for table creation times (FIFO TTL).
+    // Defaults to std::chrono::system_clock; tests may substitute their own.
+    std::function<uint64_t()> now_seconds;
     // Writes stop while this many memtables are waiting to be flushed.
     size_t max_immutable_memtables = 2;
     // Each write is delayed by 1 ms once level 0 has this many tables...
     int level0_slowdown_writes_trigger = 8;
     // ...and writes stop until compaction brings it below this many.
+    // Universal-style column families count sorted runs instead of L0
+    // tables; FIFO ones and those without automatic compactions never stall
+    // on these (see WriteStallCount in compaction.hpp).
     int level0_stop_writes_trigger = 12;
 
     // Where the DB logs what it does (recovery, flushes, compactions,
@@ -302,6 +312,8 @@ struct WriteStats {
 struct CompactionStats {
     uint64_t compactions = 0;       // merge compactions (files rewritten)
     uint64_t trivial_moves = 0;     // tables moved to the next level as-is
+    uint64_t fifo_deletions = 0;    // FIFO compactions (tables deleted, nothing written)
+    uint64_t tables_deleted = 0;    // tables those deleted
     uint64_t failed = 0;            // automatic compactions that threw (retried later)
     uint64_t bytes_read = 0;
     uint64_t bytes_written = 0;
@@ -771,6 +783,7 @@ public:
     //   "kv.num-files-at-level<N>"       number of tables in level N
     //   "kv.approximate-memory-usage"    bytes in memtables + block cache
     //   "kv.last-sequence"               sequence number of the latest write
+    //   "kv.total-sst-size"              bytes of the column family's live tables
     //   "kv.read-only"                   "0", or "1: <reason>"
     //   "kv.latency"                     latency percentiles per operation
     //   "kv.column-families"             names of the column families, one per line
@@ -868,7 +881,8 @@ private:
     void StartBackgroundThread();
     void StopBackgroundThread();
     void ScheduleBackgroundWork();
-    void BackgroundLoop();
+    void BackgroundLoop(bool periodic);
+    [[nodiscard]] uint64_t NowSeconds() const;
     // One unit of background work: a flush pass or one compaction. Returns
     // false if there was nothing it could do.
     bool BackgroundWorkUnit();
