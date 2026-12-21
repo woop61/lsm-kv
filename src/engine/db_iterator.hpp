@@ -217,9 +217,11 @@ public:
                std::optional<std::string> lower_bound, std::optional<std::string> upper_bound,
                std::shared_ptr<const sstable::PrefixExtractor> prefix_extractor = nullptr,
                bool prefix_same_as_start = false, sstable::RangeTombstonesRef range_tombstones = nullptr,
-               std::shared_ptr<const MergeOperator> merge_operator = nullptr)
+               std::shared_ptr<const MergeOperator> merge_operator = nullptr,
+               const LookupState::BlobResolver* resolve_blob = nullptr)
         : range_tombstones_(std::move(range_tombstones)),
           merge_operator_(std::move(merge_operator)),
+          resolve_blob_(resolve_blob),
           iter_(std::move(iter)),
           sequence_(sequence),
           lower_(std::move(lower_bound)),
@@ -404,8 +406,16 @@ private:
         return range_tombstones_ && range_tombstones_->Covers(e.user_key, e.sequence, sequence_);
     }
 
-    // Whether key()/value() come straight from iter_ (forward, no merge).
+    // Whether key()/value() come straight from iter_ (forward, no merge,
+    // not a value kept in a blob file).
     bool OnIterEntry() const { return direction_ == kForward && !merged_; }
+
+    // The value a blob index entry stands for.
+    std::string ResolveBlob(std::string_view user_key, std::string_view index) const {
+        if (resolve_blob_ == nullptr || !*resolve_blob_) throw std::logic_error("blob index without a blob resolver");
+        return (*resolve_blob_)(user_key, index);
+    }
+    static bool IsValue(ValueType t) { return t == ValueType::kTypeValue || t == ValueType::kTypeBlobIndex; }
 
     void ClearSaved() {
         saved_key_.clear();
@@ -434,7 +444,10 @@ private:
                 operands.emplace_back(iter_->value());
                 continue;
             }
-            if (e.type == ValueType::kTypeValue && !RangeDeleted(e)) base.emplace(iter_->value());
+            if (IsValue(e.type) && !RangeDeleted(e)) {
+                base.emplace(e.type == ValueType::kTypeBlobIndex ? ResolveBlob(e.user_key, iter_->value())
+                                                                 : std::string(iter_->value()));
+            }
             iter_->Next();
             break;
         }
@@ -462,6 +475,15 @@ private:
                 MergeForward();
                 return;
             }
+            if (e.type == ValueType::kTypeBlobIndex) {
+                // Shown from saved_*, like a merge result: iter_ moves past it.
+                saved_key_.assign(e.user_key);
+                saved_value_ = ResolveBlob(e.user_key, iter_->value());
+                iter_->Next();
+                merged_ = true;
+                valid_ = true;
+                return;
+            }
             valid_ = true;
             merged_ = false;
             saved_key_.clear();
@@ -478,6 +500,7 @@ private:
     void FindPrevUserEntry() {
         bool live = false;
         bool has_base = false;
+        bool base_is_blob = false;  // saved_value_ is still a blob index
         operands_.clear();  // oldest first
         ClearSaved();
         while (iter_->Valid()) {
@@ -490,9 +513,13 @@ private:
                 if (e.type == ValueType::kTypeDeletion || RangeDeleted(e)) {
                     live = false;
                     has_base = false;
+                    base_is_blob = false;
                     operands_.clear();
                 } else if (e.type == ValueType::kTypeMerge) {
-                    if (!live) saved_value_.clear();
+                    if (!live) {
+                        saved_value_.clear();
+                        base_is_blob = false;
+                    }
                     live = true;
                     saved_key_.assign(e.user_key);
                     operands_.emplace_back(iter_->value());
@@ -502,6 +529,7 @@ private:
                     operands_.clear();
                     saved_key_.assign(e.user_key);
                     saved_value_.assign(iter_->value());
+                    base_is_blob = e.type == ValueType::kTypeBlobIndex;
                 }
             }
             iter_->Prev();
@@ -510,6 +538,7 @@ private:
             Invalidate();
             return;
         }
+        if (has_base && base_is_blob) saved_value_ = ResolveBlob(saved_key_, saved_value_);
         if (!operands_.empty()) {
             const std::string base = saved_value_;
             saved_value_ = ApplyMerge(merge_operator_.get(), saved_key_, has_base ? &base : nullptr, operands_);
@@ -521,6 +550,7 @@ private:
     std::shared_ptr<const Version> version_;  // declared first: destroyed after iter_
     const sstable::RangeTombstonesRef range_tombstones_;  // of every source, merged
     const std::shared_ptr<const MergeOperator> merge_operator_;
+    const LookupState::BlobResolver* resolve_blob_;  // owned by the DB
     std::unique_ptr<sstable::InternalIterator> iter_;
     const SequenceNumber sequence_;
     const std::optional<std::string> lower_;  // the user's bounds
@@ -548,7 +578,8 @@ inline std::unique_ptr<DBIterator> NewDBIterator(const std::vector<std::shared_p
                                                  bool fill_cache = true,
                                                  std::shared_ptr<const sstable::PrefixExtractor> prefix_extractor = nullptr,
                                                  bool prefix_same_as_start = false,
-                                                 std::shared_ptr<const MergeOperator> merge_operator = nullptr) {
+                                                 std::shared_ptr<const MergeOperator> merge_operator = nullptr,
+                                                 const LookupState::BlobResolver* resolve_blob = nullptr) {
     std::vector<std::unique_ptr<sstable::InternalIterator>> children;
     std::vector<sstable::RangeTombstone> tombstones;
     auto collect = [&](const std::vector<sstable::RangeTombstone>& from) {
@@ -595,7 +626,7 @@ inline std::unique_ptr<DBIterator> NewDBIterator(const std::vector<std::shared_p
                                            tombstones.empty() ? nullptr
                                                               : std::make_shared<const sstable::FragmentedRangeTombstones>(
                                                                         tombstones),
-                                           std::move(merge_operator));
+                                           std::move(merge_operator), resolve_blob);
     it->PinVersion(version);
     return it;
 }

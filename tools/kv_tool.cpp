@@ -76,6 +76,8 @@ const char* TypeName(ValueType type) {
             return "MERGE";
         case ValueType::kTypeRangeDeletion:
             return "RANGE_DEL";
+        case ValueType::kTypeBlobIndex:
+            return "BLOB_INDEX";
     }
     return "?";
 }

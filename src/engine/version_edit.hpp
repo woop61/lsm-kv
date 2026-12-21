@@ -83,12 +83,15 @@ struct TableFileInfo {
     // (0: unknown). Compaction outputs keep the oldest time of their inputs.
     // Used by FIFO compaction's TTL.
     uint64_t creation_time = 0;
+    // Blob files the table has blob indexes into, ascending (see
+    // engine/blob.hpp).
+    std::vector<uint64_t> blob_files;
 
     static TableFileInfo FromMeta(const sstable::FileMetaData& meta, int level = 0, uint32_t column_family = 0,
                                   uint64_t creation_time = 0) {
         return TableFileInfo{meta.number, meta.file_size, meta.num_entries, meta.max_sequence,
                              meta.smallest, meta.largest, level, column_family, meta.num_range_deletions,
-                             creation_time};
+                             creation_time, {}};
     }
 
     bool operator==(const TableFileInfo&) const = default;
@@ -111,6 +114,9 @@ public:
         kMaxColumnFamily = 12,
         // Follows the new-file record it belongs to: file number, Unix seconds.
         kFileCreationTime = 13,
+        // Follows the new-file record it belongs to: file number, count,
+        // then that many blob file numbers.
+        kFileBlobReferences = 14,
     };
 
     // Levels a table may live in. Kept here because the manifest validates it.
@@ -195,6 +201,12 @@ public:
                 coding::PutVarint32(out, kFileCreationTime);
                 coding::PutVarint64(out, f.number);
                 coding::PutVarint64(out, f.creation_time);
+            }
+            if (!f.blob_files.empty()) {
+                coding::PutVarint32(out, kFileBlobReferences);
+                coding::PutVarint64(out, f.number);
+                coding::PutVarint64(out, f.blob_files.size());
+                for (uint64_t b : f.blob_files) coding::PutVarint64(out, b);
             }
         }
         for (uint32_t id : dropped_column_families) {
@@ -308,6 +320,21 @@ public:
                         fail("creation time");
                     }
                     edit.new_files.back().creation_time = time;
+                    break;
+                }
+                case kFileBlobReferences: {
+                    const uint64_t number = varint("blob references file number");
+                    const uint64_t count = varint("blob reference count");
+                    if (edit.new_files.empty() || edit.new_files.back().number != number || count == 0 ||
+                        count > input.size()) {
+                        fail("blob references");
+                    }
+                    std::vector<uint64_t>& refs = edit.new_files.back().blob_files;
+                    for (uint64_t i = 0; i < count; ++i) {
+                        const uint64_t b = varint("blob file number");
+                        if (!refs.empty() && b <= refs.back()) fail("blob references order");
+                        refs.push_back(b);
+                    }
                     break;
                 }
                 default:

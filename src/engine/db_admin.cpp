@@ -85,6 +85,7 @@ RepairInfo DB::Repair(const std::filesystem::path& dir, const Options& options,
 
     std::vector<uint64_t> table_numbers;
     std::vector<uint64_t> log_numbers;
+    std::vector<uint64_t> blob_numbers;  // kept: the tables still point into them
     std::vector<std::filesystem::path> obsolete;  // deleted once the new manifest is live
     std::vector<std::filesystem::path> manifests;
     uint64_t max_number = 0;
@@ -104,6 +105,9 @@ RepairInfo DB::Repair(const std::filesystem::path& dir, const Options& options,
             case FileType::kTableTemp:
             case FileType::kCurrentTemp:
                 obsolete.push_back(path);
+                break;
+            case FileType::kBlob:
+                blob_numbers.push_back(parsed.number);
                 break;
             case FileType::kCurrent:
             case FileType::kLock:
@@ -219,6 +223,18 @@ RepairInfo DB::Repair(const std::filesystem::path& dir, const Options& options,
     }
 
     // Step 3.
+    std::map<uint64_t, std::shared_ptr<const BlobFile>> blob_files;  // never deleted from here
+    for (uint64_t number : blob_numbers) {
+        blob_files.emplace(number, std::make_shared<const BlobFile>(blob::BlobFileName(dir, number), number, nullptr));
+    }
+    const BlobResolver resolve_blob = [&](std::string_view key, std::string_view index) {
+        const blob::BlobIndex b = blob::BlobIndex::Decode(index);
+        auto it = blob_files.find(b.file_number);
+        if (it == blob_files.end()) {
+            throw sstable::CorruptionError("blob file " + std::to_string(b.file_number) + " is missing");
+        }
+        return it->second->Get(b, key);
+    };
     manifest::VersionState state;
     for (const auto& [id, name] : names) {
         state.column_families.emplace(id, manifest::VersionState::ColumnFamily{name, 0});
@@ -239,12 +255,19 @@ RepairInfo DB::Repair(const std::filesystem::path& dir, const Options& options,
         c.column_family = cf;
         c.inputs[0] = cf_inputs;
         const Version nothing_below;
+        // Blob indexes pass through as they are (merges read the values);
+        // each output records the blob files it references.
+        BlobSettings blob_settings;
+        blob_settings.dir = dir;
+        blob_settings.resolve = resolve_blob;
         CompactionResult result =
                 RunCompaction(c, nothing_below, {}, dir, options_of(cf), options.compaction.target_file_size,
                               [&] { return next_number++; }, {},
-                              CompactionHooks{merge_operator.get(), nullptr, nullptr});
-        for (const auto& meta : result.outputs) {
+                              CompactionHooks{merge_operator.get(), nullptr, nullptr, &blob_settings});
+        for (size_t i = 0; i < result.outputs.size(); ++i) {
+            const auto& meta = result.outputs[i];
             TableFileInfo out = TableFileInfo::FromMeta(meta, 1, cf);
+            out.blob_files = result.output_blob_refs.at(i);
             state.files.emplace(out.number, out);
             info.entries += out.num_entries;
             last_sequence = std::max(last_sequence, out.max_sequence);
@@ -266,6 +289,7 @@ RepairInfo DB::Repair(const std::filesystem::path& dir, const Options& options,
     SyncDir(dir);
     manifest::SetCurrentFile(dir, manifest_number);
     inputs.clear();  // close the old tables before deleting them (Windows)
+    blob_files.clear();
     for (const auto& path : obsolete) {
         std::error_code ec;
         std::filesystem::remove(path, ec);
