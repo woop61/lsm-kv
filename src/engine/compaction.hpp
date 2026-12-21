@@ -44,6 +44,11 @@ struct CompactionOptions {
     UniversalCompactionOptions universal{};
     // CompactionStyle::kFifo only (see column_family.hpp).
     FifoCompactionOptions fifo{};
+    // At most this many automatic compactions of this column family run at
+    // once (0: only Options::max_background_compactions limits it), so one
+    // busy column family can't take every compaction thread from the
+    // others. Universal and FIFO styles run one at a time anyway.
+    int max_concurrent_compactions = 0;
 };
 
 inline uint64_t MaxBytesForLevel(const CompactionOptions& options, int level) {

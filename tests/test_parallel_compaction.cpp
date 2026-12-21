@@ -201,6 +201,50 @@ TEST_F(ParallelCompactionTest, SeveralCompactionsRunAtOnce) {
     for (int i = 1; i < kKeys; ++i) ASSERT_EQ(db_->Get({}, Key(i)), Value(i, 1)) << i;
 }
 
+// The same backlog as above, but the column family may run only so many
+// compactions at once; the free slots stay for other column families.
+TEST_F(ParallelCompactionTest, PerColumnFamilyLimitLeavesSlotsForOthers) {
+    constexpr int kKeys = 4000;
+    BuildTwoLevels(dir(), kKeys);
+    Options o = SmallOptions();
+    o.max_background_compactions = 3;
+    o.compaction.max_bytes_for_level_base = 8 * 1024;
+    o.compaction.level_size_multiplier = 100;
+    o.compaction.max_concurrent_compactions = 2;
+    o.fault_injection_hook = [this](std::string_view p) {
+        if (p == "compaction:after_tables_written") gate_.Pass();
+    };
+    db_ = DB::Open(o, dir());
+    ASSERT_TRUE(gate_.WaitForInside(2)) << "max inside: " << gate_.max_inside();
+    std::this_thread::sleep_for(100ms);
+    EXPECT_EQ(gate_.max_inside(), 2);  // the default family has more to do, but no third slot
+
+    // Another column family gets the third slot.
+    ColumnFamilyOptions cold = o.DefaultColumnFamilyOptions();
+    cold.compaction.max_concurrent_compactions = 0;
+    ColumnFamilyHandle* cf = db_->CreateColumnFamily("cold", cold);
+    int i = 0;
+    while (!gate_.WaitForInside(3, 1ms)) {
+        db_->Put({}, cf, Key(i), Value(i));
+        ++i;
+        ASSERT_LT(i, 200000);
+    }
+    EXPECT_EQ(gate_.max_inside(), 3);
+
+    gate_.Open();
+    db_->WaitForBackgroundWork();
+    for (int k = 0; k < kKeys; ++k) ASSERT_EQ(db_->Get({}, Key(k)), Value(k, 1)) << k;
+    for (int k = 0; k < i; ++k) ASSERT_EQ(db_->Get({}, cf, Key(k)), Value(k)) << k;
+
+    // A limit can also be set (and lifted) at runtime.
+    MutableColumnFamilyOptions m = db_->GetColumnFamilyOptions(cf);
+    m.compaction.max_concurrent_compactions = -1;
+    EXPECT_THROW(db_->SetColumnFamilyOptions(cf, m), std::invalid_argument);
+    m.compaction.max_concurrent_compactions = 1;
+    db_->SetColumnFamilyOptions(cf, m);
+    EXPECT_EQ(db_->GetColumnFamilyOptions(cf).compaction.max_concurrent_compactions, 1);
+}
+
 TEST_F(ParallelCompactionTest, ManualCompactionWaitsForRunningOnesAndPausesTheRest) {
     constexpr int kKeys = 4000;
     BuildTwoLevels(dir(), kKeys);

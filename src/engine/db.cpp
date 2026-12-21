@@ -131,6 +131,7 @@ void ValidateColumnFamily(const MutableColumnFamilyOptions& m) {
             "universal merge widths must satisfy 2 <= min_merge_width <= max_merge_width");
     Require(u.max_size_amplification_percent >= 0, "universal max_size_amplification_percent must be >= 0");
     Require(m.compaction.fifo.max_table_files_size > 0, "fifo max_table_files_size must be > 0");
+    Require(m.compaction.max_concurrent_compactions >= 0, "max_concurrent_compactions must be >= 0");
 }
 
 const char* StyleName(CompactionStyle style) {
@@ -1838,6 +1839,8 @@ std::optional<std::pair<ColumnFamilyData*, Compaction>> DB::PickCompactionLocked
     std::stable_sort(ranked.begin(), ranked.end(),
                      [](const auto& a, const auto& b) { return std::get<0>(a) > std::get<0>(b); });
     for (const auto& [score, cfd, cm] : ranked) {
+        const int limit = cm->compaction.max_concurrent_compactions;
+        if (limit > 0 && cfd->compactions.size() >= static_cast<size_t>(limit)) continue;
         std::shared_ptr<const Version> version;
         {
             std::shared_lock lock(mutex_);
