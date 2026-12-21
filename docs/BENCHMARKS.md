@@ -235,3 +235,51 @@ less compaction and no stalls in this run. The write path itself costs the
 same: every family shares the one WAL and its group commit. Reads were 7%
 slower in this single run; the four trees have more L0 tables between them
 (2 each), so a lookup checks more files.
+
+## FIFO compaction
+
+`fillrandom` then 200,000 random reads, per compaction style. FIFO's size limit
+is 64 MiB, a little less than the data set, so the oldest tables are deleted
+near the end of the fill.
+
+| Style | `fillrandom` ops/s | compaction MB written | stalls | tables | `readrandom` ops/s | keys found |
+|---|---:|---:|---:|---|---:|---:|
+| leveled | 250,400 | 251 | 1.18 s | 24 in L1-L2 | 131,000 | 125,819 |
+| universal, trigger 4 | 294,800 | 144 | 7 ms | 30 in 4 runs + L0 | 115,400 | 125,819 |
+| FIFO, 64 MiB | 394,600 | 0 | 0 | 52 in L0 | 73,000 | 120,488 |
+
+```sh
+./build-release/db_bench --num=1000000 --reads=200000 --benchmarks=fillrandom,readrandom --compaction_style=fifo --fifo_max_table_files_size=67108864
+```
+
+- **Writes cost one flush.** FIFO never rewrites anything, so it writes 60%
+  faster than leveled with no stalls, and the oldest data disappears by
+  unlinking whole tables.
+- **Reads pay for every table.** Tables in L0 overlap, so a lookup checks
+  each one that may hold the key; bloom filters skip most, but reads are
+  still about half as fast with 52 tables. Larger write buffers mean fewer,
+  bigger tables.
+- **It drops data on purpose.** About 4% of the keys were in the tables
+  deleted to stay under 64 MiB. FIFO suits data whose value fades with age
+  (logs, metrics, caches), with `ttl_seconds` for an age limit as well.
+
+## Subcompactions
+
+A full `CompactRange` of the 1,000,000-key database left by `fillrandom`
+(about 50 MB of tables), with `max_subcompactions` 1, 2 and 4 on 4 vCPUs:
+
+| `max_subcompactions` | full compaction | speedup |
+|---:|---:|---:|
+| 1 | 1.15 s | 1.0x |
+| 2 | 0.79 s | 1.45x |
+| 4 | 0.62 s | 1.85x |
+
+```sh
+./build-release/db_bench --num=1000000 --benchmarks=fillrandom,compact --max_subcompactions=4
+```
+
+A compaction is split at table boundaries into key ranges of about equal input
+size, each merged on its own thread into its own output tables. The output is
+the same as one compaction's (the equivalence test checks scans, gets,
+snapshot reads and reopen). The gain is below linear because the pieces share
+the disk and the last piece to finish sets the time.

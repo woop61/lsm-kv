@@ -140,11 +140,27 @@ struct Options {
     // filters and rate limiters are then called from several threads at
     // once (they already have to be thread-safe). Must be >= 1.
     int max_background_compactions = 2;
+    // Splits one large compaction into up to this many key ranges that run
+    // on threads of their own (subcompactions), so a big L0 -> L1 or
+    // universal merge, which no other compaction can run beside, still uses
+    // several cores. A range gets at least two output files' worth of input.
+    // Output to level 0 is never split. 1 turns it off. Must be in [1, 64].
+    int max_subcompactions = 1;
+    // Background threads wake at least this often to look for work that the
+    // passing of time alone creates (FIFO compaction's TTL) when nothing else
+    // wakes them. 0: only when writes, flushes or compactions do.
+    std::chrono::milliseconds periodic_work_interval{std::chrono::seconds(60)};
+    // Wall clock in Unix seconds, for table creation times (FIFO TTL).
+    // Defaults to std::chrono::system_clock; tests may substitute their own.
+    std::function<uint64_t()> now_seconds;
     // Writes stop while this many memtables are waiting to be flushed.
     size_t max_immutable_memtables = 2;
     // Each write is delayed by 1 ms once level 0 has this many tables...
     int level0_slowdown_writes_trigger = 8;
     // ...and writes stop until compaction brings it below this many.
+    // Universal-style column families count sorted runs instead of L0
+    // tables; FIFO ones and those without automatic compactions never stall
+    // on these (see WriteStallCount in compaction.hpp).
     int level0_stop_writes_trigger = 12;
 
     // Where the DB logs what it does (recovery, flushes, compactions,
@@ -223,6 +239,7 @@ struct MutableOptions {
     int level0_stop_writes_trigger = 0;
     bool disable_auto_compactions = false;
     int max_background_compactions = 0;
+    int max_subcompactions = 1;
     CompactionOptions compaction{};
 };
 
@@ -295,6 +312,8 @@ struct WriteStats {
 struct CompactionStats {
     uint64_t compactions = 0;       // merge compactions (files rewritten)
     uint64_t trivial_moves = 0;     // tables moved to the next level as-is
+    uint64_t fifo_deletions = 0;    // FIFO compactions (tables deleted, nothing written)
+    uint64_t tables_deleted = 0;    // tables those deleted
     uint64_t failed = 0;            // automatic compactions that threw (retried later)
     uint64_t bytes_read = 0;
     uint64_t bytes_written = 0;
@@ -402,6 +421,9 @@ public:
 class Transaction;
 class DB;
 
+// How a DB was opened: DB::Open, DB::OpenForReadOnly or DB::OpenAsSecondary.
+enum class OpenMode { kReadWrite, kReadOnly, kSecondary };
+
 // The state of one column family (see engine/column_family.hpp). Internal
 // to the DB; which lock guards what is described at DB::mutex_.
 class ColumnFamilyData {
@@ -474,6 +496,40 @@ public:
     // Names of the column families of the (closed or open) database in
     // `dir`, "default" first. Reads the manifest only.
     static std::vector<std::string> ListColumnFamilies(const std::filesystem::path& dir);
+
+    // Read-only and secondary instances. Neither takes the directory lock
+    // nor writes, renames or deletes any file (not even LOG: logging goes to
+    // options.info_log, or nowhere), so they can run next to a primary
+    // opened with Open(), in this process or another one. Every write,
+    // Flush, compaction, ingest, checkpoint and column family change throws
+    // DbWriteError; IsReadOnly() is true. The database must exist, and so
+    // must every column family a descriptor names.
+    //
+    // OpenForReadOnly loads the database once: the tables the manifest
+    // lists, plus the WALs replayed into memtables (a torn WAL tail is
+    // skipped, not truncated). It is meant for a database that is closed or
+    // whose primary doesn't change it; on a live primary, use a secondary.
+    static std::unique_ptr<DB> OpenForReadOnly(const Options& options, const std::filesystem::path& dir,
+                                               const std::vector<ColumnFamilyDescriptor>& column_families = {});
+    // OpenAsSecondary follows a live primary: TryCatchUpWithPrimary() reads
+    // the primary's current manifest and WALs again and switches readers to
+    // that state. Between catch-ups it shows the state of the last one.
+    // Tables stay open from the moment a catch-up sees them, so files the
+    // primary deletes after a compaction keep working for iterators and
+    // reads that still use them. Column families the primary creates appear
+    // (GetColumnFamily) after a catch-up; dropped ones throw like dropped
+    // handles. Snapshots on a secondary are only stable until the next
+    // catch-up (the primary doesn't know about them and may compact away
+    // what they see); iterators keep their state for as long as they live.
+    static std::unique_ptr<DB> OpenAsSecondary(const Options& options, const std::filesystem::path& primary_dir,
+                                               const std::vector<ColumnFamilyDescriptor>& column_families = {});
+    // Secondary only (std::logic_error otherwise). Starts over if the
+    // primary deleted a file or moved on to newer WALs while they were read
+    // (up to 100 attempts); throws the last error if every attempt fails,
+    // keeping the previous state. Each attempt reads the whole current
+    // manifest twice and replays every WAL the primary still needs.
+    void TryCatchUpWithPrimary();
+    [[nodiscard]] OpenMode mode() const noexcept { return mode_; }
 
     ~DB();
     DB(const DB&) = delete;
@@ -727,6 +783,7 @@ public:
     //   "kv.num-files-at-level<N>"       number of tables in level N
     //   "kv.approximate-memory-usage"    bytes in memtables + block cache
     //   "kv.last-sequence"               sequence number of the latest write
+    //   "kv.total-sst-size"              bytes of the column family's live tables
     //   "kv.read-only"                   "0", or "1: <reason>"
     //   "kv.latency"                     latency percentiles per operation
     //   "kv.column-families"             names of the column families, one per line
@@ -779,6 +836,7 @@ private:
                                          bool fill_cache) const;
 
     friend class Transaction;
+    friend class PessimisticTransaction;
 
     // A writer waiting in writers_ (lives on the writer's stack).
     struct PendingWrite {
@@ -797,6 +855,14 @@ private:
     };
 
     void Recover();
+    // Read-only and secondary instances (see OpenForReadOnly).
+    struct LoadedState;
+    static std::unique_ptr<DB> OpenWithoutWriting(const Options& options, const std::filesystem::path& dir,
+                                                  const std::vector<ColumnFamilyDescriptor>& column_families,
+                                                  OpenMode mode);
+    [[nodiscard]] LoadedState LoadState(const std::map<uint64_t, FileRef>& open_tables) const;
+    void InstallState(LoadedState& state);
+    void ThrowIfNotWritable() const;
     void WriteImpl(const WriteOptions& options, const WriteBatch& batch, const std::function<void()>* validate);
     // Sequence number of the newest write that affects `key` (a point
     // version or a covering range tombstone), 0 if none. Exact as long as a
@@ -815,7 +881,8 @@ private:
     void StartBackgroundThread();
     void StopBackgroundThread();
     void ScheduleBackgroundWork();
-    void BackgroundLoop();
+    void BackgroundLoop(bool periodic);
+    [[nodiscard]] uint64_t NowSeconds() const;
     // One unit of background work: a flush pass or one compaction. Returns
     // false if there was nothing it could do.
     bool BackgroundWorkUnit();
@@ -886,7 +953,11 @@ private:
     // Open tables, at most max_open_files - 10 (see Options).
     const std::shared_ptr<TableCache> table_cache_;
     std::shared_ptr<Logger> logger_;  // set by Open() before anything else runs
-    std::unique_ptr<fileutil::FileLock> dir_lock_;  // LOCK, held while open
+    std::unique_ptr<fileutil::FileLock> dir_lock_;  // LOCK, held while open (Open() only)
+    OpenMode mode_ = OpenMode::kReadWrite;           // fixed by the Open* function
+    // Secondary: serializes catch-ups; the tables the last one opened.
+    std::mutex catch_up_mutex_;
+    std::map<uint64_t, FileRef> secondary_tables_;
 
     // Lock order: manual_mutex_, writer_mutex_, flush_mutex_, work_mutex_,
     // then mutex_.

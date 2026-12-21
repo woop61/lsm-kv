@@ -32,12 +32,14 @@ struct CompactionJobInfo {
     int level = 0;
     int output_level = 0;
     bool trivial_move = false;   // a table relabelled to the next level, no I/O
+    bool deletion = false;       // FIFO: input_tables deleted, nothing written
     bool manual = false;         // CompactRange / CompactLevel
     std::vector<uint64_t> input_tables;
     std::vector<uint64_t> output_tables;
     uint64_t bytes_read = 0;
     uint64_t bytes_written = 0;
     uint64_t entries_dropped = 0;
+    size_t subcompactions = 0;   // key ranges it ran as in parallel (1: whole; 0: trivial move)
     std::chrono::microseconds duration{0};
 };
 

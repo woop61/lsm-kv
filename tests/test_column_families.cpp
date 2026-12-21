@@ -247,7 +247,9 @@ TEST_F(ColumnFamilyTest, BatchesAreAtomicAcrossColumnFamiliesAndSurviveRecovery)
     batch.Put(b, "x", "2");
     batch.Put("x", "0");
     db_->Write({}, batch);
-    EXPECT_EQ(db_->Get({.snapshot = snap->sequence()}, a, "x"), std::nullopt);  // one snapshot for all
+    ReadOptions at_snap;
+    at_snap.snapshot = snap->sequence();
+    EXPECT_EQ(db_->Get(at_snap, a, "x"), std::nullopt);  // one snapshot for all
     EXPECT_EQ(db_->Get({}, b, "x"), "2");
 
     db_.reset();  // nothing flushed: everything comes back from the WAL

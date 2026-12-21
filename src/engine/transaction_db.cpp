@@ -1,0 +1,334 @@
+#include "engine/transaction_db.hpp"
+
+#include "engine/coding.hpp"
+
+#include <algorithm>
+#include <functional>
+
+namespace {
+
+// Lock key: column family id (fixed32) + user key.
+std::string TaggedKey(uint32_t column_family, std::string_view key) {
+    std::string out;
+    out.reserve(4 + key.size());
+    coding::PutFixed32(out, column_family);
+    out.append(key);
+    return out;
+}
+
+std::string Printable(std::string_view tagged) {
+    std::string key(tagged.substr(4));
+    for (char& c : key) {
+        if (static_cast<unsigned char>(c) < 0x20 || static_cast<unsigned char>(c) >= 0x7f) c = '?';
+    }
+    return "'" + key + "'";
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// LockManager
+// ---------------------------------------------------------------------------
+
+LockManager::LockManager(size_t num_stripes) {
+    if (num_stripes == 0) throw std::invalid_argument("num_stripes must be > 0");
+    for (size_t i = 0; i < num_stripes; ++i) stripes_.push_back(std::make_unique<Stripe>());
+}
+
+LockManager::Stripe& LockManager::StripeFor(const std::string& key) {
+    return *stripes_[std::hash<std::string>{}(key) % stripes_.size()];
+}
+
+// Each waiting transaction waits for exactly one key, so the wait-for
+// graph has at most one edge out of every node: a cycle through `waiter`
+// exists iff following the edges from `holder` comes back to it.
+bool LockManager::AddWaitEdge(uint64_t waiter, uint64_t holder, const std::string& key) {
+    std::lock_guard lock(wait_mutex_);
+    uint64_t at = holder;
+    for (size_t steps = 0; steps <= waits_for_.size(); ++steps) {
+        if (at == waiter) return false;
+        auto it = waits_for_.find(at);
+        if (it == waits_for_.end()) break;
+        at = it->second.holder;
+    }
+    waits_for_[waiter] = WaitEdge{holder, key};
+    return true;
+}
+
+void LockManager::RemoveEdgesTo(uint64_t holder, const std::string& key) {
+    std::lock_guard lock(wait_mutex_);
+    std::erase_if(waits_for_, [&](const auto& e) { return e.second.holder == holder && e.second.key == key; });
+}
+
+void LockManager::RemoveWaitEdge(uint64_t waiter) {
+    std::lock_guard lock(wait_mutex_);
+    waits_for_.erase(waiter);
+}
+
+void LockManager::Lock(uint64_t txn, const std::string& key, std::chrono::milliseconds timeout,
+                       bool deadlock_detect) {
+    Stripe& stripe = StripeFor(key);
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    std::unique_lock lock(stripe.mutex);
+    for (;;) {
+        auto [it, inserted] = stripe.owners.try_emplace(key, txn);
+        if (inserted || it->second == txn) return;
+        const uint64_t holder = it->second;
+        if (timeout.count() <= 0) {
+            throw TransactionLockTimeout("key " + Printable(key) + " is locked by another transaction");
+        }
+        if (deadlock_detect) {
+            if (!AddWaitEdge(txn, holder, key)) {
+                throw TransactionDeadlock("deadlock: waiting for key " + Printable(key) +
+                                          " would close a cycle of waiting transactions");
+            }
+        }
+        const bool woke = stripe.released.wait_until(lock, deadline) == std::cv_status::no_timeout;
+        if (deadlock_detect) RemoveWaitEdge(txn);
+        if (!woke && stripe.owners.contains(key) && stripe.owners.at(key) != txn) {
+            throw TransactionLockTimeout("timed out waiting for key " + Printable(key) + " (held by another "
+                                         "transaction for more than " + std::to_string(timeout.count()) + " ms)");
+        }
+    }
+}
+
+void LockManager::Unlock(uint64_t txn, const std::string& key) {
+    Stripe& stripe = StripeFor(key);
+    {
+        std::lock_guard lock(stripe.mutex);
+        auto it = stripe.owners.find(key);
+        if (it == stripe.owners.end() || it->second != txn) return;
+        stripe.owners.erase(it);
+        RemoveEdgesTo(txn, key);
+    }
+    stripe.released.notify_all();
+}
+
+size_t LockManager::NumLocks() const {
+    size_t n = 0;
+    for (const auto& s : stripes_) {
+        std::lock_guard lock(s->mutex);
+        n += s->owners.size();
+    }
+    return n;
+}
+
+// ---------------------------------------------------------------------------
+// TransactionDB
+// ---------------------------------------------------------------------------
+
+std::unique_ptr<TransactionDB> TransactionDB::Open(const Options& options, const TransactionDBOptions& txn_options,
+                                                   const std::filesystem::path& dir,
+                                                   const std::vector<ColumnFamilyDescriptor>& column_families) {
+    auto db = DB::Open(options, dir, column_families);
+    return std::unique_ptr<TransactionDB>(new TransactionDB(std::move(db), txn_options));
+}
+
+TransactionDB::TransactionDB(std::unique_ptr<DB> db, const TransactionDBOptions& options)
+    : db_(std::move(db)), options_(options), locks_(options.num_stripes) {}
+
+TransactionDB::~TransactionDB() = default;
+
+std::unique_ptr<PessimisticTransaction> TransactionDB::BeginTransaction(const WriteOptions& write_options,
+                                                                       const TransactionOptions& options) {
+    return std::make_unique<PessimisticTransaction>(*this, write_options, options);
+}
+
+void TransactionDB::Put(const WriteOptions& options, ColumnFamilyHandle* column_family, std::string_view key,
+                        std::string_view value) {
+    PessimisticTransaction txn(*this, options, {});
+    txn.Put(column_family, key, value);
+    txn.Commit();
+}
+
+void TransactionDB::Delete(const WriteOptions& options, ColumnFamilyHandle* column_family, std::string_view key) {
+    PessimisticTransaction txn(*this, options, {});
+    txn.Delete(column_family, key);
+    txn.Commit();
+}
+
+void TransactionDB::Merge(const WriteOptions& options, ColumnFamilyHandle* column_family, std::string_view key,
+                          std::string_view operand) {
+    PessimisticTransaction txn(*this, options, {});
+    txn.Merge(column_family, key, operand);
+    txn.Commit();
+}
+
+void TransactionDB::Write(const WriteOptions& options, const WriteBatch& batch) {
+    PessimisticTransaction txn(*this, options, {});
+    std::vector<std::pair<uint32_t, std::string>> keys;
+    batch.ForEach([&](uint32_t cf, ValueType type, std::string_view key, std::string_view) {
+        if (type == ValueType::kTypeRangeDeletion) {
+            throw std::invalid_argument("TransactionDB::Write can't lock a DeleteRange");
+        }
+        keys.emplace_back(cf, std::string(key));
+    });
+    std::sort(keys.begin(), keys.end());  // one order for everyone: batches can't deadlock each other
+    for (const auto& [cf, key] : keys) {
+        txn.locked_.insert(TaggedKey(cf, key));  // recorded before locking: released even if a later one fails
+        try {
+            locks_.Lock(txn.id(), TaggedKey(cf, key), options_.default_lock_timeout, true);
+        } catch (...) {
+            txn.locked_.erase(TaggedKey(cf, key));
+            throw;
+        }
+    }
+    db_->Write(options, batch);
+    // ~PessimisticTransaction releases the locks.
+}
+
+// ---------------------------------------------------------------------------
+// PessimisticTransaction
+// ---------------------------------------------------------------------------
+
+PessimisticTransaction::PessimisticTransaction(TransactionDB& db, const WriteOptions& write_options,
+                                               const TransactionOptions& options)
+    : tdb_(db),
+      db_(*db.db_),
+      write_options_(write_options),
+      options_(options),
+      lock_timeout_(options.lock_timeout.count() < 0 ? db.options_.default_lock_timeout : options.lock_timeout),
+      id_(db.next_txn_id_++) {
+    if (options_.set_snapshot) SetSnapshot();
+}
+
+PessimisticTransaction::~PessimisticTransaction() {
+    ReleaseLocks();
+}
+
+void PessimisticTransaction::LockKey(ColumnFamilyHandle* column_family, std::string_view key) {
+    const uint32_t cf = db_.Cfd(column_family)->id;  // throws for a dropped column family
+    std::string tagged = TaggedKey(cf, key);
+    if (!locked_.contains(tagged)) {
+        tdb_.locks_.Lock(id_, tagged, lock_timeout_, options_.deadlock_detect);
+        locked_.insert(tagged);
+    }
+    // With a snapshot, a write after it that we never saw would be lost
+    // (or our reads not repeatable): refuse to use the key. The lock stays
+    // held (released at Commit or Rollback) like any other, so the check
+    // repeats, with the same answer, on every later use of the key.
+    if (snapshot_) {
+        const SequenceNumber newest = db_.NewestSequenceForKey(*db_.Cfd(column_family), key);
+        if (newest > snapshot_->sequence()) {
+            throw TransactionConflict("key " + Printable(tagged) + " was written at sequence " +
+                                              std::to_string(newest) + ", after the transaction's snapshot at " +
+                                              std::to_string(snapshot_->sequence()),
+                                      std::string(key));
+        }
+    }
+}
+
+void PessimisticTransaction::Buffer(ColumnFamilyHandle* column_family, ValueType type, std::string_view key,
+                                    std::string_view value) {
+    ColumnFamilyHandle* handle = &db_.Cfd(column_family)->handle;
+    switch (type) {
+        case ValueType::kTypeValue:
+            batch_.Put(handle, key, value);
+            break;
+        case ValueType::kTypeDeletion:
+            batch_.Delete(handle, key);
+            break;
+        case ValueType::kTypeMerge:
+            batch_.Merge(handle, key, value);
+            break;
+        default:
+            throw std::logic_error("unexpected value type");
+    }
+    ops_.push_back(Op{handle, type, std::string(key), std::string(value)});
+}
+
+void PessimisticTransaction::Put(ColumnFamilyHandle* column_family, std::string_view key, std::string_view value) {
+    LockKey(column_family, key);
+    Buffer(column_family, ValueType::kTypeValue, key, value);
+}
+
+void PessimisticTransaction::Delete(ColumnFamilyHandle* column_family, std::string_view key) {
+    LockKey(column_family, key);
+    Buffer(column_family, ValueType::kTypeDeletion, key, {});
+}
+
+void PessimisticTransaction::Merge(ColumnFamilyHandle* column_family, std::string_view key,
+                                   std::string_view operand) {
+    if (!db_.MergeOperatorOf(column_family)) {
+        throw std::logic_error("PessimisticTransaction::Merge needs a merge operator");
+    }
+    LockKey(column_family, key);
+    Buffer(column_family, ValueType::kTypeMerge, key, operand);
+}
+
+ReadOptions PessimisticTransaction::WithSnapshot(const ReadOptions& options) const {
+    ReadOptions out = options;
+    if (!out.snapshot && snapshot_) out.snapshot = snapshot_->sequence();
+    return out;
+}
+
+std::optional<std::string> PessimisticTransaction::Get(const ReadOptions& options, ColumnFamilyHandle* column_family,
+                                                       std::string_view key) const {
+    return batch_.GetFromBatchAndDB(db_, WithSnapshot(options), column_family, key);
+}
+
+std::optional<std::string> PessimisticTransaction::GetForUpdate(const ReadOptions& options,
+                                                                ColumnFamilyHandle* column_family,
+                                                                std::string_view key) {
+    LockKey(column_family, key);
+    return Get(options, column_family, key);
+}
+
+std::unique_ptr<WriteBatchWithIndex::Iterator> PessimisticTransaction::NewIterator(
+        const ReadOptions& options, ColumnFamilyHandle* column_family) const {
+    if (options.prefix_same_as_start) {
+        throw std::invalid_argument("PessimisticTransaction::NewIterator does not support prefix_same_as_start");
+    }
+    const ReadOptions ro = WithSnapshot(options);
+    return batch_.NewIteratorWithBase(db_.NewIterator(ro, column_family), ro.lower_bound, ro.upper_bound,
+                                      db_.MergeOperatorOf(column_family), column_family);
+}
+
+void PessimisticTransaction::SetSnapshot() {
+    snapshot_ = db_.GetSnapshot();
+}
+
+void PessimisticTransaction::SetSavePoint() {
+    savepoints_.push_back(ops_.size());
+}
+
+void PessimisticTransaction::RollbackToSavePoint() {
+    if (savepoints_.empty()) throw std::logic_error("RollbackToSavePoint without a savepoint");
+    const size_t keep = savepoints_.back();
+    savepoints_.pop_back();
+    ops_.resize(keep);
+    std::vector<Op> ops = std::move(ops_);
+    ops_.clear();
+    batch_.Clear();
+    for (const Op& op : ops) Buffer(op.column_family, op.type, op.key, op.value);
+}
+
+void PessimisticTransaction::ReleaseLocks() {
+    for (const std::string& key : locked_) tdb_.locks_.Unlock(id_, key);
+    locked_.clear();
+}
+
+void PessimisticTransaction::Reset() {
+    ReleaseLocks();
+    batch_.Clear();
+    ops_.clear();
+    savepoints_.clear();
+    snapshot_.reset();
+    if (options_.set_snapshot) SetSnapshot();
+}
+
+void PessimisticTransaction::Commit() {
+    // Locks are released only after the write: until then nobody else can
+    // change what this transaction read and wrote.
+    try {
+        if (!batch_.Empty()) db_.Write(write_options_, batch_.GetWriteBatch());
+    } catch (...) {
+        Reset();
+        throw;
+    }
+    Reset();
+}
+
+void PessimisticTransaction::Rollback() {
+    Reset();
+}

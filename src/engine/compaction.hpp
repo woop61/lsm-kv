@@ -26,6 +26,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 struct CompactionOptions {
@@ -41,6 +42,8 @@ struct CompactionOptions {
     uint64_t target_file_size = 2 * 1024 * 1024;
     // CompactionStyle::kUniversal only (see column_family.hpp).
     UniversalCompactionOptions universal{};
+    // CompactionStyle::kFifo only (see column_family.hpp).
+    FifoCompactionOptions fifo{};
 };
 
 inline uint64_t MaxBytesForLevel(const CompactionOptions& options, int level) {
@@ -65,12 +68,15 @@ struct Compaction {
     int output_level = 1;
     uint32_t column_family = 0;
     bool universal = false;
+    // A FIFO deletion (see PickFifoCompaction): the tables in inputs[0] are
+    // deleted, nothing is written. level == output_level == 0.
+    bool deletion = false;
     std::array<std::vector<FileRef>, 2> inputs;  // [0] = level, [1] = output level
 
     // A single table that overlaps nothing in the next level can simply be
     // re-labelled with the next level: no data needs to be rewritten.
     [[nodiscard]] bool IsTrivialMove() const {
-        return !universal && output_level != level && inputs[0].size() == 1 && inputs[1].empty();
+        return !universal && !deletion && output_level != level && inputs[0].size() == 1 && inputs[1].empty();
     }
 
     [[nodiscard]] uint64_t InputBytes() const {
@@ -383,6 +389,69 @@ inline std::optional<Compaction> UniversalFullCompaction(const Version& version)
     if (runs.empty()) return std::nullopt;
     if (runs.size() == 1 && runs[0].level == kNumLevels - 1) return std::nullopt;
     return SetupUniversalCompaction(runs, 0, runs.size());
+}
+
+// What the level-0 write triggers (Options::level0_slowdown_writes_trigger,
+// level0_stop_writes_trigger) count for a column family: L0 tables in
+// leveled style; sorted runs in universal style (every L0 table and every
+// non-empty level is one more table a read checks, and only a compaction
+// lowers the count, which can be above the L0 count when deeper levels
+// hold runs). Zero when no compaction will ever lower it: automatic
+// compactions off, or FIFO style (whose deletions follow size and age, not
+// table counts).
+inline size_t WriteStallCount(const Version& version, const CompactionOptions& options, bool auto_compactions) {
+    if (!auto_compactions) return 0;
+    switch (options.style) {
+        case CompactionStyle::kLevel:
+            return version.NumFiles(0);
+        case CompactionStyle::kUniversal:
+            return SortedRuns(version).size();
+        case CompactionStyle::kFifo:
+            return 0;
+    }
+    return 0;
+}
+
+// Every table of a version, oldest first (see FifoCompactionOptions):
+// deeper levels before shallower ones, and within a level by the newest
+// sequence number a table holds.
+inline std::vector<FileRef> TablesOldestFirst(const Version& version) {
+    std::vector<FileRef> out;
+    for (int level = kNumLevels - 1; level >= 0; --level) {
+        std::vector<FileRef> files = version.levels[static_cast<size_t>(level)];
+        std::stable_sort(files.begin(), files.end(), [](const FileRef& a, const FileRef& b) {
+            return a->info.max_sequence < b->info.max_sequence;
+        });
+        out.insert(out.end(), files.begin(), files.end());
+    }
+    return out;
+}
+
+// FIFO-style pick: delete the tables past their TTL, then the oldest ones
+// until the rest fit in max_table_files_size. `now` is in Unix seconds.
+// One FIFO deletion runs at a time per column family (nullopt while `busy`
+// is not empty), and nullopt if nothing has to go.
+inline std::optional<Compaction> PickFifoCompaction(const Version& version, const CompactionOptions& options,
+                                                    uint64_t now, const CompactionsInProgress* busy = nullptr) {
+    if (busy != nullptr && !busy->empty()) return std::nullopt;
+    const FifoCompactionOptions& f = options.fifo;
+    const std::vector<FileRef> tables = TablesOldestFirst(version);
+    uint64_t total = 0;
+    for (const FileRef& t : tables) total += t->info.file_size;
+    Compaction c;
+    c.deletion = true;
+    c.level = 0;
+    c.output_level = 0;
+    for (const FileRef& t : tables) {
+        const bool expired = f.ttl_seconds > 0 && t->info.creation_time > 0 &&
+                             t->info.creation_time <= now && now - t->info.creation_time >= f.ttl_seconds;
+        const bool too_big = total > f.max_table_files_size;
+        if (!expired && !too_big) continue;
+        c.inputs[0].push_back(t);
+        total -= t->info.file_size;
+    }
+    if (c.inputs[0].empty()) return std::nullopt;
+    return c;
 }
 
 // Decides, for each entry of a merged compaction input, whether any reader
@@ -737,15 +806,24 @@ private:
 // `should_stop` is polled every few thousand entries; when it returns true
 // the compaction throws CompactionAborted.
 //
+// With a `range`, only the user keys in [range.begin, range.end) are
+// compacted (and the range tombstones clipped to it): one subcompaction
+// (see RunSubcompactions).
+//
 // On failure every output written so far is removed and the exception is
 // rethrown; the database itself is not touched.
+struct SubcompactionRange {
+    std::optional<std::string> begin;  // nullopt: unbounded
+    std::optional<std::string> end;    // exclusive; nullopt: unbounded
+};
+
 inline CompactionResult RunCompaction(const Compaction& c, const Version& version,
                                       std::vector<SequenceNumber> snapshots,
                                       const std::filesystem::path& dir, const sstable::Options& table_options,
                                       uint64_t target_file_size,
                                       const std::function<uint64_t()>& new_file_number,
                                       const std::function<bool()>& should_stop = {},
-                                      const CompactionHooks& hooks = {}) {
+                                      const CompactionHooks& hooks = {}, const SubcompactionRange& range = {}) {
     sstable::Options output_options = table_options;
     output_options.rate_limiter = hooks.rate_limiter;
     std::vector<std::unique_ptr<sstable::InternalIterator>> children;
@@ -796,11 +874,14 @@ inline CompactionResult RunCompaction(const Compaction& c, const Version& versio
     };
 
     CompactionResult result;
-    const sstable::FragmentedRangeTombstones kept_tombstones =
+    sstable::FragmentedRangeTombstones kept_tombstones =
             CompactRangeTombstones(all_tombstones, dropper, range_may_exist_below, &result.entries_dropped);
+    if (range.begin || range.end) {
+        kept_tombstones = ClipRangeTombstones(kept_tombstones, range.begin, range.end);
+    }
 
     std::optional<sstable::TableFileWriter> out;
-    std::optional<std::string> out_begin;  // cut point where the current output starts
+    std::optional<std::string> out_begin = range.begin;  // cut point where the current output starts
     std::string last_written_user_key;
     auto finish_output = [&](const std::optional<std::string>& end) {
         if (!kept_tombstones.empty()) {
@@ -833,7 +914,13 @@ inline CompactionResult RunCompaction(const Compaction& c, const Version& versio
         last_written_user_key = user_key;
     };
     try {
-        for (input.SeekToFirst(); input.Valid(); input.Next()) {
+        if (range.begin) {
+            input.Seek(sstable::EncodeInternalKey(*range.begin, kMaxSequenceNumber, kValueTypeForSeek));
+        } else {
+            input.SeekToFirst();
+        }
+        for (; input.Valid(); input.Next()) {
+            if (range.end && !(sstable::ParseInternalKey(input.key()).user_key < *range.end)) break;
             ++result.entries_read;
             if (should_stop && result.entries_read % 4096 == 0 && should_stop()) {
                 throw CompactionAborted();
@@ -856,7 +943,7 @@ inline CompactionResult RunCompaction(const Compaction& c, const Version& versio
         if (!out && !kept_tombstones.empty()) {
             out.emplace(dir, new_file_number(), output_options);  // tombstones only
         }
-        if (out) finish_output(std::nullopt);
+        if (out) finish_output(range.end);
     } catch (...) {
         out.reset();  // removes its .tmp file
         for (const auto& meta : result.outputs) {
@@ -868,4 +955,105 @@ inline CompactionResult RunCompaction(const Compaction& c, const Version& versio
     for (const auto& meta : result.outputs) result.bytes_written += meta.file_size;
     result.entries_filtered = compactor.filtered();
     return result;
+}
+
+// Where to split `c` into up to `max_subcompactions` key ranges of about
+// equal input size: at the smallest user keys of input tables, walking them
+// in key order. Empty (run it whole) when max_subcompactions <= 1, when the
+// inputs are smaller than two output files, or when the output goes to
+// level 0 (an L0 output is one table, never cut).
+inline std::vector<std::string> SubcompactionBoundaries(const Compaction& c, size_t max_subcompactions,
+                                                        uint64_t target_file_size) {
+    if (max_subcompactions <= 1 || c.output_level == 0) return {};
+    std::vector<const FileMeta*> files;
+    uint64_t total = 0;
+    for (const auto& which : c.inputs) {
+        for (const FileRef& f : which) {
+            files.push_back(f.get());
+            total += f->info.file_size;
+        }
+    }
+    const uint64_t by_size = target_file_size == 0 ? 1 : total / target_file_size;
+    const size_t n = static_cast<size_t>(std::min<uint64_t>(max_subcompactions, by_size));
+    if (n <= 1) return {};
+    std::sort(files.begin(), files.end(), [](const FileMeta* a, const FileMeta* b) {
+        return a->smallest_user_key() < b->smallest_user_key();
+    });
+    const std::string_view first = files.front()->smallest_user_key();
+    std::vector<std::string> out;
+    uint64_t seen = 0;
+    for (const FileMeta* f : files) {
+        // Split before f once the files before it hold the next share.
+        if (seen * n >= total * (out.size() + 1) && f->smallest_user_key() > first &&
+            (out.empty() || f->smallest_user_key() > out.back())) {
+            out.emplace_back(f->smallest_user_key());
+            if (out.size() + 1 == n) break;
+        }
+        seen += f->info.file_size;
+    }
+    return out;
+}
+
+// RunCompaction split at `boundaries` into subcompactions that run on
+// threads of their own (the first on the calling thread). The ranges cover
+// disjoint user keys, so they are independent: each drops versions,
+// resolves merges and filters on its own, and its outputs fall between the
+// others'. The outputs come back in key order, as one result. If any
+// subcompaction fails, every output of all of them is removed and the first
+// error is rethrown. hooks.compaction_filter and the merge operator are
+// called from several threads at once.
+inline CompactionResult RunSubcompactions(const Compaction& c, const Version& version,
+                                          const std::vector<SequenceNumber>& snapshots,
+                                          const std::filesystem::path& dir, const sstable::Options& table_options,
+                                          uint64_t target_file_size,
+                                          const std::function<uint64_t()>& new_file_number,
+                                          const std::function<bool()>& should_stop, const CompactionHooks& hooks,
+                                          const std::vector<std::string>& boundaries) {
+    if (boundaries.empty()) {
+        return RunCompaction(c, version, snapshots, dir, table_options, target_file_size, new_file_number,
+                             should_stop, hooks);
+    }
+    const size_t n = boundaries.size() + 1;
+    std::vector<CompactionResult> results(n);
+    std::vector<std::exception_ptr> errors(n);
+    auto run = [&](size_t i) {
+        SubcompactionRange range;
+        if (i > 0) range.begin = boundaries[i - 1];
+        if (i + 1 < n) range.end = boundaries[i];
+        try {
+            results[i] = RunCompaction(c, version, snapshots, dir, table_options, target_file_size, new_file_number,
+                                       should_stop, hooks, range);
+        } catch (...) {
+            errors[i] = std::current_exception();
+        }
+    };
+    std::vector<std::thread> threads;
+    threads.reserve(n - 1);
+    try {
+        for (size_t i = 1; i < n; ++i) threads.emplace_back(run, i);
+    } catch (...) {
+        // Couldn't start a thread: run the rest here.
+        for (size_t i = threads.size() + 1; i < n; ++i) run(i);
+    }
+    run(0);
+    for (auto& t : threads) t.join();
+
+    CompactionResult total;
+    std::exception_ptr first_error;
+    for (size_t i = 0; i < n; ++i) {
+        if (errors[i] && !first_error) first_error = errors[i];
+        total.outputs.insert(total.outputs.end(), results[i].outputs.begin(), results[i].outputs.end());
+        total.entries_read += results[i].entries_read;
+        total.entries_dropped += results[i].entries_dropped;
+        total.bytes_written += results[i].bytes_written;
+        total.entries_filtered += results[i].entries_filtered;
+    }
+    if (first_error) {
+        for (const auto& meta : total.outputs) {
+            std::error_code ec;
+            std::filesystem::remove(meta.path, ec);
+        }
+        std::rethrow_exception(first_error);
+    }
+    return total;
 }

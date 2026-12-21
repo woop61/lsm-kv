@@ -18,12 +18,14 @@
 //   kv_tool drop_column_family DIR NAME
 //
 // get, put, delete, scan, stats, approximate_size and compact work on the
-// default column family, or on the one named by --cf=NAME.
+// default column family, or on the one named by --cf=NAME. get, scan,
+// stats, verify and approximate_size open the database read-only, so they
+// work while another process has it open.
 //
 // Keys and values are printed as text, with bytes outside printable ASCII
-// escaped as \xNN (--hex prints everything as hex). Commands that open the
+// escaped as \xNN (--hex prints everything as hex). Commands that change the
 // database take its lock, so they fail while another process has it open;
-// sst_dump, wal_dump and manifest_dump only read files and work any time.
+// the others only read files and work any time.
 
 #include "engine/db.hpp"
 #include "engine/manifest.hpp"
@@ -123,7 +125,10 @@ int Run(const std::vector<std::string>& args, Flags& flags) {
         const std::string cf_name = flags.Str("cf", std::string(kDefaultColumnFamilyName));
         flags.CheckAllUsed();
         need(cmd == "put" ? 3 : (cmd == "get" || cmd == "delete") ? 2 : 1);
-        auto db = DB::Open(ToolOptions(), args[1]);  // opens every column family
+        // Reads open the database read-only (no lock, nothing written), so
+        // they work while another process has it open.
+        const bool writes = cmd == "put" || cmd == "delete" || cmd == "compact";
+        auto db = writes ? DB::Open(ToolOptions(), args[1]) : DB::OpenForReadOnly(ToolOptions(), args[1]);
         ColumnFamilyHandle* cf = db->GetColumnFamily(cf_name);
         if (cf == nullptr) throw std::invalid_argument("no column family '" + cf_name + "'");
         if (cmd == "get") {
