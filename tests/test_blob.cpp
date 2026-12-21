@@ -197,9 +197,8 @@ TEST_P(BlobDbTest, LargeValuesGoToBlobFilesAndEveryReadSeesThem) {
     EXPECT_EQ(Scan(*db), model);
     EXPECT_EQ(ScanBackward(*db), model);
     for (const auto& [k, v] : model) ASSERT_EQ(db->Get({}, k), v) << k;
-    std::vector<std::string_view> keys{Key(1), Key(3), Key(999), Key(2)};
-    std::vector<std::string> owned(keys.begin(), keys.end());
-    keys.assign(owned.begin(), owned.end());
+    const std::vector<std::string> owned{Key(1), Key(3), Key(999), Key(2)};
+    const std::vector<std::string_view> keys(owned.begin(), owned.end());
     const auto got = db->MultiGet({}, keys);
     EXPECT_EQ(got[0], Big(1));
     EXPECT_EQ(got[1], "small3");

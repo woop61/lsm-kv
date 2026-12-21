@@ -283,3 +283,32 @@ size, each merged on its own thread into its own output tables. The output is
 the same as one compaction's (the equivalence test checks scans, gets,
 snapshot reads and reopen). The gain is below linear because the pieces share
 the disk and the last piece to finish sets the time.
+
+## Blob files (key-value separation)
+
+200,000 random writes of 4 KiB values (`fillrandom`), 200,000 overwrites, then
+50,000 random reads and a full scan. 16 MiB write buffer; blob files hold values
+of 1 KiB and more, uncompressed (the tables use Snappy).
+
+| | `fillrandom` ops/s | write amp | `overwrite` ops/s | write amp | stalls (overwrite) | on disk after | `readrandom` ops/s | `readseq` ops/s |
+|---|---:|---:|---:|---:|---:|---|---:|---:|
+| values in tables | 25,000 | 1.95 | 19,500 | 2.46 | 11.5 s | 412 MB of tables | 118,000 | 80,000 |
+| blob files | 41,200 | 0.79 | 29,700 | 1.09 | 4.8 s | 2 MB of tables + 567 MB of blob files | 122,600 | 101,700 |
+
+```sh
+./build-release/db_bench --num=200000 --value_size=4096 --reads=50000 --write_buffer_size=16777216 \
+  --benchmarks=fillrandom,overwrite,readrandom,readseq --enable_blob_files=true --min_blob_size=1024
+```
+
+- **Compaction moves pointers.** With the values in blob files the tables are
+  2 MB instead of 412 MB, so compactions rewrite almost nothing: write
+  amplification drops from 2.5x to 1.1x (what remains is relocation, the
+  garbage collection that moves live values out of the oldest blob files),
+  and writes run 50-65% faster with less than half the stall time.
+- **Reads don't lose.** A read of a separated value costs one more positioned
+  read, but the tiny tables stay in the block cache (97% hits against 1%), so
+  point reads are as fast and scans faster.
+- **Space is the price.** Overwritten values stay in their blob file until
+  relocation empties it, and these blob files are uncompressed: 567 MB against
+  412 MB. `blob.compression` and a larger `gc_age_cutoff` trade CPU and write
+  amplification for space.

@@ -9,6 +9,7 @@
 //            [--level0_slowdown_writes_trigger=N] [--level0_stop_writes_trigger=N]
 //            [--fifo_max_table_files_size=1073741824] [--fifo_ttl=0]
 //            [--column_families=1] [--max_subcompactions=1]
+//            [--enable_blob_files=false] [--min_blob_size=4096] [--blob_gc_age_cutoff=0.25]
 //
 // The write triggers default to 8 / 12, and for universal style to the
 // compaction trigger + 12 / + 20 (universal families stall on sorted runs
@@ -91,6 +92,9 @@ struct Config {
     uint64_t fifo_ttl = 0;
     int column_families = 1;
     int max_subcompactions = 1;
+    bool blob_files = false;
+    size_t min_blob_size = 4096;
+    double blob_gc_age_cutoff = 0.25;
 };
 
 std::string Key(uint64_t k) {
@@ -205,6 +209,9 @@ private:
         o.compaction.fifo.ttl_seconds = c_.fifo_ttl;
         o.level0_slowdown_writes_trigger = c_.slowdown_trigger;
         o.level0_stop_writes_trigger = c_.stop_trigger;
+        o.blob.enable = c_.blob_files;
+        o.blob.min_blob_size = c_.min_blob_size;
+        o.blob.gc_age_cutoff = c_.blob_gc_age_cutoff;
         o.create_missing_column_families = true;
         if (c_.prefix_len > 0 && c_.prefix_bloom) o.prefix_extractor = sstable::NewFixedPrefixExtractor(c_.prefix_len);
         if (c_.compaction_rate > 0) {
@@ -493,10 +500,13 @@ private:
             }
             extra << ")";
             uint64_t sst_bytes = 0;
+            uint64_t blob_bytes = 0;
             for (const auto& e : fs::directory_iterator(c_.db)) {
                 if (e.path().extension() == ".sst") sst_bytes += e.file_size();
+                if (e.path().extension() == ".blob") blob_bytes += e.file_size();
             }
             extra << ", tables " << sst_bytes / 1024 << " KB";
+            if (blob_bytes > 0) extra << ", blob files " << blob_bytes / 1024 << " KB";
         } else {
             const auto after = db_->GetBlockCacheStats();
             const uint64_t hits = after.hits - before.hits;
@@ -579,6 +589,7 @@ int main(int argc, char** argv) {
                     "         [--level0_slowdown_writes_trigger=N] [--level0_stop_writes_trigger=N]\n"
                     "         [--fifo_max_table_files_size=1073741824] [--fifo_ttl=0]\n"
                     "         [--column_families=1] [--max_subcompactions=1]\n"
+                    "         [--enable_blob_files=false] [--min_blob_size=4096] [--blob_gc_age_cutoff=0.25]\n"
                     "Other benchmark names: multireadrandom, prefixscan, prefixmiss, mergerandom,\n"
                     "readwhilecompacting, compact, ingest, txnrandom (see the top of tools/db_bench.cpp).\n");
             return 0;
@@ -621,6 +632,9 @@ int main(int argc, char** argv) {
         c.fifo_ttl = static_cast<uint64_t>(flags.Int("fifo_ttl", 0));
         c.column_families = static_cast<int>(flags.Int("column_families", 1));
         c.max_subcompactions = static_cast<int>(flags.Int("max_subcompactions", 1));
+        c.blob_files = flags.Bool("enable_blob_files", false);
+        c.min_blob_size = static_cast<size_t>(flags.Int("min_blob_size", 4096));
+        c.blob_gc_age_cutoff = std::stod(flags.Str("blob_gc_age_cutoff", "0.25"));
         if (c.column_families < 1) throw std::invalid_argument("--column_families must be >= 1");
         if (c.batch_size == 0) throw std::invalid_argument("--batch_size must be positive");
         std::string db = flags.Str("db", "");
