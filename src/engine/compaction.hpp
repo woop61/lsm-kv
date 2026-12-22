@@ -892,6 +892,9 @@ struct CompactionHooks {
     // and the compaction filter), separating large values, relocating old
     // ones. Null: blob indexes are passed through untouched.
     const BlobSettings* blob = nullptr;
+    // Bytes read at a time from each input table (see
+    // Options::compaction_readahead_size); 0 = automatic readahead.
+    size_t readahead_size = 0;
 };
 
 // Decides what survives of one user key's versions in a compaction.
@@ -1132,7 +1135,8 @@ inline CompactionResult RunCompaction(const Compaction& c, const Version& versio
             auto table = f->table();
             if (const auto& t = table->RangeTombstones()) t->AppendTo(input_tombstones);
             children.push_back(std::make_unique<sstable::TableIterator>(std::move(table), /*fill_cache=*/false,
-                                                                        hooks.rate_limiter.get()));
+                                                                        hooks.rate_limiter.get(),
+                                                                        hooks.readahead_size));
         }
     }
     sstable::MergingIterator input(std::move(children));

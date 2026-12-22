@@ -2261,7 +2261,7 @@ std::unique_ptr<DBIterator> DB::NewIterator(const ReadOptions& options, ColumnFa
     ReadView view = GetReadView(options, cfd);
     return NewDBIterator(view.memtables, view.version, view.snapshot, options.lower_bound, options.upper_bound,
                          options.fill_cache, options_.table_options.prefix_extractor, options.prefix_same_as_start,
-                         cfd.options.merge_operator, &blob_resolver_);
+                         cfd.options.merge_operator, &blob_resolver_, options.readahead_size);
 }
 
 SequenceNumber DB::LastSequence() const {
@@ -2503,7 +2503,7 @@ void DB::RunCompactionLocked(std::unique_lock<std::mutex>& work, ColumnFamilyDat
                                    [this] { return next_file_number_++; }, [this] { return ShuttingDown(); },
                                    CompactionHooks{cfd.options.merge_operator.get(),
                                                    cfd.options.compaction_filter.get(), options_.rate_limiter,
-                                                   &blob_settings},
+                                                   &blob_settings, options_.compaction_readahead_size},
                                    subcompactions);
         FaultPoint("compaction:after_tables_written");
         try {

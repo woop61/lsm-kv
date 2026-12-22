@@ -4,6 +4,7 @@
 
 #include "engine/posix_io.hpp"
 #include "table/rate_limiter.hpp"
+#include <atomic>
 #include <cerrno>
 #include <cstdint>
 #include <filesystem>
@@ -103,6 +104,7 @@ public:
 
     // Reads exactly `n` bytes at `offset`; throws on short read.
     [[nodiscard]] std::string Read(uint64_t offset, size_t n) const {
+        reads_.fetch_add(1, std::memory_order_relaxed);
         std::string result(n, '\0');
         size_t done = 0;
         while (done < n) {
@@ -122,11 +124,14 @@ public:
 
     [[nodiscard]] uint64_t size() const noexcept { return size_; }
     [[nodiscard]] const std::filesystem::path& path() const noexcept { return path_; }
+    // Read() calls so far (each one is one or more pread calls).
+    [[nodiscard]] uint64_t read_count() const noexcept { return reads_.load(std::memory_order_relaxed); }
 
 private:
     std::filesystem::path path_;
     int fd_ = -1;
     uint64_t size_ = 0;
+    mutable std::atomic<uint64_t> reads_{0};
 };
 
 // fsync a directory so that a newly created / renamed entry is durable.

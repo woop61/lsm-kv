@@ -30,6 +30,73 @@
 
 namespace sstable {
 
+// Reading ahead of a table iterator's data block reads: one larger read
+// fills a buffer that the following blocks are cut from, instead of one
+// read per block. With a fixed size, every disk read is at least that big.
+// Otherwise ("auto") it starts once the iterator has read
+// kSequentialReadsBeforeAuto blocks back to back, at kInitialAutoSize,
+// doubling with each read up to max_auto; a block read anywhere else (a
+// seek, a backwards step) starts over. Both 0: never. One per iterator, not
+// thread-safe.
+class ReadaheadBuffer {
+public:
+    static constexpr size_t kInitialAutoSize = 8 * 1024;
+    static constexpr int kSequentialReadsBeforeAuto = 2;
+
+    ReadaheadBuffer(size_t fixed, size_t max_auto) : fixed_(fixed), max_auto_(max_auto) {}
+
+    // Records a read of [offset, offset + n) (block plus trailer), wherever
+    // it is served from, and copies it into `out` if the buffer holds it.
+    bool Take(uint64_t offset, size_t n, std::string* out) {
+        Note(offset, n);
+        if (data_.empty() || offset < start_ || offset - start_ > data_.size() ||
+            n > data_.size() - (offset - start_)) {
+            return false;
+        }
+        out->assign(data_, static_cast<size_t>(offset - start_), n);
+        return true;
+    }
+
+    // A block served without reading the file (the block cache had it).
+    void Note(uint64_t offset, size_t n) {
+        if (offset == next_ && offset != 0) {
+            ++sequential_;
+        } else {
+            sequential_ = 0;
+            auto_size_ = kInitialAutoSize;
+        }
+        next_ = offset + n;
+    }
+
+    // Bytes to read from the file for a read of `n` bytes that Take() just
+    // missed, with `available` bytes left before the end of the data.
+    [[nodiscard]] size_t ReadSize(size_t n, uint64_t available) {
+        size_t want = n;
+        if (fixed_ > 0) {
+            want = std::max(n, fixed_);
+        } else if (max_auto_ > 0 && sequential_ >= kSequentialReadsBeforeAuto) {
+            want = std::max(n, std::min(auto_size_, max_auto_));
+            auto_size_ = std::min(auto_size_ * 2, max_auto_);
+        }
+        return static_cast<size_t>(std::max<uint64_t>(n, std::min<uint64_t>(want, available)));
+    }
+
+    // Keeps what a ReadSize() read brought in beyond the block itself.
+    void Store(uint64_t offset, std::string data) {
+        start_ = offset;
+        data_ = std::move(data);
+    }
+
+private:
+    size_t fixed_;
+    size_t max_auto_;
+    size_t auto_size_ = kInitialAutoSize;
+    int sequential_ = 0;
+    uint64_t next_ = 0;
+    uint64_t start_ = 0;
+    std::string data_;
+};
+
 class Table {
 public:
     // `cache_id` names this table's blocks in options.block_cache. 0 asks for
@@ -356,11 +423,14 @@ public:
     // Two-level iterator over all entries (encoded internal keys) in order.
     class Iterator {
     public:
-        // `limiter`, when set, is charged for every data block read from
-        // disk (not for cache hits).
-        explicit Iterator(const Table* table, bool fill_cache = true, RateLimiter* limiter = nullptr)
+        // `limiter`, when set, is charged for every byte read from disk
+        // (not for cache hits). `readahead_size` > 0 reads at least that
+        // much at a time from disk; 0 reads ahead once the iterator scans
+        // (see ReadaheadBuffer, Options::max_auto_readahead_size).
+        explicit Iterator(const Table* table, bool fill_cache = true, RateLimiter* limiter = nullptr,
+                          size_t readahead_size = 0)
             : table_(table), index_iter_(table, fill_cache), fill_cache_(fill_cache),
-              limiter_(limiter) {}
+              limiter_(limiter), readahead_(readahead_size, table->options_.max_auto_readahead_size) {}
 
         [[nodiscard]] bool Valid() const noexcept { return data_iter_ && data_iter_->Valid(); }
         [[nodiscard]] std::string_view key() const { return data_iter_->key(); }
@@ -407,7 +477,7 @@ public:
             }
             std::string_view handle_input = index_iter_.value();
             const BlockHandle handle = BlockHandle::DecodeFrom(handle_input);
-            data_block_ = table_->ReadDataBlock(handle, fill_cache_, limiter_);
+            data_block_ = table_->ReadDataBlock(handle, fill_cache_, limiter_, &readahead_);
             data_iter_.emplace(data_block_->NewIterator());
         }
 
@@ -435,13 +505,18 @@ public:
         IndexIterator index_iter_;
         bool fill_cache_;
         RateLimiter* limiter_;
+        ReadaheadBuffer readahead_;
         std::shared_ptr<const Block> data_block_;
         std::optional<Block::Iterator> data_iter_;
     };
 
-    [[nodiscard]] Iterator NewIterator(bool fill_cache = true, RateLimiter* limiter = nullptr) const {
-        return Iterator(this, fill_cache, limiter);
+    [[nodiscard]] Iterator NewIterator(bool fill_cache = true, RateLimiter* limiter = nullptr,
+                                       size_t readahead_size = 0) const {
+        return Iterator(this, fill_cache, limiter, readahead_size);
     }
+
+    // Reads of the table file so far (blocks, or readahead chunks).
+    [[nodiscard]] uint64_t FileReadCount() const noexcept { return file_->read_count(); }
 
 private:
     Table(std::unique_ptr<RandomAccessFile> file, Options options)
@@ -453,14 +528,30 @@ private:
     }
 
     // Reads a block and its trailer; verifies the checksum when asked.
-    std::string ReadBlock(const BlockHandle& handle, bool verify) const {
+    // With `readahead`, the block may come from (or the read refill) its
+    // buffer; `limiter` is charged for what is read from the file.
+    std::string ReadBlock(const BlockHandle& handle, bool verify, ReadaheadBuffer* readahead = nullptr,
+                          RateLimiter* limiter = nullptr) const {
         const uint64_t data_end = file_->size() - Footer::kEncodedLength;
         if (handle.offset > data_end || handle.size > data_end - handle.offset ||
             data_end - handle.offset - handle.size < kBlockTrailerSize) {
             throw CorruptionError("block handle out of range in " + file_->path().string());
         }
         const auto n = static_cast<size_t>(handle.size);
-        std::string data = file_->Read(handle.offset, n + kBlockTrailerSize);
+        std::string data;
+        if (readahead == nullptr || !readahead->Take(handle.offset, n + kBlockTrailerSize, &data)) {
+            const size_t want = readahead == nullptr ? n + kBlockTrailerSize
+                                                     : readahead->ReadSize(n + kBlockTrailerSize,
+                                                                           data_end - handle.offset);
+            if (limiter != nullptr) limiter->Request(want);
+            if (want > n + kBlockTrailerSize) {
+                std::string chunk = file_->Read(handle.offset, want);
+                data.assign(chunk, 0, n + kBlockTrailerSize);
+                readahead->Store(handle.offset, std::move(chunk));
+            } else {
+                data = file_->Read(handle.offset, want);
+            }
+        }
 
         const char type = data[n];
         if (verify) {
@@ -511,15 +602,17 @@ private:
     }
 
     std::shared_ptr<const Block> ReadDataBlock(const BlockHandle& handle, bool fill_cache,
-                                               RateLimiter* limiter = nullptr) const {
+                                               RateLimiter* limiter = nullptr,
+                                               ReadaheadBuffer* readahead = nullptr) const {
         BlockCache* cache = options_.block_cache.get();
         if (cache != nullptr) {
             if (auto block = cache->Lookup(cache_id_, handle.offset)) {
+                if (readahead != nullptr) readahead->Note(handle.offset, handle.size + kBlockTrailerSize);
                 return block;
             }
         }
-        if (limiter != nullptr) limiter->Request(handle.size + kBlockTrailerSize);
-        auto block = std::make_shared<const Block>(ReadBlock(handle, options_.verify_checksums));
+        auto block =
+                std::make_shared<const Block>(ReadBlock(handle, options_.verify_checksums, readahead, limiter));
         if (cache != nullptr && fill_cache) {
             cache->Insert(cache_id_, handle.offset, block, block->size());
         }

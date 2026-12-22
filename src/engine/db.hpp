@@ -135,6 +135,16 @@ struct Options {
     // See table/rate_limiter.hpp.
     std::shared_ptr<sstable::RateLimiter> rate_limiter;
 
+    // Compactions read each input table front to back: read this many bytes
+    // at a time from each instead of one data block per read. Every input
+    // table being merged holds a buffer this big while the compaction runs.
+    // 0 (the default): automatic readahead, like a scan (see
+    // ReadOptions::readahead_size). On local disks the operating system
+    // already reads ahead of sequential reads, and a fixed size measured no
+    // faster (docs/BENCHMARKS.md); set 1-2 MiB on storage where each read
+    // is a round trip (network block devices).
+    size_t compaction_readahead_size = 0;
+
     // Compress WAL records with this codec (zstd level from
     // table_options.zstd_level). Each record is compressed on its own, on
     // the write path: kSnappy costs little; kZstd shrinks a little more for
@@ -287,6 +297,14 @@ struct ReadOptions {
     // one-off bulk scans so they don't evict the blocks that hot reads use.
     // Blocks already cached are used either way.
     bool fill_cache = true;
+
+    // Iterators only: read at least this many bytes at a time from each
+    // table file while scanning, instead of one data block per read. 0
+    // (the default) reads ahead automatically once an iterator reads blocks
+    // back to back (see TableOptions max_auto_readahead_size). Worth
+    // setting to a few hundred KiB for long scans on disks where each read
+    // is expensive (network or spinning storage).
+    size_t readahead_size = 0;
 
     // Iterators only, with Options::prefix_extractor set: a Seek (or
     // SeekForPrev) to a key in the extractor's domain confines the iterator
