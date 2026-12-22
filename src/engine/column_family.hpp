@@ -77,6 +77,14 @@ struct FifoCompactionOptions {
     // applies to them. Checked after flushes, on CompactRange, and every
     // Options::periodic_work_interval while the DB is idle.
     uint64_t ttl_seconds = 0;
+    // Merge small level-0 tables so reads don't probe hundreds of them:
+    // once at least level0_file_num_compaction_trigger tables are smaller
+    // than target_file_size, the newest consecutive small tables are merged
+    // (until their sizes add up to target_file_size) into level 0. Only
+    // when nothing has to be deleted. A merged table keeps the oldest
+    // creation time of its inputs, so the TTL may drop newer data a little
+    // early, never late.
+    bool allow_compaction = false;
 };
 
 // Settings for CompactionStyle::kUniversal. The sorted runs are taken

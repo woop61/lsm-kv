@@ -564,8 +564,34 @@ inline std::optional<Compaction> PickFifoCompaction(const Version& version, cons
         c.inputs[0].push_back(t);
         total -= t->info.file_size;
     }
-    if (c.inputs[0].empty()) return std::nullopt;
-    return c;
+    if (!c.inputs[0].empty()) return c;
+    if (!f.allow_compaction) return std::nullopt;
+    // Every FIFO table is in level 0. Newest first: merge the newest run of
+    // consecutive small tables; the output sits where they were in age, so
+    // level 0 stays ordered.
+    std::vector<FileRef> l0 = version.levels[0];
+    std::stable_sort(l0.begin(), l0.end(), [](const FileRef& a, const FileRef& b) {
+        return a->info.max_sequence > b->info.max_sequence;
+    });
+    const uint64_t small = std::max<uint64_t>(options.target_file_size, 1);
+    const auto n_small = std::count_if(l0.begin(), l0.end(), [&](const FileRef& t) { return t->info.file_size < small; });
+    if (n_small < std::max(2, options.level0_file_num_compaction_trigger)) return std::nullopt;
+    for (size_t start = 0; start < l0.size(); ++start) {
+        std::vector<FileRef> run;
+        uint64_t bytes = 0;
+        for (size_t i = start; i < l0.size() && l0[i]->info.file_size < small && bytes < small; ++i) {
+            run.push_back(l0[i]);
+            bytes += l0[i]->info.file_size;
+        }
+        if (run.size() < 2) continue;
+        Compaction merge;
+        merge.universal = true;  // a window of L0 runs, output at their place in level 0
+        merge.level = 0;
+        merge.output_level = 0;
+        merge.inputs[0] = std::move(run);
+        return merge;
+    }
+    return std::nullopt;
 }
 
 // Decides, for each entry of a merged compaction input, whether any reader
