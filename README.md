@@ -32,7 +32,10 @@ An embedded key-value store for C++20, built as a log-structured merge tree
   writes (point reads and iterators), then commit atomically. Optimistic
   transactions fail cleanly at commit if another writer changed a key you
   wrote or read with `GetForUpdate`; a `TransactionDB` locks keys as they
-  are written instead, with lock timeouts and deadlock detection.
+  are written instead, with lock timeouts and deadlock detection, and
+  supports two-phase commit: a prepared transaction is durable in the WAL,
+  survives a crash with its locks, and is committed or rolled back after
+  recovery, so the store can take part in a distributed transaction.
 - **Read-only and secondary instances.** Any number of processes can open a
   database read-only next to the writer; a secondary instance follows the
   writer's flushes and compactions with `TryCatchUpWithPrimary`.
@@ -42,9 +45,12 @@ An embedded key-value store for C++20, built as a log-structured merge tree
 - **Bloom or ribbon filters, a block cache, and a cap on open files.**
   Ribbon filters reach the same false positive rate as Bloom filters in
   about 25% less space. Optional Snappy or zstd block compression. Prefix
-  filters let prefix seeks skip tables that don't have the prefix.
+  filters let prefix seeks skip tables that don't have the prefix. Large
+  tables can split their index and filter into partitions read on demand
+  through the block cache, so open tables pin only a small top-level index.
 - **Range deletes, batched reads and merges.** `DeleteRange` removes a key
-  range with one tombstone. `MultiGet` reads many keys from one consistent
+  range with one tombstone; `DeleteFilesInRange` also gives the space back
+  at once by dropping the tables inside the range. `MultiGet` reads many keys from one consistent
   view. `Merge` does read-modify-write (counters, appends) without reading
   first.
 - **Compaction hooks and throttling.** A compaction filter can drop or
@@ -155,13 +161,14 @@ every option and method.
 | `CreateColumnFamily(name, options)` / `DropColumnFamily(handle)` | Add an empty column family, or remove one and all its data, while the database is open. `GetColumnFamily(name)` and `DefaultColumnFamily()` return handles; every read, write, iterator, compaction and property call has an overload that takes one. |
 | `Put` / `Delete` / `Write(batch)` | Writes. `WriteOptions::sync` waits for `fdatasync`. |
 | `DeleteRange(begin, end)` | Deletes every key in `[begin, end)` with one range tombstone, whatever the range's size. |
+| `DeleteFilesInRange(begin, end)` | Same, then drops every level 1+ table that lies inside the range in one manifest edit, without reading it. `delete_range = false` only drops tables (older values in kept tables can show again; see `db.hpp`). |
 | `Merge(key, operand)` | Stores an operand. Readers and compaction combine operands through `Options::merge_operator`. See [`merge_operator.hpp`](src/engine/merge_operator.hpp). |
 | `Get(read_options, key)` | Point lookup. Returns `std::nullopt` if the key is missing or deleted. |
 | `MultiGet(read_options, keys)` | Many lookups from one consistent view, in one call. |
 | `NewIterator(read_options)` | Ordered iterator: `Seek`, `SeekForPrev`, `Next`, `Prev`, optional `[lower_bound, upper_bound)`. |
 | `GetSnapshot()` | Pins a consistent view. Read it with `ReadOptions::snapshot = s->sequence()`. |
 | `BeginTransaction()` | Optimistic transaction: `Get`, `GetForUpdate`, `Put`, `Delete`, `Merge`, `NewIterator`, `Commit`, `Rollback`. See [`transaction.hpp`](src/engine/transaction.hpp). |
-| `TransactionDB::Open(options, txn_db_options, dir)` | Pessimistic transactions: each write or `GetForUpdate` locks its key until commit or rollback. A lock waits up to `lock_timeout` (`TransactionLockTimeout`), and a wait that would close a cycle throws `TransactionDeadlock` at once. Savepoints, snapshots (`set_snapshot` turns a write after a concurrent change into `TransactionConflict`), column families. See [`transaction_db.hpp`](src/engine/transaction_db.hpp). |
+| `TransactionDB::Open(options, txn_db_options, dir)` | Pessimistic transactions: each write or `GetForUpdate` locks its key until commit or rollback. A lock waits up to `lock_timeout` (`TransactionLockTimeout`), and a wait that would close a cycle throws `TransactionDeadlock` at once. Savepoints, snapshots (`set_snapshot` turns a write after a concurrent change into `TransactionConflict`), column families. Two-phase commit: `SetName`, `Prepare`, then `Commit` or `Rollback`; after a crash, `GetPreparedTransactionNames` and `ResumePreparedTransaction` pick prepared transactions up again, locks included. See [`transaction_db.hpp`](src/engine/transaction_db.hpp). |
 | `DB::OpenForReadOnly(options, dir)` | Opens without the lock and without writing anything, next to a running writer if there is one. Sees the tables and WALs as they were at open. |
 | `DB::OpenAsSecondary(options, primary_dir)`, `TryCatchUpWithPrimary()` | A read-only instance that catches up with the writer on request: it re-reads the manifest and replays the newer WAL records, keeping the tables it reads open even after the writer deletes them. |
 | `IngestExternalFiles(files)` | Adds tables written by [`SstFileWriter`](src/engine/sst_file_writer.hpp), atomically, newer than every earlier write. |
@@ -185,6 +192,7 @@ every option and method.
 | `max_open_files` | 1000 | At most `max_open_files - 10` tables stay open. Keep it under `ulimit -n`. |
 | `table_options.compression` | Snappy if built in | `kNone`, `kSnappy` or `kZstd`, per block. |
 | `table_options.bloom_bits_per_key` | 10 | About 1% false positives. 0 turns filters off. |
+| `table_options.index_partition_size` | 0 (off) | Split each table's index into partitions of about this many bytes (4096 is a good start), and with `partition_filters` (default on) its filter too. Open tables then keep only a top-level index in memory; partitions go through the block cache. Older builds can't read such tables. |
 | `table_options.filter_type` | `kBloom` | `kRibbon`: the false positive rate of a Bloom filter with `bloom_bits_per_key` in about 25% less space, for more CPU while building tables. Both kinds are read whatever this says. |
 | `compaction.*` | | Style (`kLevel`, `kUniversal` or `kFifo`), L0 trigger (in universal style: the most sorted runs), level size budget and multiplier, target file size, `universal.*` (size ratio, merge width, size amplification limit) and `fifo.*` (`max_table_files_size`, `ttl_seconds`, `allow_compaction` to merge small level-0 tables); see [`column_family.hpp`](src/engine/column_family.hpp). |
 | `max_subcompactions` | 1 | Split one large compaction into up to this many key ranges compacted in parallel. |
@@ -241,8 +249,8 @@ work is retried. If flushes keep failing, writers stall and then throw
 
 | File | Contents |
 |---|---|
-| `NNNNNN.log` | WAL shared by every column family's memtable. CRC32-framed records; a batch is one record, and its updates of non-default families carry the family's id. |
-| `NNNNNN.sst` | Sorted table: data blocks, index, then meta blocks found through a metaindex (bloom filter, range tombstones, properties such as the prefix extractor's name), and a footer. Each block is checksummed; data blocks may be compressed. Format v1 tables (no metaindex) are still read. |
+| `NNNNNN.log` | WAL shared by every column family's memtable. CRC32-framed records; a batch is one record, and its updates of non-default families carry the family's id. Two-phase commit adds named prepare, commit and rollback records (older builds can't read a WAL that has them). |
+| `NNNNNN.sst` | Sorted table: data blocks, index, then meta blocks found through a metaindex (bloom filter, range tombstones, properties such as the prefix extractor's name), and a footer. Each block is checksummed; data blocks may be compressed. Format v3 tables have a partitioned index (and filter) under a top-level index; v1 tables (no metaindex) are still read. |
 | `NNNNNN.blob` | Blob file: large values, each record checksummed and optionally compressed, with its key. Tables point into it; it is deleted once no table does. |
 | `MANIFEST-NNNNNN` | Log of version edits: column families, live tables per family and level, the oldest WAL each family still needs, sequence. |
 | `CURRENT` | Name of the live manifest, replaced atomically. |
@@ -277,7 +285,7 @@ data take `--cf=NAME` to work on a column family other than the default.
 ## Testing
 
 ```sh
-ctest --test-dir build -j                          # everything (about 710 tests)
+ctest --test-dir build -j                          # everything (about 730 tests)
 ./build/unit_tests --gtest_filter='DiskError*'     # one area
 ```
 
