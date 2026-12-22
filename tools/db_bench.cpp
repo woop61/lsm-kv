@@ -10,6 +10,8 @@
 //            [--fifo_max_table_files_size=1073741824] [--fifo_ttl=0]
 //            [--column_families=1] [--max_subcompactions=1]
 //            [--enable_blob_files=false] [--min_blob_size=4096] [--blob_gc_age_cutoff=0.25]
+//            [--blob_gc_force_threshold=1.0] [--filter_type=bloom|ribbon] [--bloom_bits=10]
+//            [--fifo_allow_compaction=false]
 //
 // The write triggers default to 8 / 12, and for universal style to the
 // compaction trigger + 12 / + 20 (universal families stall on sorted runs
@@ -27,6 +29,8 @@
 //                        key with it (ReadOptions::prefix_same_as_start)
 //   prefixmiss           Seek to prefixes that fall between existing keys
 //                        and so match nothing: what prefix bloom filters skip
+//   readmissing          Get keys that sort between existing ones and are
+//                        absent: what the bloom or ribbon filter answers
 //   mergerandom          Merge (uint64 add) into num/10 random counters
 //   readwhilecompacting  readrandom while a full CompactRange runs in another
 //                        thread; with --compaction_rate the compaction is
@@ -95,6 +99,10 @@ struct Config {
     bool blob_files = false;
     size_t min_blob_size = 4096;
     double blob_gc_age_cutoff = 0.25;
+    double blob_gc_force_threshold = 1.0;
+    filter::FilterType filter_type = filter::FilterType::kBloom;
+    int bloom_bits = 10;
+    bool fifo_allow_compaction = false;
 };
 
 std::string Key(uint64_t k) {
@@ -155,6 +163,8 @@ public:
                 r = Fill(/*random=*/true, c_.num);
             } else if (name == "readrandom") {
                 r = Parallel([&](int t) { return ReadRandom(t); });
+            } else if (name == "readmissing") {
+                r = Parallel([&](int t) { return ReadRandom(t, /*missing=*/true); });
             } else if (name == "readseq") {
                 r = Scan(/*forward=*/true);
             } else if (name == "readreverse") {
@@ -212,6 +222,10 @@ private:
         o.blob.enable = c_.blob_files;
         o.blob.min_blob_size = c_.min_blob_size;
         o.blob.gc_age_cutoff = c_.blob_gc_age_cutoff;
+        o.blob.gc_force_threshold = c_.blob_gc_force_threshold;
+        o.table_options.filter_type = c_.filter_type;
+        o.table_options.bloom_bits_per_key = c_.bloom_bits;
+        o.compaction.fifo.allow_compaction = c_.fifo_allow_compaction;
         o.create_missing_column_families = true;
         if (c_.prefix_len > 0 && c_.prefix_bloom) o.prefix_extractor = sstable::NewFixedPrefixExtractor(c_.prefix_len);
         if (c_.compaction_rate > 0) {
@@ -322,13 +336,13 @@ private:
         return total;
     }
 
-    Result ReadRandom(int t) {
+    Result ReadRandom(int t, bool missing = false) {
         std::mt19937_64 rng(2000 + static_cast<uint64_t>(t));
         Result r;
         const uint64_t n = (c_.reads ? c_.reads : c_.num) / static_cast<uint64_t>(c_.threads);
         for (uint64_t i = 0; i < n; ++i) {
             const uint64_t k = rng() % c_.num;
-            const std::string key = Key(k);
+            const std::string key = missing ? Key(k) + "." : Key(k);  // "." sorts right after Key(k)
             if (auto v = db_->Get({}, CfOf(k), key)) {
                 ++r.found;
                 r.bytes += key.size() + v->size();
@@ -476,7 +490,7 @@ private:
 
     void Report(const std::string& name, const Result& r, double secs, const sstable::BlockCacheStats& before) {
         std::ostringstream extra;
-        if (name == "readrandom" || name == "seekrandom" || name == "multireadrandom" || name == "prefixscan" ||
+        if (name == "readrandom" || name == "readmissing" || name == "seekrandom" || name == "multireadrandom" || name == "prefixscan" ||
             name == "prefixmiss" || name == "readwhilecompacting") {
             extra << " (" << r.found << " of " << r.ops << " found)";
         }
@@ -590,7 +604,9 @@ int main(int argc, char** argv) {
                     "         [--fifo_max_table_files_size=1073741824] [--fifo_ttl=0]\n"
                     "         [--column_families=1] [--max_subcompactions=1]\n"
                     "         [--enable_blob_files=false] [--min_blob_size=4096] [--blob_gc_age_cutoff=0.25]\n"
-                    "Other benchmark names: multireadrandom, prefixscan, prefixmiss, mergerandom,\n"
+                    "         [--blob_gc_force_threshold=1.0] [--filter_type=bloom|ribbon] [--bloom_bits=10]\n"
+                    "         [--fifo_allow_compaction=false]\n"
+                    "Other benchmark names: multireadrandom, readmissing, prefixscan, prefixmiss, mergerandom,\n"
                     "readwhilecompacting, compact, ingest, txnrandom (see the top of tools/db_bench.cpp).\n");
             return 0;
         }
@@ -635,6 +651,15 @@ int main(int argc, char** argv) {
         c.blob_files = flags.Bool("enable_blob_files", false);
         c.min_blob_size = static_cast<size_t>(flags.Int("min_blob_size", 4096));
         c.blob_gc_age_cutoff = std::stod(flags.Str("blob_gc_age_cutoff", "0.25"));
+        c.blob_gc_force_threshold = std::stod(flags.Str("blob_gc_force_threshold", "1.0"));
+        const std::string filter_type = flags.Str("filter_type", "bloom");
+        if (filter_type == "ribbon") {
+            c.filter_type = filter::FilterType::kRibbon;
+        } else if (filter_type != "bloom") {
+            throw std::invalid_argument("unknown --filter_type " + filter_type);
+        }
+        c.bloom_bits = static_cast<int>(flags.Int("bloom_bits", 10));
+        c.fifo_allow_compaction = flags.Bool("fifo_allow_compaction", false);
         if (c.column_families < 1) throw std::invalid_argument("--column_families must be >= 1");
         if (c.batch_size == 0) throw std::invalid_argument("--batch_size must be positive");
         std::string db = flags.Str("db", "");

@@ -16,8 +16,8 @@ An embedded key-value store for C++20, built as a log-structured merge tree
   and dropped while the database is open.
 - **Leveled, universal or FIFO compaction on a thread pool.** Leveled keeps
   reads and space tight; universal (size-tiered) writes each byte fewer
-  times; FIFO never merges and simply deletes the oldest tables past a size
-  or age limit (logs, metrics). The style is chosen per column family and
+  times; FIFO deletes the oldest tables past a size or age limit (logs,
+  metrics), optionally merging small tables so reads stay fast. The style is chosen per column family and
   can change at runtime. Flushes never wait behind a compaction, several
   compactions run at once on key ranges that don't overlap, and one large
   compaction can be split into subcompactions that run in parallel. Writes
@@ -25,8 +25,9 @@ An embedded key-value store for C++20, built as a log-structured merge tree
 - **Key-value separation for large values.** Values above a size threshold
   go to blob files, and the tables keep a small pointer, so compactions move
   pointers instead of rewriting the values. Compactions relocate the live
-  values out of the oldest blob files, and a blob file is deleted as soon as
-  no table points into it.
+  values out of the oldest blob files, and out of any blob file that is
+  mostly garbage (the manifest tracks how much of each is still live); a
+  blob file is deleted as soon as no table points into it.
 - **Optimistic and pessimistic transactions.** Read your own uncommitted
   writes (point reads and iterators), then commit atomically. Optimistic
   transactions fail cleanly at commit if another writer changed a key you
@@ -38,9 +39,10 @@ An embedded key-value store for C++20, built as a log-structured merge tree
 - **Bulk loading.** `SstFileWriter` builds sorted tables outside the
   database; `IngestExternalFiles` adds them in one atomic step, straight
   into the deepest level they fit in.
-- **Bloom filters, a block cache, and a cap on open files.** Optional Snappy
-  or zstd block compression. Prefix bloom filters let prefix seeks skip
-  tables that don't have the prefix.
+- **Bloom or ribbon filters, a block cache, and a cap on open files.**
+  Ribbon filters reach the same false positive rate as Bloom filters in
+  about 25% less space. Optional Snappy or zstd block compression. Prefix
+  filters let prefix seeks skip tables that don't have the prefix.
 - **Range deletes, batched reads and merges.** `DeleteRange` removes a key
   range with one tombstone. `MultiGet` reads many keys from one consistent
   view. `Merge` does read-modify-write (counters, appends) without reading
@@ -182,11 +184,12 @@ every option and method.
 | `block_cache_size` | 8 MiB | Cache of uncompressed data blocks. Several DBs can share one through `table_options.block_cache`. |
 | `max_open_files` | 1000 | At most `max_open_files - 10` tables stay open. Keep it under `ulimit -n`. |
 | `table_options.compression` | Snappy if built in | `kNone`, `kSnappy` or `kZstd`, per block. |
-| `table_options.bloom_bits_per_key` | 10 | About 1% false positives. 0 turns bloom filters off. |
-| `compaction.*` | | Style (`kLevel`, `kUniversal` or `kFifo`), L0 trigger (in universal style: the most sorted runs), level size budget and multiplier, target file size, `universal.*` (size ratio, merge width, size amplification limit) and `fifo.*` (`max_table_files_size`, `ttl_seconds`); see [`column_family.hpp`](src/engine/column_family.hpp). |
+| `table_options.bloom_bits_per_key` | 10 | About 1% false positives. 0 turns filters off. |
+| `table_options.filter_type` | `kBloom` | `kRibbon`: the false positive rate of a Bloom filter with `bloom_bits_per_key` in about 25% less space, for more CPU while building tables. Both kinds are read whatever this says. |
+| `compaction.*` | | Style (`kLevel`, `kUniversal` or `kFifo`), L0 trigger (in universal style: the most sorted runs), level size budget and multiplier, target file size, `universal.*` (size ratio, merge width, size amplification limit) and `fifo.*` (`max_table_files_size`, `ttl_seconds`, `allow_compaction` to merge small level-0 tables); see [`column_family.hpp`](src/engine/column_family.hpp). |
 | `max_subcompactions` | 1 | Split one large compaction into up to this many key ranges compacted in parallel. |
 | `compaction.max_concurrent_compactions` | 0 (no limit) | Per column family: at most this many of its compactions run at once, leaving the other threads to other families. |
-| `blob.*` | off | Key-value separation, per column family: `enable`, `min_blob_size` (4 KiB), `blob_file_size` (256 MiB), `compression`, `gc_age_cutoff` (0.25: compactions relocate the values of the oldest quarter of blob files). See [`blob.hpp`](src/engine/blob.hpp). |
+| `blob.*` | off | Key-value separation, per column family: `enable`, `min_blob_size` (4 KiB), `blob_file_size` (256 MiB), `compression`, `gc_age_cutoff` (0.25: compactions relocate the values of the oldest quarter of blob files), `gc_force_threshold` (1 = off: a blob file whose garbage reaches this fraction has its tables compacted ahead of need). See [`blob.hpp`](src/engine/blob.hpp). |
 | `max_total_wal_size` | 4 × the write buffers | Once the WALs add up to more, the column families that keep the oldest one alive are flushed, so a rarely written family doesn't pin old WALs forever. |
 | `level0_slowdown_writes_trigger` / `level0_stop_writes_trigger` | 8 / 12 | Write throttling when L0 piles up. Universal families count sorted runs, so set these above their compaction trigger; FIFO families never stall on them. |
 | `periodic_work_interval` | 60 s | How often an idle background thread checks for time-based work (FIFO TTL). |
@@ -274,7 +277,7 @@ data take `--cf=NAME` to work on a column family other than the default.
 ## Testing
 
 ```sh
-ctest --test-dir build -j                          # everything (about 690 tests)
+ctest --test-dir build -j                          # everything (about 710 tests)
 ./build/unit_tests --gtest_filter='DiskError*'     # one area
 ```
 
@@ -344,15 +347,19 @@ CI runs on every pull request:
 features: `multireadrandom`, `prefixscan` and `prefixmiss` (with
 `--prefix_len`), `mergerandom`, `readwhilecompacting` (with
 `--compaction_rate`), `ingest` (bulk load through `SstFileWriter`) and
-`txnrandom` (optimistic transactions). `--compaction_style=fifo`,
-`--max_subcompactions`, `--column_families` and `--enable_blob_files`
-select the newer engine modes.
+`txnrandom` (optimistic transactions), `readmissing` (absent keys: what
+the filters answer). `--compaction_style=fifo` (with
+`--fifo_allow_compaction`), `--max_subcompactions`, `--column_families`,
+`--enable_blob_files` (with `--blob_gc_force_threshold`) and
+`--filter_type=ribbon` select the newer engine modes.
 
 [docs/BENCHMARKS.md](docs/BENCHMARKS.md) has measured numbers and what they
 mean: MultiGet, prefix bloom filters (seeks to absent prefixes are 4.5x
 faster), merge throughput, how accurately the compaction rate limiter
 holds its rate, the three compaction styles side by side, what
-subcompactions do to a full compaction, and blob files for 4 KiB values.
+subcompactions do to a full compaction, blob files for 4 KiB values and
+their garbage collection settings, ribbon against Bloom filters, and FIFO
+with and without merging.
 
 ## License
 
