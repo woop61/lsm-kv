@@ -3040,6 +3040,9 @@ std::optional<std::string> DB::GetProperty(ColumnFamilyHandle* column_family, st
     if (what == "approximate-memory-usage") {
         return std::to_string(mem_usage + imm_usage + cache.usage);
     }
+    if (what == "estimate-table-readers-mem") {
+        return std::to_string(table_cache_->PinnedMetadataBytes());
+    }
     if (what == "last-sequence") {
         return std::to_string(last_sequence);
     }

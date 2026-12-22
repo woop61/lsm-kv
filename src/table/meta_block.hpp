@@ -24,6 +24,8 @@ inline constexpr std::string_view kPropertiesBlockName = "properties";
 inline constexpr std::string_view kPropPrefixExtractor = "kv.prefix_extractor";      // name, absent = none
 inline constexpr std::string_view kPropWholeKeyFiltering = "kv.whole_key_filtering";  // "1" or "0"
 inline constexpr std::string_view kPropNumEntries = "kv.num_entries";
+inline constexpr std::string_view kPropIndexPartitions = "kv.index_partitions";      // decimal, v3 only
+inline constexpr std::string_view kPropPartitionedFilter = "kv.partitioned_filter";  // "1", v3 only
 inline constexpr std::string_view kPropNumRangeDeletions = "kv.num_range_deletions";
 inline constexpr std::string_view kPropColumnFamilyId = "kv.column_family.id";      // decimal
 inline constexpr std::string_view kPropColumnFamilyName = "kv.column_family.name";

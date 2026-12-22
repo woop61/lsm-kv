@@ -31,7 +31,9 @@ public:
         : options_(options),
           file_(path, options.rate_limiter.get()),
           data_block_(options.block_restart_interval),
-          index_block_(1) {
+          index_block_(1),
+          partitioned_(options.index_partition_size > 0),
+          partition_filters_(partitioned_ && options.partition_filters && options.bloom_bits_per_key > 0) {
         if (options_.block_size == 0) {
             throw std::invalid_argument("block_size must be positive");
         }
@@ -68,13 +70,16 @@ public:
             const std::string_view user_key = ExtractUserKey(internal_key);
             // Consecutive versions of one user key share a single filter
             // entry, and consecutive keys with one prefix share the prefix's.
-            if (options_.whole_key_filtering && (num_entries_ == 0 || ExtractUserKey(last_key_) != user_key)) {
+            // A key or prefix that continues into a new filter partition
+            // goes into that partition's filter too.
+            if (options_.whole_key_filtering &&
+                (num_entries_ == 0 || new_partition_ || ExtractUserKey(last_key_) != user_key)) {
                 filter_keys_.emplace_back(user_key);
             }
             const PrefixExtractor* extractor = options_.prefix_extractor.get();
             if (extractor != nullptr && extractor->InDomain(user_key)) {
                 const std::string_view prefix = extractor->Transform(user_key);
-                if (!has_last_prefix_ || prefix != last_prefix_) {
+                if (!has_last_prefix_ || new_partition_ || prefix != last_prefix_) {
                     filter_keys_.emplace_back(prefix);
                     last_prefix_.assign(prefix);
                     has_last_prefix_ = true;
@@ -82,6 +87,7 @@ public:
             }
         }
 
+        new_partition_ = false;
         last_key_.assign(internal_key);
         data_block_.Add(internal_key, value);
         ++num_entries_;
@@ -117,21 +123,52 @@ public:
             metaindex.emplace(std::string(name), std::move(encoded));
         };
 
-        // Index block first, right after the data: a reader that only wants
-        // the data needs nothing past it.
-        footer.index_handle = WriteRawBlock(index_block_.Finish());
+        auto filter_properties = [&] {
+            properties.emplace(std::string(kPropWholeKeyFiltering), options_.whole_key_filtering ? "1" : "0");
+            if (options_.prefix_extractor) {
+                properties.emplace(std::string(kPropPrefixExtractor), options_.prefix_extractor->Name());
+            }
+        };
+
+        if (partitioned_) {
+            // Partitions (and their filters), then the top-level index over
+            // them, right after the data: a reader that only wants the data
+            // needs nothing past the top-level index.
+            CutPartition();
+            BlockBuilder top(1);
+            std::string value;
+            for (const Partition& partition : partitions_) {
+                value.clear();
+                WriteRawBlock(partition.index).EncodeTo(value);
+                if (partition_filters_) {
+                    BlockBuilder filter_block(1);
+                    filter_block.Add("f", partition.filter);
+                    WriteRawBlock(filter_block.Finish()).EncodeTo(value);
+                }
+                top.Add(partition.last_key, value);
+            }
+            footer.version = kFormatVersionPartitioned;
+            footer.index_handle = WriteRawBlock(top.Finish());
+            properties.emplace(std::string(kPropIndexPartitions), std::to_string(partitions_.size()));
+            if (partition_filters_) {
+                properties.emplace(std::string(kPropPartitionedFilter), "1");
+                filter_properties();
+            }
+            partitions_.clear();
+            partitions_.shrink_to_fit();
+        } else {
+            // Index block first, right after the data.
+            footer.index_handle = WriteRawBlock(index_block_.Finish());
+        }
 
         // Filter block (only if it has something in it).
-        if (options_.bloom_bits_per_key > 0 && !filter_keys_.empty()) {
+        if (!partition_filters_ && options_.bloom_bits_per_key > 0 && !filter_keys_.empty()) {
             std::string filter;
             filter::CreateFilter(options_.filter_type, options_.bloom_bits_per_key, filter_keys_, filter);
             add_meta(kFilterBlockName, WriteRawBlock(filter));
             filter_keys_.clear();
             filter_keys_.shrink_to_fit();
-            properties.emplace(std::string(kPropWholeKeyFiltering), options_.whole_key_filtering ? "1" : "0");
-            if (options_.prefix_extractor) {
-                properties.emplace(std::string(kPropPrefixExtractor), options_.prefix_extractor->Name());
-            }
+            filter_properties();
         }
 
         if (!range_tombstones_.empty()) {
@@ -196,6 +233,29 @@ private:
         std::string handle_encoding;
         handle.EncodeTo(handle_encoding);
         index_block_.Add(last_key_, handle_encoding);
+        if (partitioned_ && index_block_.CurrentSizeEstimate() >= options_.index_partition_size) {
+            CutPartition();
+        }
+    }
+
+    // Closes the current index partition (and its filter: the keys added
+    // since the last cut are exactly those of its data blocks, since a data
+    // block is flushed right after the key that fills it).
+    void CutPartition() {
+        if (index_block_.empty()) return;
+        Partition partition;
+        partition.last_key = last_key_;
+        partition.index.assign(index_block_.Finish());
+        index_block_.Reset();
+        if (partition_filters_) {
+            if (!filter_keys_.empty()) {
+                filter::CreateFilter(options_.filter_type, options_.bloom_bits_per_key, filter_keys_,
+                                     partition.filter);
+            }
+            filter_keys_.clear();
+            new_partition_ = true;
+        }
+        partitions_.push_back(std::move(partition));
     }
 
     // Data blocks: compressed when that saves at least 1/8 of the block,
@@ -228,7 +288,16 @@ private:
     Options options_;
     WritableFile file_;
     BlockBuilder data_block_;
-    BlockBuilder index_block_;
+    BlockBuilder index_block_;  // the current partition when partitioned_
+    struct Partition {
+        std::string last_key;
+        std::string index;
+        std::string filter;  // empty: no filter keys (anything may match)
+    };
+    bool partitioned_;
+    bool partition_filters_;
+    bool new_partition_ = false;
+    std::vector<Partition> partitions_;
     std::vector<std::string> filter_keys_;
     std::string last_prefix_;
     bool has_last_prefix_ = false;

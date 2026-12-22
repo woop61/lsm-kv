@@ -821,6 +821,7 @@ public:
     //   "kv.sstables"                    every live table: level, number, size, key range
     //   "kv.num-files-at-level<N>"       number of tables in level N
     //   "kv.approximate-memory-usage"    bytes in memtables + block cache
+    //   "kv.estimate-table-readers-mem"  index + filter bytes pinned by open tables
     //   "kv.last-sequence"               sequence number of the latest write
     //   "kv.total-sst-size"              bytes of the column family's live tables
     //   "kv.num-blob-files"              blob files the column family's tables use

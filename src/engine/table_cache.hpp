@@ -95,6 +95,15 @@ public:
         return map_.contains(number);
     }
 
+    // Index and filter bytes the open tables hold in memory (see
+    // sstable::Table::PinnedMetadataBytes).
+    [[nodiscard]] uint64_t PinnedMetadataBytes() const {
+        std::lock_guard lock(mutex_);
+        uint64_t bytes = 0;
+        for (const Entry& e : lru_) bytes += e.table->PinnedMetadataBytes();
+        return bytes;
+    }
+
     [[nodiscard]] TableCacheStats Stats() const {
         std::lock_guard lock(mutex_);
         return TableCacheStats{hits_, opens_, evictions_, lru_.size(), capacity_};

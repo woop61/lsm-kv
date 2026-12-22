@@ -17,6 +17,25 @@
 // Version 1 (still readable) had only [data][filter][index][footer], and
 // its footer's first handle pointed at the filter instead of the metaindex.
 //
+// Version 3 is version 2 with a partitioned index (Options::
+// index_partition_size > 0); tables without one are still written as v2,
+// so builds that predate partitioning read them. In v3 the index is
+// split into partitions written after the data:
+//
+//   [filter partition 0][trailer]  (only with partitioned filters)
+//   [index partition 0][trailer]   same layout as a v2 index block
+//   ...
+//   [top-level index][trailer]     last internal key of each partition ->
+//                                  index partition BlockHandle, followed by
+//                                  the filter partition's BlockHandle when
+//                                  filters are partitioned
+//
+// and the footer's index handle points at the top-level index. A filter
+// partition is a one-entry block whose value is the filter over the user
+// keys (and/or prefixes) of that index partition's data blocks. Only the
+// top-level index stays in memory; partitions are read on demand through
+// the block cache.
+//
 // Block trailer: 1 byte compression type (0 = none, 1 = snappy, 2 = zstd)
 // + fixed32 CRC32 of (stored block contents || type byte). The checksum
 // covers the bytes as stored, so corruption is caught before decompression.
@@ -67,6 +86,19 @@ struct Options {
     // 30% less space, for more CPU while the table is built. Tables of
     // either kind are read whatever this says.
     filter::FilterType filter_type = filter::FilterType::kBloom;
+    // Split the index into partitions of about this many bytes, with a
+    // small top-level index over them (format v3). 0 keeps one index block.
+    // A table's index and filter are otherwise held in memory for as long
+    // as the table is open: about 1-2% of its size, which adds up with
+    // large tables and many open files. Partitions are read on demand
+    // through block_cache, so set one (with no cache every lookup reads
+    // its partition from disk). Older builds can't open v3 tables.
+    size_t index_partition_size = 0;
+    // With a partitioned index, also split the filter: one per index
+    // partition, read on demand like the partitions. A point lookup then
+    // reads one filter partition instead of keeping the whole filter in
+    // memory.
+    bool partition_filters = true;
     // Verify block checksums on every read.
     bool verify_checksums = true;
     // fsync the table file (and its directory on flush) before returning.
@@ -213,6 +245,7 @@ inline constexpr size_t kBlockTrailerSize = 1 + 4;  // type + crc32
 inline constexpr uint64_t kTableMagicNumber = 0x4c534d4b56535354ULL;  // "LSMKVSST"
 inline constexpr uint32_t kFormatVersionLegacy = 1;  // [data][filter][index]
 inline constexpr uint32_t kFormatVersion = 2;        // metaindex, see above
+inline constexpr uint32_t kFormatVersionPartitioned = 3;  // v2 + partitioned index
 
 struct Footer {
     static constexpr size_t kEncodedLength = 2 * BlockHandle::kMaxEncodedLength + 4 + 8;
@@ -239,7 +272,7 @@ struct Footer {
             throw CorruptionError("not an sstable (bad magic number)");
         }
         const uint32_t version = coding::DecodeFixed32(tail);
-        if (version != kFormatVersion && version != kFormatVersionLegacy) {
+        if (version != kFormatVersion && version != kFormatVersionLegacy && version != kFormatVersionPartitioned) {
             throw CorruptionError("unsupported sstable format version");
         }
         std::string_view handles = input.substr(0, 2 * BlockHandle::kMaxEncodedLength);
