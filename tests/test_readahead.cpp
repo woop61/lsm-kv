@@ -248,16 +248,17 @@ TEST(ReadaheadDbTest, ScansAndCompactionsGiveTheSameResultsWithAnySetting) {
         ScopedTempDir tmp;
         Options o;
         o.create_if_missing = true;
-        o.write_buffer_size = 64 * 1024;
+        o.write_buffer_size = 128 * 1024;
         o.compaction.max_bytes_for_level_base = 256 * 1024;
+        o.table_options.sync = false;
         o.compaction.target_file_size = 64 * 1024;
         o.table_options.block_size = 1024;
         o.compaction_readahead_size = compaction_readahead;
         auto db = DB::Open(o, tmp.path() / "db");
         std::mt19937 rng(5);
         std::map<std::string, std::string> model;
-        for (int i = 0; i < 20000; ++i) {
-            const int k = static_cast<int>(rng() % 5000);
+        for (int i = 0; i < 8000; ++i) {
+            const int k = static_cast<int>(rng() % 3000);
             if (rng() % 10 == 0) {
                 db->Delete({}, Key(k));
                 model.erase(Key(k));

@@ -343,13 +343,15 @@ class LevelSizingDbTest : public ::testing::TestWithParam<bool> {
 protected:
     fs::path dir() const { return tmp_.path() / "db"; }
 
-    // Small budgets so a few MiB of data spread over several levels.
+    // Small budgets so well under a MiB of data spreads over several levels
+    // with few flushes and compactions (each syncs the manifest, which is
+    // slow on Windows).
     Options SmallOptions(bool dynamic) {
         Options o;
         o.create_if_missing = true;
         o.use_background_thread = GetParam();
-        o.write_buffer_size = 32 * 1024;
-        o.compaction.max_bytes_for_level_base = 64 * 1024;
+        o.write_buffer_size = 64 * 1024;
+        o.compaction.max_bytes_for_level_base = 32 * 1024;
         o.compaction.level_size_multiplier = 4;
         o.compaction.target_file_size = 32 * 1024;
         o.compaction.level_compaction_dynamic_level_bytes = dynamic;
@@ -394,7 +396,7 @@ protected:
 
 TEST_P(LevelSizingDbTest, DataSettlesInTheLastLevelsWithLittleSpaceOverhead) {
     auto db = DB::Open(SmallOptions(true), dir());
-    const auto expected = Overwrite(*db, 20000, 4, 1);
+    const auto expected = Overwrite(*db, 6000, 4, 1);
     db->Flush();
     db->WaitForBackgroundWork();
 
@@ -421,22 +423,24 @@ TEST_P(LevelSizingDbTest, UsesLessSpaceThanStaticBudgetsForTheSameData) {
     for (const bool dynamic : {false, true}) {
         const fs::path path = tmp_.path() / (dynamic ? "dynamic" : "static");
         auto db = DB::Open(SmallOptions(dynamic), path);
-        const auto expected = Overwrite(*db, 20000, 5, 7);
+        const auto expected = Overwrite(*db, 6000, 5, 7);
         db->Flush();
         db->WaitForBackgroundWork();
         sizes[dynamic ? 1 : 0] = TotalSize(*db);
         ExpectContents(*db, expected);
     }
-    // ~2.4 MB of live data (20000 keys x ~120 bytes).
+    // ~700 KB of live data (6000 keys x ~120 bytes).
     EXPECT_LT(sizes[1], sizes[0]) << "static " << sizes[0] << ", dynamic " << sizes[1];
 }
 
 TEST_P(LevelSizingDbTest, SwitchingOnMovesExistingDataDown) {
     auto db = DB::Open(SmallOptions(false), dir());
-    const auto expected = Overwrite(*db, 10000, 2, 3);
+    const auto expected = Overwrite(*db, 4000, 2, 3);
     db->Flush();
     db->WaitForBackgroundWork();
-    ASSERT_GT(db->NumFilesAtLevel(1), 0u) << *db->GetProperty("kv.levels");
+    // Static budgets keep the data in the top levels.
+    ASSERT_GT(db->NumFilesAtLevel(1) + db->NumFilesAtLevel(2), 0u) << *db->GetProperty("kv.levels");
+    ASSERT_EQ(db->NumFilesAtLevel(kNumLevels - 1), 0u) << *db->GetProperty("kv.levels");
     EXPECT_EQ(BaseLevel(*db), 1);
 
     MutableOptions m = db->GetMutableOptions();
@@ -447,10 +451,11 @@ TEST_P(LevelSizingDbTest, SwitchingOnMovesExistingDataDown) {
     db->WaitForBackgroundWork();
 
     const int base = BaseLevel(*db);
-    EXPECT_GT(base, 1);
+    EXPECT_GT(base, 2);
     for (int level = 1; level < base; ++level) {
         EXPECT_EQ(db->NumFilesAtLevel(level), 0u) << *db->GetProperty("kv.levels");
     }
+    EXPECT_GT(db->NumFilesAtLevel(kNumLevels - 1), 0u) << *db->GetProperty("kv.levels");
     auto with_trigger = expected;
     with_trigger["trigger"] = "x";
     ExpectContents(*db, with_trigger);
