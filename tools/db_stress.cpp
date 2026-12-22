@@ -145,6 +145,17 @@ Options MakeOptions(const Config& c, sstable::CompressionType codec) {
     }
     o.compaction.target_file_size = 4 * c.write_buffer_size;
     o.compaction.max_bytes_for_level_base = 4 * c.write_buffer_size;
+    // Half the seeds size levels from the bottom up (level 0 then skips the
+    // unused levels), and every fifth rewrites tables older than 3 s, which
+    // adds in-place and forced compactions beside the usual ones.
+    o.compaction.level_compaction_dynamic_level_bytes = c.seed % 4 >= 2;
+    if (c.seed % 5 == 0) {
+        o.compaction.periodic_compaction_seconds = 3;
+        o.periodic_work_interval = std::chrono::milliseconds(500);
+    }
+    // A third of the seeds read compaction inputs 64 KiB at a time (the
+    // rest read ahead automatically, like every scan).
+    if (c.seed % 3 == 1) o.compaction_readahead_size = 64 * 1024;
     o.max_subcompactions = 3;  // big compactions run in pieces, on threads of their own
     return o;
 }

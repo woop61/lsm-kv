@@ -101,6 +101,13 @@ struct Options {
     bool partition_filters = true;
     // Verify block checksums on every read.
     bool verify_checksums = true;
+    // Iterators that read data blocks from disk one after another (a scan)
+    // start reading ahead after the second such block: 8 KiB at first,
+    // doubling with each read up to this many bytes, so one read brings in
+    // the next several blocks. A seek elsewhere starts over. 0 turns it off.
+    // ReadOptions::readahead_size and Options::compaction_readahead_size
+    // set a fixed size instead.
+    size_t max_auto_readahead_size = 256 * 1024;
     // fsync the table file (and its directory on flush) before returning.
     bool sync = true;
     // Codec for data blocks written from now on. Reading handles any codec

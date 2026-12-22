@@ -237,14 +237,16 @@ void DB::SetOptions(const MutableOptions& options) {
     Logf(log(),
          "SetOptions: write_buffer_size=%zu max_immutable_memtables=%zu l0_slowdown=%d l0_stop=%d "
          "disable_auto_compactions=%d max_background_compactions=%d max_subcompactions=%d l0_trigger=%d "
-         "level_base=%llu multiplier=%d target_file_size=%llu",
+         "level_base=%llu multiplier=%d target_file_size=%llu dynamic_level_bytes=%d periodic_compaction=%llus",
          options.write_buffer_size, options.max_immutable_memtables, options.level0_slowdown_writes_trigger,
          options.level0_stop_writes_trigger, options.disable_auto_compactions ? 1 : 0,
          options.max_background_compactions, options.max_subcompactions,
          options.compaction.level0_file_num_compaction_trigger,
          static_cast<unsigned long long>(options.compaction.max_bytes_for_level_base),
          options.compaction.level_size_multiplier,
-         static_cast<unsigned long long>(options.compaction.target_file_size));
+         static_cast<unsigned long long>(options.compaction.target_file_size),
+         options.compaction.level_compaction_dynamic_level_bytes ? 1 : 0,
+         static_cast<unsigned long long>(options.compaction.periodic_compaction_seconds));
     {
         std::unique_lock lock(mutex_);  // writers stalled on the old limits re-check
     }
@@ -2089,6 +2091,10 @@ std::optional<std::pair<ColumnFamilyData*, Compaction>> DB::PickCompactionLocked
             c = PickFifoCompaction(*version, cm->compaction, NowSeconds(), &cfd->compactions);
         } else {
             c = PickCompaction(*version, cm->compaction, cfd->compact_pointers, &cfd->compactions);
+            // Nothing is over budget: rewrite what is past its age.
+            if (!c && cm->compaction.periodic_compaction_seconds > 0) {
+                c = PickPeriodicCompaction(*version, cm->compaction, NowSeconds(), &cfd->compactions);
+            }
         }
         // Nothing is due: collect blob files that are mostly garbage.
         const bool universal = cm->compaction.style == CompactionStyle::kUniversal;
@@ -2255,7 +2261,7 @@ std::unique_ptr<DBIterator> DB::NewIterator(const ReadOptions& options, ColumnFa
     ReadView view = GetReadView(options, cfd);
     return NewDBIterator(view.memtables, view.version, view.snapshot, options.lower_bound, options.upper_bound,
                          options.fill_cache, options_.table_options.prefix_extractor, options.prefix_same_as_start,
-                         cfd.options.merge_operator, &blob_resolver_);
+                         cfd.options.merge_operator, &blob_resolver_, options.readahead_size);
 }
 
 SequenceNumber DB::LastSequence() const {
@@ -2482,9 +2488,11 @@ void DB::RunCompactionLocked(std::unique_lock<std::mutex>& work, ColumnFamilyDat
         std::vector<SequenceNumber> snapshots = LiveSnapshotSequences();
         uint64_t target_file_size = 0;
         int max_subcompactions = 1;
+        bool record_write_time = false;
         {
             std::lock_guard lock(mutable_mutex_);
             target_file_size = cfd.mutable_options.compaction.target_file_size;
+            record_write_time = cfd.mutable_options.compaction.periodic_compaction_seconds > 0;
             max_subcompactions = mutable_.max_subcompactions;
         }
         BlobSettings blob_settings = BlobSettingsFor(cfd, base.get());
@@ -2495,7 +2503,7 @@ void DB::RunCompactionLocked(std::unique_lock<std::mutex>& work, ColumnFamilyDat
                                    [this] { return next_file_number_++; }, [this] { return ShuttingDown(); },
                                    CompactionHooks{cfd.options.merge_operator.get(),
                                                    cfd.options.compaction_filter.get(), options_.rate_limiter,
-                                                   &blob_settings},
+                                                   &blob_settings, options_.compaction_readahead_size},
                                    subcompactions);
         FaultPoint("compaction:after_tables_written");
         try {
@@ -2512,10 +2520,12 @@ void DB::RunCompactionLocked(std::unique_lock<std::mutex>& work, ColumnFamilyDat
                     }
                 }
             }
-            if (creation_time == 0) creation_time = NowSeconds();
+            const uint64_t now = NowSeconds();
+            if (creation_time == 0) creation_time = now;
             for (size_t i = 0; i < result.outputs.size(); ++i) {
                 const auto& meta = result.outputs[i];
                 TableFileInfo out = TableFileInfo::FromMeta(meta, c.output_level, cfd.id, creation_time);
+                if (record_write_time && now != creation_time) out.write_time = now;
                 out.blob_files = result.output_blob_refs.at(i).files;
                 out.blob_bytes = result.output_blob_refs.at(i).bytes;
                 added.push_back(OpenTable(out));
@@ -2975,7 +2985,13 @@ void DB::CompactLevel(int level, ColumnFamilyHandle* column_family) {
     if (files.empty()) {
         return;
     }
-    Compaction c = SetupCompaction(*cfd.current, level, files);
+    CompactionOptions co;
+    {
+        std::lock_guard lock(mutable_mutex_);
+        co = cfd.mutable_options.compaction;
+    }
+    const int base_level = co.style == CompactionStyle::kLevel ? ComputeLevelTargets(*cfd.current, co).base_level : 1;
+    Compaction c = SetupCompaction(*cfd.current, level, files, base_level);
     c.column_family = cfd.id;
     RunCompactionLocked(work, cfd, c, /*manual=*/true);
 }
@@ -3037,13 +3053,22 @@ void DB::CompactRange(ColumnFamilyHandle* column_family, std::optional<std::stri
         // non-empty one have nothing to merge with, so the range stops
         // there. Level 0 always goes at least to level 1 (L0 tables overlap
         // each other, L1 tables don't).
+        // With dynamic level sizing, level 0 goes to the base level.
+        CompactionOptions co;
+        {
+            std::lock_guard lock(mutable_mutex_);
+            co = cfd.mutable_options.compaction;
+        }
+        const int base_level = ComputeLevelTargets(*cfd.current, co).base_level;
         max_level = std::max(1, cfd.current->MaxLevelWithFiles());
         for (int level = 0; level < max_level; ++level) {
             std::vector<FileRef> inputs = cfd.current->Overlapping(level, begin, end);
             if (inputs.empty()) {
                 continue;
             }
-            run(SetupCompaction(*cfd.current, level, std::move(inputs)));
+            Compaction c = SetupCompaction(*cfd.current, level, std::move(inputs), base_level);
+            max_level = std::max(max_level, c.output_level);
+            run(std::move(c));
         }
     }
 
@@ -3131,6 +3156,17 @@ std::optional<std::string> DB::GetProperty(ColumnFamilyHandle* column_family, st
     }
     if (what == "estimate-table-readers-mem") {
         return std::to_string(table_cache_->PinnedMetadataBytes());
+    }
+    if (what == "base-level") {
+        // Leveled style: the level that level 0 compacts into (1 unless
+        // level_compaction_dynamic_level_bytes is on).
+        CompactionOptions co;
+        {
+            std::lock_guard lock(mutable_mutex_);
+            co = cfd.mutable_options.compaction;
+        }
+        if (co.style != CompactionStyle::kLevel) return std::string("1");
+        return std::to_string(ComputeLevelTargets(*version, co).base_level);
     }
     if (what == "last-sequence") {
         return std::to_string(last_sequence);

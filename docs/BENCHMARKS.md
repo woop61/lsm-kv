@@ -491,3 +491,53 @@ one zstd context, without which zstd ran at 41,600 ops/s). Snappy is
 nearly free and gets most of the saving; zstd squeezes a little more out
 of large records at a real CPU cost. With small records the 6-byte record
 header and the codec's own framing eat into the gain.
+
+## Dynamic level sizing
+
+`fillrandom` then `overwrite` of 3,000,000 keys with 100-byte values,
+uncompressed, 4 MiB write buffer, default level budgets (10 MiB base,
+multiplier 10):
+
+| `--dynamic_level_bytes` | phase | ops/s | levels (files) | tables on disk | write amp |
+|---|---|---:|---|---:|---:|
+| false | fillrandom | 188,700 | L1 5, L2 55, L3 69 | 248.9 MB | 6.74 |
+| | overwrite | 165,000 | L0 3, L1 4, L2 52, L3 105 | 328.3 MB | 7.71 |
+| true | fillrandom | 221,000 | L4 1, L5 9, L6 110 | 224.9 MB | 7.12 |
+| | overwrite | 189,100 | L4 1, L5 11, L6 107 | 240.3 MB | 7.94 |
+
+The live data is about 230 MB. With static budgets, level 2 (budget
+100 MiB) holds about as much as the last level, and every key overwritten
+since that data moved down is stored twice: the database ends 40% larger
+than its data. Sized from the bottom up, 90% of the data is in the last
+level and the overhead is about 4%. Writes were 15% faster too, mostly from
+fewer write stalls (level 0 compacts into a small base level instead of a
+level 1 that overlaps everything). Write amplification is about the same.
+
+When the data fits under one static level budget (a 1,200,000-key run,
+90 MB), both settings end with the same shape and size: static budgets
+only go wrong once the last level is small next to the one above it.
+
+## Readahead
+
+`readseq` over the 2,000,000-key database (snappy, 4 KiB blocks, 8 MiB
+block cache), two runs each. "Cold" runs first evicted the table files from
+the page cache with `posix_fadvise(POSIX_FADV_DONTNEED)`:
+
+| setting | warm page cache, ops/s | cold, ops/s |
+|---|---:|---:|
+| `--max_auto_readahead_size=0` (off) | 2,767,000 / 2,859,000 | 2,252,000 / 2,110,000 |
+| automatic (default, up to 256 KiB) | 2,787,000 / 2,886,000 | 2,049,000 / 2,213,000 |
+| `--readahead_size=1048576` | 2,761,000 / 2,820,000 | 2,444,000 / 2,490,000 |
+
+A whole-database `compact` from a cold page cache took 1.58-1.66 s with
+automatic readahead and 1.58-1.93 s with `--compaction_readahead_size=1048576`.
+
+- **The reads go away:** a scan of one table reads the file about 15 times
+  instead of once per block (~800 times in the unit test).
+- **Little gets faster on this machine.** The kernel already reads ahead
+  of sequential `pread`s, so the saved system calls hardly show; only a
+  fixed 1 MiB readahead on cold files gained 10-15%. The option is for
+  storage where every read is a round trip (network block devices, some
+  cloud volumes), which is why compaction readahead defaults to automatic
+  rather than a fixed size: a fixed buffer per input table costs memory for
+  no gain on local disks.
