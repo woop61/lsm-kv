@@ -39,6 +39,27 @@ struct CompactionOptions {
     // the budget of level n.
     uint64_t max_bytes_for_level_base = 10 * 1024 * 1024;
     int level_size_multiplier = 10;
+    // Leveled style: size the levels from the bottom up. The last level's
+    // budget is whatever it holds, each level above gets 1/multiplier of
+    // the one below, and the levels whose budget would fall below
+    // max_bytes_for_level_base / multiplier stay empty: level 0 compacts
+    // straight into the first level in use (the "base level"). About 90%
+    // of the data then sits in the last level, so obsolete versions in the
+    // levels above can waste at most ~11% of the space, however much data
+    // there is. With the default (false), budgets grow from level 1 down
+    // and a last level that is mostly empty can leave the database several
+    // times larger than its live data.
+    //
+    // Can be switched either way at any time (also with SetOptions): data
+    // in levels above the base level is moved down by normal compactions.
+    bool level_compaction_dynamic_level_bytes = false;
+    // Leveled style, 0 = off: a table that was written more than this many
+    // seconds ago is compacted again (into the next level, or in place in
+    // the last level) even if no level is over budget, so that tombstones,
+    // compaction filters (such as a TTL) and blob garbage collection reach
+    // data that sits untouched in a level nobody compacts. Checked on every
+    // compaction pick and every Options::periodic_work_interval.
+    uint64_t periodic_compaction_seconds = 0;
     // Compaction output is cut into tables of about this size.
     uint64_t target_file_size = 2 * 1024 * 1024;
     // CompactionStyle::kUniversal only (see column_family.hpp).
@@ -56,6 +77,47 @@ inline uint64_t MaxBytesForLevel(const CompactionOptions& options, int level) {
     uint64_t bytes = options.max_bytes_for_level_base;
     for (int l = 1; l < level; ++l) bytes *= static_cast<uint64_t>(options.level_size_multiplier);
     return bytes;
+}
+
+// Size budget of each level of a leveled-style version.
+struct LevelTargets {
+    // Where level 0 compacts to. Levels between 1 and this one are not in
+    // use (budget 0): whatever is left there is moved down.
+    int base_level = 1;
+    // Budget of each level >= base_level; the last level's is informational
+    // (it can't push data anywhere, so it never scores).
+    std::array<uint64_t, kNumLevels> max_bytes{};
+};
+
+inline LevelTargets ComputeLevelTargets(const Version& version, const CompactionOptions& options) {
+    LevelTargets t;
+    if (!options.level_compaction_dynamic_level_bytes) {
+        for (int level = 1; level < kNumLevels; ++level) {
+            t.max_bytes[static_cast<size_t>(level)] = MaxBytesForLevel(options, level);
+        }
+        return t;
+    }
+    // From the bottom up: the last level's budget is the most any level
+    // holds (normally the last level itself; while data is still being
+    // moved down after the option was switched on, a level above can hold
+    // more). Each level above gets 1/multiplier of the one below, until a
+    // budget is no larger than max_bytes_for_level_base: that level is the
+    // base level. Its budget is kept above base / multiplier so that a
+    // tiny last level doesn't push the base level's budget to almost 0.
+    const uint64_t base = options.max_bytes_for_level_base;
+    const auto multiplier = static_cast<uint64_t>(std::max(1, options.level_size_multiplier));
+    uint64_t largest = 0;
+    for (int level = 1; level < kNumLevels; ++level) largest = std::max(largest, version.LevelBytes(level));
+    int level = kNumLevels - 1;
+    uint64_t budget = std::max<uint64_t>(largest, 1);
+    t.max_bytes[static_cast<size_t>(level)] = budget;
+    while (level > 1 && budget > base) {
+        budget /= multiplier;
+        --level;
+        t.max_bytes[static_cast<size_t>(level)] = std::max(budget, base / multiplier + 1);
+    }
+    t.base_level = level;
+    return t;
 }
 
 // What one compaction reads: tables from `level` and the overlapping tables
@@ -81,11 +143,15 @@ struct Compaction {
     // Picked by PickBlobGcCompaction: blob files (ascending) whose live
     // values this compaction relocates, on top of the age-based ones.
     std::vector<uint64_t> blob_gc_files;
+    // Picked because its input was older than periodic_compaction_seconds:
+    // it must rewrite the data, never just move the table.
+    bool periodic = false;
 
-    // A single table that overlaps nothing in the next level can simply be
-    // re-labelled with the next level: no data needs to be rewritten.
+    // A single table that overlaps nothing in the output level can simply
+    // be re-labelled with that level: no data needs to be rewritten.
     [[nodiscard]] bool IsTrivialMove() const {
-        return !universal && !deletion && output_level != level && inputs[0].size() == 1 && inputs[1].empty();
+        return !universal && !deletion && !periodic && output_level != level && inputs[0].size() == 1 &&
+               inputs[1].empty();
     }
 
     [[nodiscard]] uint64_t InputBytes() const {
@@ -109,13 +175,18 @@ inline std::pair<std::string, std::string> KeyRange(const std::vector<FileRef>& 
 }
 
 // Builds a compaction of `level_inputs` (tables of `level`): adds the
-// overlapping tables of the next level.
+// overlapping tables of the output level, which is the next level.
 //
 // Level-0 inputs are first widened to every L0 table that overlaps them
 // (repeated until nothing changes). Otherwise an older L0 table left behind
 // could hold a version of a key that is older than the one moved down, and
 // would shadow it, because L0 is searched before L1.
-inline Compaction SetupCompaction(const Version& version, int level, std::vector<FileRef> level_inputs) {
+//
+// Level 0 compacts into `base_level` (see LevelTargets) instead of level 1
+// when no level in between holds any of the input range; otherwise into the
+// first level that does, so that newer data never ends up below older data.
+inline Compaction SetupCompaction(const Version& version, int level, std::vector<FileRef> level_inputs,
+                                  int base_level = 1) {
     Compaction c;
     c.level = level;
     c.output_level = level + 1;
@@ -126,10 +197,18 @@ inline Compaction SetupCompaction(const Version& version, int level, std::vector
             if (widened.size() == level_inputs.size()) break;
             level_inputs = std::move(widened);
         }
+        const auto [smallest, largest] = KeyRange(level_inputs);
+        c.output_level = std::clamp(base_level, 1, kNumLevels - 1);
+        for (int l = 1; l < c.output_level; ++l) {
+            if (!version.Overlapping(l, smallest, largest).empty()) {
+                c.output_level = l;
+                break;
+            }
+        }
     }
     c.inputs[0] = std::move(level_inputs);
     const auto [smallest, largest] = KeyRange(c.inputs[0]);
-    c.inputs[1] = version.Overlapping(level + 1, smallest, largest);
+    c.inputs[1] = version.Overlapping(c.output_level, smallest, largest);
     return c;
 }
 
@@ -163,7 +242,10 @@ inline std::pair<std::string, std::string> CompactionRange(const Compaction& c) 
 //   * they share no input table, and
 //   * they don't write to the same level over overlapping key ranges (each
 //     one's outputs stay within its input range, so their outputs can't
-//     overlap each other), and
+//     overlap each other), and a level-0 compaction that skips empty levels
+//     on its way to the base level (see SetupCompaction) doesn't pass over
+//     a level that another one is writing to in its range (that older data
+//     would end up above the newer data), and
 //   * at most one of them reads level 0 (L0 tables overlap one another, and
 //     the older ones must reach level 1 first).
 // That is enough for both to commit in either order onto whatever Version
@@ -183,7 +265,8 @@ public:
         const auto [smallest, largest] = CompactionRange(c);
         for (const Running& r : running_) {
             if (c.level == 0 && r.level == 0) return true;
-            if (c.output_level == r.output_level && RangeOverlaps(r.smallest, r.largest, smallest, largest)) {
+            if (SpansMeet(c.level, c.output_level, r.level, r.output_level) &&
+                RangeOverlaps(r.smallest, r.largest, smallest, largest)) {
                 return true;
             }
         }
@@ -220,6 +303,15 @@ private:
         std::vector<uint64_t> numbers;
     };
 
+    // The levels a compaction writes to or passes over: its output level,
+    // and for one that skips levels, every level between its input level
+    // and its output level.
+    static bool SpansMeet(int level_a, int output_a, int level_b, int output_b) {
+        const int low_a = std::min(level_a + 1, output_a);
+        const int low_b = std::min(level_b + 1, output_b);
+        return low_a <= output_b && low_b <= output_a;
+    }
+
     static std::vector<uint64_t> Numbers(const Compaction& c) {
         std::vector<uint64_t> out;
         for (const auto& which : c.inputs) {
@@ -233,11 +325,13 @@ private:
 };
 
 // Score of a level: how far over its budget it is. >= 1 means it needs a
-// compaction. The last level has no budget (nowhere to push data to).
-// Tables that running compactions (`busy`) are already moving out of the
-// level don't count: they are being taken care of.
+// compaction. The last level has no budget (nowhere to push data to), and
+// anything left in a level above the base level (see LevelTargets) scores
+// at least 1, so it gets moved down. Tables that running compactions
+// (`busy`) are already moving out of the level don't count: they are being
+// taken care of. `targets` defaults to ComputeLevelTargets(version, options).
 inline double LevelScore(const Version& version, const CompactionOptions& options, int level,
-                         const CompactionsInProgress* busy = nullptr) {
+                         const CompactionsInProgress* busy = nullptr, const LevelTargets* targets = nullptr) {
     const auto& files = version.levels[static_cast<size_t>(level)];
     if (level == 0) {
         size_t n = 0;
@@ -249,7 +343,16 @@ inline double LevelScore(const Version& version, const CompactionOptions& option
     for (const FileRef& f : files) {
         if (busy == nullptr || !busy->IsBusy(f->info.number)) bytes += f->info.file_size;
     }
-    return static_cast<double>(bytes) / static_cast<double>(MaxBytesForLevel(options, level));
+    LevelTargets computed;
+    if (targets == nullptr) {
+        computed = ComputeLevelTargets(version, options);
+        targets = &computed;
+    }
+    if (level < targets->base_level) {
+        if (bytes == 0) return 0.0;
+        return std::max(1.0, static_cast<double>(bytes) / static_cast<double>(options.max_bytes_for_level_base));
+    }
+    return static_cast<double>(bytes) / static_cast<double>(targets->max_bytes[static_cast<size_t>(level)]);
 }
 
 // Picks the most urgent compaction that doesn't conflict with the running
@@ -260,9 +363,10 @@ inline double LevelScore(const Version& version, const CompactionOptions& option
 inline std::optional<Compaction> PickCompaction(const Version& version, const CompactionOptions& options,
                                                 CompactPointers& pointers,
                                                 const CompactionsInProgress* busy = nullptr) {
+    const LevelTargets targets = ComputeLevelTargets(version, options);
     std::vector<std::pair<double, int>> candidates;
     for (int level = 0; level < kNumLevels - 1; ++level) {
-        const double score = LevelScore(version, options, level, busy);
+        const double score = LevelScore(version, options, level, busy, &targets);
         if (score >= 1.0) candidates.emplace_back(score, level);
     }
     // Highest score first; on a tie the shallower level (as before).
@@ -272,7 +376,7 @@ inline std::optional<Compaction> PickCompaction(const Version& version, const Co
     for (const auto& [score, level] : candidates) {
         const auto& files = version.levels[static_cast<size_t>(level)];
         if (level == 0) {
-            Compaction c = SetupCompaction(version, 0, files);
+            Compaction c = SetupCompaction(version, 0, files, targets.base_level);
             if (busy == nullptr || !busy->Conflicts(c)) return c;
             continue;
         }
@@ -291,6 +395,48 @@ inline std::optional<Compaction> PickCompaction(const Version& version, const Co
             pointer = std::string(chosen->largest_user_key());
             return c;
         }
+    }
+    return std::nullopt;
+}
+
+// When a table was last written: compaction outputs record it apart from
+// creation_time (which they inherit from their oldest input, see
+// TableFileInfo::write_time); older tables only have creation_time.
+inline uint64_t TableWriteTime(const TableFileInfo& info) {
+    return info.write_time != 0 ? info.write_time : info.creation_time;
+}
+
+// Periodic compaction (CompactionOptions::periodic_compaction_seconds):
+// the table written longest ago, if that was at least `period` seconds
+// before `now`, compacted into the next level, or in place if it is in the
+// deepest non-empty level. Never a trivial move: the point is to run the
+// data through the compaction again. Tables with no recorded time (written
+// by builds that didn't record one) are left alone. nullopt when nothing is
+// due or everything due conflicts with running compactions.
+inline std::optional<Compaction> PickPeriodicCompaction(const Version& version, const CompactionOptions& options,
+                                                        uint64_t now, const CompactionsInProgress* busy = nullptr) {
+    const uint64_t period = options.periodic_compaction_seconds;
+    if (period == 0 || now < period) return std::nullopt;
+    const uint64_t cutoff = now - period;
+    std::vector<std::pair<uint64_t, std::pair<int, FileRef>>> due;
+    for (int level = 0; level < kNumLevels; ++level) {
+        for (const FileRef& f : version.levels[static_cast<size_t>(level)]) {
+            const uint64_t written = TableWriteTime(f->info);
+            if (written == 0 || written > cutoff) continue;
+            if (busy != nullptr && busy->IsBusy(f->info.number)) continue;
+            due.emplace_back(written, std::pair{level, f});
+        }
+    }
+    std::stable_sort(due.begin(), due.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    const int deepest = version.MaxLevelWithFiles();
+    const int base_level = ComputeLevelTargets(version, options).base_level;
+    for (const auto& [written, where] : due) {
+        const auto& [level, f] = where;
+        Compaction c = level == 0              ? SetupCompaction(version, 0, {f}, base_level)
+                       : level == deepest      ? SetupInPlaceCompaction(level, {f})
+                                               : SetupCompaction(version, level, {f});
+        c.periodic = true;
+        if (busy == nullptr || !busy->Conflicts(c)) return c;
     }
     return std::nullopt;
 }

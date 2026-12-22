@@ -12,7 +12,7 @@
 //            [--enable_blob_files=false] [--min_blob_size=4096] [--blob_gc_age_cutoff=0.25]
 //            [--blob_gc_force_threshold=1.0] [--filter_type=bloom|ribbon] [--bloom_bits=10]
 //            [--index_partition_size=0] [--cache_high_priority_ratio=0.5] [--wal_compression=none|snappy|zstd]
-//            [--fifo_allow_compaction=false]
+//            [--fifo_allow_compaction=false] [--dynamic_level_bytes=false] [--periodic_compaction_seconds=0]
 //
 // The write triggers default to 8 / 12, and for universal style to the
 // compaction trigger + 12 / + 20 (universal families stall on sorted runs
@@ -105,6 +105,8 @@ struct Config {
     int bloom_bits = 10;
     size_t index_partition_size = 0;
     double cache_high_priority_ratio = 0.5;
+    bool dynamic_level_bytes = false;
+    uint64_t periodic_compaction_seconds = 0;
     sstable::CompressionType wal_compression = sstable::CompressionType::kNone;
     bool fifo_allow_compaction = false;
 };
@@ -221,6 +223,8 @@ private:
         o.max_subcompactions = c_.max_subcompactions;
         o.compaction.style = c_.compaction_style;
         o.compaction.level0_file_num_compaction_trigger = c_.level0_trigger;
+        o.compaction.level_compaction_dynamic_level_bytes = c_.dynamic_level_bytes;
+        o.compaction.periodic_compaction_seconds = c_.periodic_compaction_seconds;
         o.compaction.fifo.max_table_files_size = c_.fifo_max_size;
         o.compaction.fifo.ttl_seconds = c_.fifo_ttl;
         o.level0_slowdown_writes_trigger = c_.slowdown_trigger;
@@ -616,7 +620,7 @@ int main(int argc, char** argv) {
                     "         [--enable_blob_files=false] [--min_blob_size=4096] [--blob_gc_age_cutoff=0.25]\n"
                     "         [--blob_gc_force_threshold=1.0] [--filter_type=bloom|ribbon] [--bloom_bits=10]\n"
                     "         [--index_partition_size=0] [--cache_high_priority_ratio=0.5] [--wal_compression=none|snappy|zstd]\n"
-                    "         [--fifo_allow_compaction=false]\n"
+                    "         [--fifo_allow_compaction=false] [--dynamic_level_bytes=false] [--periodic_compaction_seconds=0]\n"
                     "Other benchmark names: multireadrandom, readmissing, prefixscan, prefixmiss, mergerandom,\n"
                     "readwhilecompacting, compact, ingest, txnrandom (see the top of tools/db_bench.cpp).\n");
             return 0;
@@ -674,6 +678,8 @@ int main(int argc, char** argv) {
         c.index_partition_size = static_cast<size_t>(flags.Int("index_partition_size", 0));
         c.cache_high_priority_ratio = std::stod(flags.Str("cache_high_priority_ratio", "0.5"));
         c.fifo_allow_compaction = flags.Bool("fifo_allow_compaction", false);
+        c.dynamic_level_bytes = flags.Bool("dynamic_level_bytes", false);
+        c.periodic_compaction_seconds = static_cast<uint64_t>(flags.Int("periodic_compaction_seconds", 0));
         if (c.column_families < 1) throw std::invalid_argument("--column_families must be >= 1");
         if (c.batch_size == 0) throw std::invalid_argument("--batch_size must be positive");
         std::string db = flags.Str("db", "");
