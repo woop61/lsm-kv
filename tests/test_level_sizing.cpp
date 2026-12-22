@@ -420,6 +420,8 @@ TEST_P(LevelSizingDbTest, DataSettlesInTheLastLevelsWithLittleSpaceOverhead) {
 
 TEST_P(LevelSizingDbTest, UsesLessSpaceThanStaticBudgetsForTheSameData) {
     uint64_t sizes[2] = {};
+    uint64_t live[2] = {};
+    uint64_t sorted_bytes = 0;  // dynamic, outside level 0
     for (const bool dynamic : {false, true}) {
         const fs::path path = tmp_.path() / (dynamic ? "dynamic" : "static");
         auto db = DB::Open(SmallOptions(dynamic), path);
@@ -427,10 +429,23 @@ TEST_P(LevelSizingDbTest, UsesLessSpaceThanStaticBudgetsForTheSameData) {
         db->Flush();
         db->WaitForBackgroundWork();
         sizes[dynamic ? 1 : 0] = TotalSize(*db);
+        if (dynamic) sorted_bytes = TotalSize(*db) - db->BytesAtLevel(0);
         ExpectContents(*db, expected);
+        db->CompactRange(std::nullopt, std::nullopt);  // only live data left
+        live[dynamic ? 1 : 0] = TotalSize(*db);
     }
-    // ~700 KB of live data (6000 keys x ~120 bytes).
-    EXPECT_LT(sizes[1], sizes[0]) << "static " << sizes[0] << ", dynamic " << sizes[1];
+    // About 700 KB of live data (6000 keys x ~120 bytes). Sized from the
+    // bottom up, the levels above the last one hold at most 1/4 + 1/16 +
+    // ... = 1/3 of it with multiplier 4, so outside level 0 (which holds up
+    // to three memtables' worth here) the database stays within ~4/3 of its
+    // live data. (Measured: 1.25-1.3.)
+    EXPECT_LT(sorted_bytes, live[1] * 7 / 5) << "dynamic " << sizes[1] << ", live " << live[1];
+    // With the background thread, which tables get merged when depends on
+    // timing, and so does the static layout's size (on a slow disk it can
+    // come out smaller); the synchronous run is deterministic.
+    if (!GetParam()) {
+        EXPECT_LT(sizes[1], sizes[0]) << "static " << sizes[0] << ", dynamic " << sizes[1];
+    }
 }
 
 TEST_P(LevelSizingDbTest, SwitchingOnMovesExistingDataDown) {
