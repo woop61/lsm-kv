@@ -2,6 +2,7 @@
 
 #include <gtest/gtest.h>
 #include "engine/db.hpp"
+#include "engine/transaction_db.hpp"
 #include "support/temp_dir.hpp"
 
 #include <cstdlib>
@@ -150,4 +151,61 @@ TEST_F(KvToolTest, ReadCommandsWorkWhileTheDatabaseIsOpen) {
     EXPECT_EQ(Run("scan " + Db()).second, "k => v\n");
     EXPECT_EQ(Run("verify " + Db()).first, 0);
     EXPECT_EQ(Run("put " + Db() + " k w").first, 1);  // writes need the lock
+}
+
+TEST_F(KvToolTest, PreparedTransactions) {
+    {
+        Options o;
+        auto tdb = TransactionDB::Open(o, TransactionDBOptions{}, tmp_.path() / "db");
+        for (const std::string name : {"xid-1", "xid-2"}) {
+            auto txn = tdb->BeginTransaction();
+            txn->SetName(name);
+            txn->Put("k-" + name, "v");
+            txn->Prepare();
+        }  // destroyed prepared: they stay prepared
+    }
+    std::string wal_dump;
+    for (const auto& e : fs::directory_iterator(tmp_.path() / "db")) {
+        if (e.path().extension() == ".log") wal_dump += Run("wal_dump '" + e.path().string() + "'").second;
+    }
+    EXPECT_NE(wal_dump.find("PREPARE 'xid-1' (1 entries)"), std::string::npos) << wal_dump;
+
+    EXPECT_EQ(Run("prepared_transactions " + Db()).second, "xid-1\nxid-2\n");
+    EXPECT_EQ(Run("commit_prepared " + Db() + " xid-1").first, 0);
+    EXPECT_EQ(Run("rollback_prepared " + Db() + " xid-2").first, 0);
+    EXPECT_EQ(Run("commit_prepared " + Db() + " xid-3").first, 1);
+    EXPECT_EQ(Run("prepared_transactions " + Db()).second, "");
+    EXPECT_EQ(Run("get " + Db() + " k-xid-1").second, "v\n");
+    EXPECT_EQ(Run("get " + Db() + " k-xid-2").first, 1);
+}
+
+TEST_F(KvToolTest, DeleteFilesInRangeAndTableFormats) {
+    {
+        Options o;
+        o.disable_auto_compactions = true;
+        o.table_options.compression = sstable::CompressionType::kNone;
+        o.table_options.index_partition_size = 256;
+        o.compaction.target_file_size = 16 * 1024;
+        auto db = DB::Open(o, tmp_.path() / "db");
+        for (int pass = 0; pass < 2; ++pass) {
+            for (int i = 0; i < 2000; ++i) db->Put({}, "key" + std::to_string(10000 + i), std::string(100, 'v'));
+            db->Flush();
+        }
+        db->CompactLevel(0);  // many L1 tables
+    }
+    fs::path sst;
+    for (const auto& e : fs::directory_iterator(tmp_.path() / "db")) {
+        if (e.path().extension() == ".sst") sst = e.path();
+    }
+    const auto dump = Run("sst_dump '" + sst.string() + "' --limit=0");
+    EXPECT_NE(dump.second.find("index: partitioned (format v3), filter: partitioned"), std::string::npos)
+            << dump.second;
+
+    EXPECT_EQ(Run("delete_files_in_range " + Db() + " --from=key10500").first, 1);  // needs both bounds
+    const auto out = Run("delete_files_in_range " + Db() + " --from=key10500 --to=key11500");
+    EXPECT_EQ(out.first, 0);
+    EXPECT_EQ(out.second.rfind("dropped ", 0), 0U) << out.second;
+    EXPECT_EQ(out.second.find("dropped 0 "), std::string::npos) << out.second;
+    EXPECT_EQ(Run("get " + Db() + " key11000").first, 1);
+    EXPECT_EQ(Run("get " + Db() + " key11600").first, 0);
 }

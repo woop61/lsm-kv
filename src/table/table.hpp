@@ -258,6 +258,7 @@ public:
     [[nodiscard]] size_t PinnedMetadataBytes() const noexcept { return index_block_->size() + filter_.size(); }
     [[nodiscard]] bool HasPartitionedIndex() const noexcept { return partitioned_index_; }
     [[nodiscard]] bool HasPartitionedFilter() const noexcept { return partitioned_filter_; }
+    [[nodiscard]] bool HasFilter() const noexcept { return partitioned_filter_ || !filter_.empty(); }
 
     // The table's range tombstones, or null if it has none.
     [[nodiscard]] const RangeTombstonesRef& RangeTombstones() const noexcept { return range_tombstones_; }

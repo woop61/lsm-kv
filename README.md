@@ -275,10 +275,14 @@ take the lock, so the database must be closed:
 ./build/kv_tool manifest_dump /var/lib/myapp/db    # which tables are live, per level
 ./build/kv_tool sst_dump /var/lib/myapp/db/000042.sst --verify
 ./build/kv_tool repair /var/lib/myapp/db           # after "MANIFEST ... is corrupt"
+./build/kv_tool prepared_transactions /var/lib/myapp/db         # 2PC transactions left prepared
+./build/kv_tool commit_prepared /var/lib/myapp/db xid-42        # or rollback_prepared
+./build/kv_tool delete_files_in_range /var/lib/myapp/db --from=log:2025 --to=log:2026
 ```
 
 `kv_tool --help` lists the rest: `put`, `delete`, `verify`, `compact`,
-`approximate_size`, `wal_dump`, `destroy`, and `list_column_families`,
+`approximate_size`, `wal_dump` (which also shows two-phase commit records),
+`destroy`, and `list_column_families`,
 `create_column_family`, `drop_column_family`. Commands that read or write
 data take `--cf=NAME` to work on a column family other than the default.
 
