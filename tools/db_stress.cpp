@@ -265,7 +265,13 @@ void Worker(DB& db, const Config& c, int t, const std::vector<ColumnFamilyHandle
                 const int base = own_block() * kBlock;
                 const int a = static_cast<int>(rng() % kBlock);
                 const int b = a + 1 + static_cast<int>(rng() % static_cast<uint64_t>(kBlock - a));
-                db.DeleteRange(wo, cf, Key(base + a), Key(base + b));
+                if (rng() % 4 == 0) {
+                    // Same effect for readers without snapshots, which is
+                    // all the checks below use for these keys.
+                    db.DeleteFilesInRange(cf, Key(base + a), Key(base + b));
+                } else {
+                    db.DeleteRange(wo, cf, Key(base + a), Key(base + b));
+                }
                 for (int k = base + a; k < base + b && k < c.keys; ++k) model[static_cast<size_t>(k)].reset();
                 ++counters.range_deletes;
             } else if (dice < 66) {

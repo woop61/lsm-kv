@@ -2826,6 +2826,83 @@ IngestInfo DB::IngestExternalFiles(ColumnFamilyHandle* column_family, const std:
     return info;
 }
 
+DeleteFilesInfo DB::DeleteFilesInRange(std::string_view begin, std::string_view end, bool delete_range) {
+    return DeleteFilesInRange(nullptr, begin, end, delete_range);
+}
+
+DeleteFilesInfo DB::DeleteFilesInRange(ColumnFamilyHandle* column_family, std::string_view begin,
+                                       std::string_view end, bool delete_range) {
+    ThrowIfNotWritable();
+    ColumnFamilyData& cfd = *Cfd(column_family);
+    CheckSizes(begin, end);
+    if (begin > end) throw std::invalid_argument("DeleteFilesInRange: begin > end");
+    DeleteFilesInfo info;
+    if (begin == end) return info;
+
+    // Only tables with nothing newer than `newest` may go. The tombstone
+    // gets a sequence above it, so a table it has reached (flushed and
+    // compacted meanwhile) stays.
+    SequenceNumber newest = kMaxSequenceNumber;
+    if (delete_range) {
+        newest = LastSequence();
+        // Synced: once the manifest no longer lists the dropped tables, a
+        // crash must not lose the tombstone, or their keys would come back
+        // with older values (or vanish without a trace in the WAL).
+        WriteOptions synced;
+        synced.sync = true;
+        DeleteRange(synced, &cfd.handle, begin, end);
+        FaultPoint("delete_files_in_range:after_delete_range");
+    }
+
+    const auto start = std::chrono::steady_clock::now();
+    // No compaction may hold the tables while they are dropped. This takes
+    // no writer_mutex_ afterwards (see ManualCompactionGuard).
+    ManualCompactionGuard manual(*this);
+    std::unique_lock work(work_mutex_);
+    ThrowIfWriteFailedLocked();
+    (void)Cfd(&cfd.handle);  // not dropped meanwhile
+
+    VersionEdit edit;
+    std::vector<FileRef> dropped;
+    for (int level = 1; level < kNumLevels; ++level) {
+        for (const FileRef& f : cfd.current->levels[level]) {
+            const std::string_view smallest = f->info.smallest.user_key();
+            const std::string_view largest = f->info.largest.user_key();
+            // A largest key that is a range tombstone's sentinel is
+            // exclusive: the table ends just before it.
+            const bool below_end = largest < end || (largest == end && f->largest_is_exclusive());
+            if (smallest >= begin && below_end && f->info.max_sequence <= newest) {
+                edit.DeleteFile(f->info.number);
+                dropped.push_back(f);
+            }
+        }
+    }
+    if (dropped.empty()) return info;
+    edit.next_file_number = next_file_number_.load();
+    FaultPoint("delete_files_in_range:before_commit");
+    LogAndApplyLocked(edit);
+    {
+        std::unique_lock lock(mutex_);
+        cfd.current = cfd.current->Apply(edit.deleted_files, {});
+        stats_.tables_deleted_in_range += dropped.size();
+    }
+    // Readers of older Versions may still need them; each file goes when
+    // the last one lets go.
+    for (const FileRef& f : dropped) {
+        if (f->lifetime) f->lifetime->MarkObsolete();
+        info.table_numbers.push_back(f->info.number);
+        info.entries += f->info.num_entries;
+        info.bytes += f->info.file_size;
+    }
+    state_changed_.notify_all();
+    Logf(log(), "[%s] DeleteFilesInRange dropped %zu tables (%s, %llu entries) in %lld ms", cfd.name.c_str(),
+         dropped.size(), FormatBytes(info.bytes).c_str(), static_cast<unsigned long long>(info.entries),
+         static_cast<long long>(
+                 std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start)
+                         .count()));
+    return info;
+}
+
 std::vector<uint64_t> DB::GetApproximateSizes(
         const std::vector<std::pair<std::optional<std::string>, std::optional<std::string>>>& ranges) const {
     return GetApproximateSizes(nullptr, ranges);
@@ -3159,6 +3236,10 @@ std::optional<std::string> DB::GetProperty(ColumnFamilyHandle* column_family, st
                           FormatBytes(compaction.blob_bytes_written).c_str(),
                           static_cast<unsigned long long>(compaction.blobs_relocated),
                           static_cast<unsigned long long>(compaction.blob_gc_compactions));
+        }
+        if (compaction.tables_deleted_in_range > 0) {
+            out += Printf("DeleteFilesInRange: %llu tables dropped\n",
+                          static_cast<unsigned long long>(compaction.tables_deleted_in_range));
         }
         if (compaction.fifo_deletions > 0) {
             out += Printf("FIFO: %llu deletions, %llu tables deleted\n",

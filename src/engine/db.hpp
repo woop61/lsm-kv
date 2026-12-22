@@ -326,6 +326,7 @@ struct CompactionStats {
     uint64_t trivial_moves = 0;     // tables moved to the next level as-is
     uint64_t fifo_deletions = 0;    // FIFO compactions (tables deleted, nothing written)
     uint64_t tables_deleted = 0;    // tables those deleted
+    uint64_t tables_deleted_in_range = 0;  // tables DeleteFilesInRange() dropped
     uint64_t failed = 0;            // automatic compactions that threw (retried later)
     uint64_t bytes_read = 0;
     uint64_t bytes_written = 0;
@@ -352,6 +353,13 @@ struct CheckpointInfo {
 struct IngestExternalFileOptions {
     // Remove the input files once they are safely in the database.
     bool delete_input_files = false;
+};
+
+// DB::DeleteFilesInRange().
+struct DeleteFilesInfo {
+    std::vector<uint64_t> table_numbers;  // the tables dropped
+    uint64_t entries = 0;
+    uint64_t bytes = 0;
 };
 
 struct IngestInfo {
@@ -757,8 +765,32 @@ public:
     // family into the last level (the whole column family, whatever the
     // range).
     void CompactRange(std::optional<std::string_view> begin, std::optional<std::string_view> end);
+
     void CompactRange(ColumnFamilyHandle* column_family, std::optional<std::string_view> begin,
                       std::optional<std::string_view> end);
+
+    // Deletes the user keys in [begin, end) and gives back their space at
+    // once: drops the tables of levels 1 and up whose keys all lie in the
+    // range, without reading or rewriting them, in one manifest edit.
+    // Tables that only overlap the range, level 0 tables, and the memtables
+    // keep their data until compactions reach it.
+    //
+    // With `delete_range` (the default) it first writes DeleteRange(begin,
+    // end), synced, so the whole range reads as deleted from then on, also
+    // after a crash; tables newer than that tombstone are kept, so it can't
+    // drop the tombstone itself.
+    // Without it, it only drops tables: keys in the range that also live in
+    // tables it keeps (a level 0 table, a table that sticks out of the
+    // range, an older version deeper down) can come back with an older
+    // value, and keys in the dropped tables that a range tombstone there
+    // hid come back. Neither mode keeps what a snapshot taken before the
+    // call reads in the range: the dropped tables are gone for every
+    // reader that starts afterwards (iterators already open still see
+    // them). Universal and FIFO compaction keep most tables in level 0,
+    // which this never drops.
+    DeleteFilesInfo DeleteFilesInRange(std::string_view begin, std::string_view end, bool delete_range = true);
+    DeleteFilesInfo DeleteFilesInRange(ColumnFamilyHandle* column_family, std::string_view begin,
+                                       std::string_view end, bool delete_range = true);
 
     // Merges every table of `level` (0 .. kNumLevels - 2) with the
     // overlapping tables of `level + 1`, as one compaction, regardless of
