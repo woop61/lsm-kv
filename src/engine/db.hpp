@@ -135,6 +135,15 @@ struct Options {
     // See table/rate_limiter.hpp.
     std::shared_ptr<sstable::RateLimiter> rate_limiter;
 
+    // Compress WAL records with this codec (zstd level from
+    // table_options.zstd_level). Each record is compressed on its own, on
+    // the write path: kSnappy costs little; kZstd shrinks a little more for
+    // noticeably more CPU per write (see docs/BENCHMARKS.md). Records that don't shrink by 1/8 are
+    // written as they are. It applies to WALs created from now on; a WAL
+    // mixing both kinds reads fine. Builds that predate it, or lack the
+    // codec, can't read such a WAL (Open fails rather than skip records).
+    sstable::CompressionType wal_compression = sstable::CompressionType::kNone;
+
     // Level sizes, L0 trigger and output file size for compaction.
     CompactionOptions compaction{};
     // Don't compact after flushes / on Open(). CompactRange() still works.
@@ -322,6 +331,7 @@ struct WriteStats {
     uint64_t groups = 0;        // WAL records written: one per commit group
     uint64_t wal_syncs = 0;     // fdatasync calls on the WAL by writers
     uint64_t wal_bytes = 0;     // payload bytes of updates appended to the WAL
+    uint64_t wal_file_bytes = 0;  // bytes writers appended to WAL files (after wal_compression)
 };
 
 // Counters since Open(), for tests and metrics.

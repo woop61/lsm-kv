@@ -139,6 +139,10 @@ Options MakeOptions(const Config& c, sstable::CompressionType codec) {
     o.table_options.index_partition_size =
             c.index_partition_size >= 0 ? static_cast<size_t>(c.index_partition_size) : (c.seed % 2 == 1 ? 256 : 0);
     o.table_options.sync = c.sync;
+    // Every third seed compresses its WAL (when the build has zstd).
+    if (c.seed % 3 == 0 && sstable::CompressionSupported(sstable::CompressionType::kZstd)) {
+        o.wal_compression = sstable::CompressionType::kZstd;
+    }
     o.compaction.target_file_size = 4 * c.write_buffer_size;
     o.compaction.max_bytes_for_level_base = 4 * c.write_buffer_size;
     o.max_subcompactions = 3;  // big compactions run in pieces, on threads of their own

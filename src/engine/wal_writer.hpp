@@ -6,12 +6,14 @@
 #include "engine/posix_io.hpp"
 #include "engine/wal_format.hpp"
 #include "engine/write_batch.hpp"
+#include "table/compression.hpp"
 
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -22,7 +24,19 @@
 
 class WalWriter {
 public:
-    explicit WalWriter(const std::filesystem::path& path) : path_(path), fd_(-1) {
+    // `compression`: compress records that shrink enough (see wal_format.hpp).
+    // Must be available in this build.
+    explicit WalWriter(const std::filesystem::path& path,
+                       sstable::CompressionType compression = sstable::CompressionType::kNone, int zstd_level = 3)
+        : path_(path),
+          fd_(-1),
+          compressor_(compression == sstable::CompressionType::kNone
+                              ? nullptr
+                              : std::make_unique<sstable::Compressor>(compression, zstd_level)) {
+        if (!sstable::CompressionSupported(compression)) {
+            throw std::invalid_argument(std::string("WAL compression '") + sstable::CompressionName(compression) +
+                                        "' is not available in this build");
+        }
         fd_ = io::Open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
         if (fd_ < 0) {
             throw std::system_error(errno, std::generic_category(),
@@ -38,14 +52,20 @@ public:
     WalWriter& operator=(const WalWriter&) = delete;
 
     WalWriter(WalWriter&& other) noexcept
-        : path_(std::move(other.path_)), fd_(std::exchange(other.fd_, -1)), size_(other.size_) {}
+        : path_(std::move(other.path_)),
+          fd_(std::exchange(other.fd_, -1)),
+          compressor_(std::move(other.compressor_)),
+          size_(other.size_),
+          raw_bytes_(other.raw_bytes_) {}
 
     WalWriter& operator=(WalWriter&& other) noexcept {
         if (this != &other) {
             Close();
             path_ = std::move(other.path_);
             fd_ = std::exchange(other.fd_, -1);
+            compressor_ = std::move(other.compressor_);
             size_ = other.size_;
+            raw_bytes_ = other.raw_bytes_;
         }
         return *this;
     }
@@ -74,12 +94,7 @@ public:
         coding::PutFixed32(buffer, static_cast<uint32_t>(value.size()));
         buffer.append(value);
 
-        // CRC covers length + payload.
-        const uint32_t checksum = crc32::Checksum(buffer.data() + wal::kChecksumSize,
-                                                  wal::kLengthSize + payload_size);
-        coding::EncodeFixed32(buffer.data(), checksum);
-
-        WriteAll(buffer.data(), buffer.size());
+        Emit(buffer);
     }
 
     // Appends every update of `batch` as one batch record; update i gets
@@ -110,10 +125,7 @@ public:
         coding::PutFixed64(buffer, first_sequence);
         coding::PutFixed32(buffer, static_cast<uint32_t>(batch.Count()));
         buffer.append(batch.Rep());
-        const uint32_t checksum = crc32::Checksum(buffer.data() + wal::kChecksumSize,
-                                                  wal::kLengthSize + payload_size);
-        coding::EncodeFixed32(buffer.data(), checksum);
-        WriteAll(buffer.data(), buffer.size());
+        Emit(buffer);
     }
 
     // Appends a two-phase commit record (wal_format.hpp): `type` is one of
@@ -137,10 +149,7 @@ public:
         buffer.append(name);
         coding::PutFixed32(buffer, static_cast<uint32_t>(batch.Count()));
         buffer.append(batch.Rep());
-        const uint32_t checksum = crc32::Checksum(buffer.data() + wal::kChecksumSize,
-                                                  wal::kLengthSize + payload_size);
-        coding::EncodeFixed32(buffer.data(), checksum);
-        WriteAll(buffer.data(), buffer.size());
+        Emit(buffer);
     }
 
     void Sync() {
@@ -159,6 +168,35 @@ public:
     }
 
 private:
+    // `buffer` = CRC placeholder | length | payload. Compresses the payload
+    // if that is configured and worth it, fills in the CRC (over length +
+    // payload) and appends the record.
+    void Emit(std::string& buffer) {
+        const size_t payload_size = buffer.size() - wal::kHeaderSize;
+        raw_bytes_ += buffer.size();
+        if (compressor_ && payload_size >= wal::kMinCompressiblePayload) {
+            const std::string_view payload(buffer.data() + wal::kHeaderSize, payload_size);
+            if (compressor_->Compress(payload, compressed_)) {
+                const size_t packed = wal::kCompressedHeaderSize + compressed_.size();
+                if (packed < payload_size - payload_size / 8 && packed >= wal::kMinPayloadSize) {
+                    std::string out;
+                    out.reserve(wal::kHeaderSize + packed);
+                    out.resize(wal::kChecksumSize);
+                    coding::PutFixed32(out, static_cast<uint32_t>(packed));
+                    out.push_back(static_cast<char>(wal::kCompressedRecordType));
+                    out.push_back(static_cast<char>(compressor_->type()));
+                    coding::PutFixed32(out, static_cast<uint32_t>(payload_size));
+                    out.append(compressed_);
+                    buffer.swap(out);
+                }
+            }
+        }
+        const uint32_t checksum =
+                crc32::Checksum(buffer.data() + wal::kChecksumSize, buffer.size() - wal::kChecksumSize);
+        coding::EncodeFixed32(buffer.data(), checksum);
+        WriteAll(buffer.data(), buffer.size());
+    }
+
     void WriteAll(const char* data, size_t total_bytes) {
         size_t bytes_written = 0;
 
@@ -177,9 +215,14 @@ private:
 
     std::filesystem::path path_;
     int fd_;
-    uint64_t size_ = 0;  // bytes this writer appended
+    std::unique_ptr<sstable::Compressor> compressor_;  // null: no compression
+    uint64_t size_ = 0;       // bytes this writer appended
+    uint64_t raw_bytes_ = 0;  // what they would have been uncompressed
+    std::string compressed_;
 
 public:
     // Bytes appended through this writer (the file's size if it was new).
     [[nodiscard]] uint64_t size() const noexcept { return size_; }
+    // Bytes the records appended would have taken uncompressed.
+    [[nodiscard]] uint64_t uncompressed_size() const noexcept { return raw_bytes_; }
 };

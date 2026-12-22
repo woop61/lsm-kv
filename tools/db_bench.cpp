@@ -11,7 +11,7 @@
 //            [--column_families=1] [--max_subcompactions=1]
 //            [--enable_blob_files=false] [--min_blob_size=4096] [--blob_gc_age_cutoff=0.25]
 //            [--blob_gc_force_threshold=1.0] [--filter_type=bloom|ribbon] [--bloom_bits=10]
-//            [--index_partition_size=0] [--cache_high_priority_ratio=0.5]
+//            [--index_partition_size=0] [--cache_high_priority_ratio=0.5] [--wal_compression=none|snappy|zstd]
 //            [--fifo_allow_compaction=false]
 //
 // The write triggers default to 8 / 12, and for universal style to the
@@ -105,6 +105,7 @@ struct Config {
     int bloom_bits = 10;
     size_t index_partition_size = 0;
     double cache_high_priority_ratio = 0.5;
+    sstable::CompressionType wal_compression = sstable::CompressionType::kNone;
     bool fifo_allow_compaction = false;
 };
 
@@ -213,6 +214,7 @@ private:
         o.write_buffer_size = c_.write_buffer_size;
         o.block_cache_size = c_.cache_size;
         o.block_cache_high_priority_ratio = c_.cache_high_priority_ratio;
+        o.wal_compression = c_.wal_compression;
         o.table_options.compression = c_.compression;
         o.merge_operator = std::make_shared<UInt64AddOperator>();
         o.max_background_compactions = c_.max_background_compactions;
@@ -524,7 +526,8 @@ private:
                 if (e.path().extension() == ".sst") sst_bytes += e.file_size();
                 if (e.path().extension() == ".blob") blob_bytes += e.file_size();
             }
-            extra << ", tables " << sst_bytes / 1024 << " KB";
+            extra << ", tables " << sst_bytes / 1024 << " KB, WAL written "
+                  << db_->GetWriteStats().wal_file_bytes / 1024 << " KB";
             if (blob_bytes > 0) extra << ", blob files " << blob_bytes / 1024 << " KB";
         } else {
             const auto after = db_->GetBlockCacheStats();
@@ -612,7 +615,7 @@ int main(int argc, char** argv) {
                     "         [--column_families=1] [--max_subcompactions=1]\n"
                     "         [--enable_blob_files=false] [--min_blob_size=4096] [--blob_gc_age_cutoff=0.25]\n"
                     "         [--blob_gc_force_threshold=1.0] [--filter_type=bloom|ribbon] [--bloom_bits=10]\n"
-                    "         [--index_partition_size=0] [--cache_high_priority_ratio=0.5]\n"
+                    "         [--index_partition_size=0] [--cache_high_priority_ratio=0.5] [--wal_compression=none|snappy|zstd]\n"
                     "         [--fifo_allow_compaction=false]\n"
                     "Other benchmark names: multireadrandom, readmissing, prefixscan, prefixmiss, mergerandom,\n"
                     "readwhilecompacting, compact, ingest, txnrandom (see the top of tools/db_bench.cpp).\n");
@@ -628,6 +631,7 @@ int main(int argc, char** argv) {
         c.reads = static_cast<uint64_t>(flags.Int("reads", 0));
         c.value_size = static_cast<size_t>(flags.Int("value_size", 100));
         c.compression = ParseCompression(flags.Str("compression", "default"));
+        c.wal_compression = ParseCompression(flags.Str("wal_compression", "none"));
         c.cache_size = static_cast<size_t>(flags.Int("cache_size", 8 * 1024 * 1024));
         c.write_buffer_size = static_cast<size_t>(flags.Int("write_buffer_size", 4 * 1024 * 1024));
         c.threads = static_cast<int>(flags.Int("threads", 1));
