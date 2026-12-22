@@ -377,11 +377,19 @@ TEST(TwoPhaseCommitTest, ConcurrentPreparedTransfersKeepTheTotal) {
             }
         });
     }
-    std::this_thread::sleep_for(300ms);
+    // Wait for progress, not for a fixed time: every transfer syncs the WAL
+    // twice, which takes milliseconds on some disks (Windows CI).
+    auto wait_for = [&](int transfers) {
+        const auto deadline = std::chrono::steady_clock::now() + 120s;
+        while (next_name.load() < transfers && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(10ms);
+        }
+    };
+    wait_for(30);
     // A consistent image mid-run, as a crash would leave it: the live WALs
     // as they are, some transfers prepared.
     (void)tdb->GetBaseDB()->CreateCheckpoint(tmp.path() / "crash");
-    std::this_thread::sleep_for(200ms);
+    wait_for(60);
     stop = true;
     for (auto& th : threads) th.join();
 
