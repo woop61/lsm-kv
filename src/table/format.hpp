@@ -143,7 +143,7 @@ inline ParsedInternalKey ParseInternalKey(std::string_view encoded) {
     const size_t n = encoded.size() - kInternalKeyTrailerSize;
     const uint64_t packed = coding::DecodeFixed64(encoded.data() + n);
     const auto raw_type = static_cast<uint8_t>(packed & 0xFF);
-    if (!IsKnownValueType(raw_type)) {
+    if (!IsKnownTableValueType(raw_type)) {
         throw CorruptionError("unknown value type in internal key");
     }
     return ParsedInternalKey{encoded.substr(0, n), packed >> 8, static_cast<ValueType>(raw_type)};

@@ -44,6 +44,11 @@ struct CompactionOptions {
     UniversalCompactionOptions universal{};
     // CompactionStyle::kFifo only (see column_family.hpp).
     FifoCompactionOptions fifo{};
+    // At most this many automatic compactions of this column family run at
+    // once (0: only Options::max_background_compactions limits it), so one
+    // busy column family can't take every compaction thread from the
+    // others. Universal and FIFO styles run one at a time anyway.
+    int max_concurrent_compactions = 0;
 };
 
 inline uint64_t MaxBytesForLevel(const CompactionOptions& options, int level) {
@@ -540,6 +545,13 @@ public:
 
 struct CompactionResult {
     std::vector<sstable::FileMetaData> outputs;
+    // Per output table (same order): the blob files it references.
+    std::vector<std::vector<uint64_t>> output_blob_refs;
+    // Blob files written (separated or relocated values); finished.
+    std::vector<BlobFileOutput> blob_outputs;
+    uint64_t blobs_separated = 0;   // inline values moved to blob files
+    uint64_t blobs_relocated = 0;   // values moved out of old blob files
+    uint64_t blob_bytes_written = 0;
     uint64_t entries_read = 0;
     uint64_t entries_dropped = 0;
     uint64_t bytes_written = 0;
@@ -595,6 +607,10 @@ struct CompactionHooks {
     const CompactionFilter* compaction_filter = nullptr;
     // Charged for every input block read from disk and every output byte.
     std::shared_ptr<sstable::RateLimiter> rate_limiter;
+    // Blob files (engine/blob.hpp): reading values kept in them (for merges
+    // and the compaction filter), separating large values, relocating old
+    // ones. Null: blob indexes are passed through untouched.
+    const BlobSettings* blob = nullptr;
 };
 
 // Decides what survives of one user key's versions in a compaction.
@@ -880,6 +896,7 @@ inline CompactionResult RunCompaction(const Compaction& c, const Version& versio
         kept_tombstones = ClipRangeTombstones(kept_tombstones, range.begin, range.end);
     }
 
+    BlobSeparator blobs(hooks.blob);  // declared before `out`: on failure, tables go first
     std::optional<sstable::TableFileWriter> out;
     std::optional<std::string> out_begin = range.begin;  // cut point where the current output starts
     std::string last_written_user_key;
@@ -889,8 +906,24 @@ inline CompactionResult RunCompaction(const Compaction& c, const Version& versio
             if (!part.empty()) out->SetRangeTombstones(std::move(part));
         }
         result.outputs.push_back(out->Finish());
+        result.output_blob_refs.push_back(blobs.TakeTableRefs());
         out.reset();
         out_begin = end;
+    };
+    // Merges and the compaction filter work on the values themselves.
+    const bool resolve_for_hooks = hooks.blob != nullptr && hooks.blob->resolve && hooks.compaction_filter != nullptr;
+    auto resolve_blobs = [&](std::string_view key, std::vector<KeyCompactor::KeyVersion>& vs) {
+        if (hooks.blob == nullptr || !hooks.blob->resolve) return;
+        bool needed = resolve_for_hooks;
+        if (!needed && hooks.merge_operator != nullptr) {
+            needed = std::any_of(vs.begin(), vs.end(), [](const auto& v) { return v.type == ValueType::kTypeMerge; });
+        }
+        if (!needed) return;
+        for (auto& v : vs) {
+            if (v.type != ValueType::kTypeBlobIndex) continue;
+            v.value = hooks.blob->resolve(key, v.value);
+            v.type = ValueType::kTypeValue;
+        }
     };
     // One user key at a time: its versions are collected, compacted, then
     // written (all versions of a key go to the same output table).
@@ -898,8 +931,9 @@ inline CompactionResult RunCompaction(const Compaction& c, const Version& versio
     std::vector<KeyCompactor::KeyVersion> versions;
     auto write_key = [&] {
         if (versions.empty()) return;
+        resolve_blobs(user_key, versions);
         const auto* fragment = all_tombstones.empty() ? nullptr : all_tombstones.Find(user_key);
-        const std::vector<KeyCompactor::KeyVersion> keep =
+        std::vector<KeyCompactor::KeyVersion> keep =
                 compactor.Compact(user_key, versions, fragment != nullptr ? &fragment->seqs : nullptr,
                                   [&] { return key_may_exist_below(user_key); });
         result.entries_dropped += versions.size() - std::min(versions.size(), keep.size());
@@ -910,7 +944,10 @@ inline CompactionResult RunCompaction(const Compaction& c, const Version& versio
             finish_output(user_key);
         }
         if (!out) out.emplace(dir, new_file_number(), output_options);
-        for (const auto& v : keep) out->Add(sstable::EncodeInternalKey(user_key, v.seq, v.type), v.value);
+        for (auto& v : keep) {
+            blobs.Process(user_key, v.type, v.value);
+            out->Add(sstable::EncodeInternalKey(user_key, v.seq, v.type), v.value);
+        }
         last_written_user_key = user_key;
     };
     try {
@@ -944,6 +981,7 @@ inline CompactionResult RunCompaction(const Compaction& c, const Version& versio
             out.emplace(dir, new_file_number(), output_options);  // tombstones only
         }
         if (out) finish_output(range.end);
+        blobs.Finish();
     } catch (...) {
         out.reset();  // removes its .tmp file
         for (const auto& meta : result.outputs) {
@@ -954,6 +992,10 @@ inline CompactionResult RunCompaction(const Compaction& c, const Version& versio
     }
     for (const auto& meta : result.outputs) result.bytes_written += meta.file_size;
     result.entries_filtered = compactor.filtered();
+    result.blobs_separated = blobs.separated();
+    result.blobs_relocated = blobs.relocated();
+    result.blob_bytes_written = blobs.bytes_written();
+    result.blob_outputs = blobs.Release();
     return result;
 }
 
@@ -1043,6 +1085,13 @@ inline CompactionResult RunSubcompactions(const Compaction& c, const Version& ve
     for (size_t i = 0; i < n; ++i) {
         if (errors[i] && !first_error) first_error = errors[i];
         total.outputs.insert(total.outputs.end(), results[i].outputs.begin(), results[i].outputs.end());
+        total.output_blob_refs.insert(total.output_blob_refs.end(), results[i].output_blob_refs.begin(),
+                                      results[i].output_blob_refs.end());
+        total.blob_outputs.insert(total.blob_outputs.end(), results[i].blob_outputs.begin(),
+                                  results[i].blob_outputs.end());
+        total.blobs_separated += results[i].blobs_separated;
+        total.blobs_relocated += results[i].blobs_relocated;
+        total.blob_bytes_written += results[i].blob_bytes_written;
         total.entries_read += results[i].entries_read;
         total.entries_dropped += results[i].entries_dropped;
         total.bytes_written += results[i].bytes_written;
@@ -1052,6 +1101,10 @@ inline CompactionResult RunSubcompactions(const Compaction& c, const Version& ve
         for (const auto& meta : total.outputs) {
             std::error_code ec;
             std::filesystem::remove(meta.path, ec);
+        }
+        for (const auto& b : total.blob_outputs) {
+            std::error_code ec;
+            std::filesystem::remove(blob::BlobFileName(dir, b.number), ec);
         }
         std::rethrow_exception(first_error);
     }

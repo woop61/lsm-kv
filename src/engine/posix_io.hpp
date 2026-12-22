@@ -16,9 +16,12 @@
 #include <climits>
 #include <cerrno>
 #include <cstddef>
+#include <cstring>
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <string>
+#include <vector>
 #include <mutex>
 #include <system_error>
 #include <utility>
@@ -141,6 +144,60 @@ inline int ErrnoFromWin32(DWORD err) {
     }
 }
 inline HANDLE Handle(int fd) { return reinterpret_cast<HANDLE>(::_get_osfhandle(fd)); }
+
+// Renames `from` to `to` with POSIX semantics: an existing `to` is replaced
+// even while another handle (opened with FILE_SHARE_DELETE) has it open, and
+// its name is free at once. MoveFileEx, which std::filesystem::rename uses,
+// fails with ERROR_ACCESS_DENIED there: the replaced file keeps its name until
+// its last handle closes. That broke a primary renaming CURRENT while a
+// secondary was reading it. Returns true when it is done, with `error` set
+// on failure; false when POSIX renames are not supported here (before Windows
+// 10 1709, or not NTFS) or the source can't be opened.
+inline bool PosixRename(const std::filesystem::path& from, const std::filesystem::path& to, DWORD& error) {
+    // FILE_RENAME_INFO as declared for FileRenameInfoEx (its first member is
+    // a union of BOOLEAN ReplaceIfExists and DWORD Flags); spelled out here
+    // so older SDKs and _WIN32_WINNT settings compile it too.
+    struct RenameInfoEx {
+        DWORD flags;
+        HANDLE root_directory;
+        DWORD file_name_length;  // bytes, without the terminator
+        WCHAR file_name[1];
+    };
+    constexpr auto kFileRenameInfoEx = static_cast<FILE_INFO_BY_HANDLE_CLASS>(22);
+    constexpr DWORD kReplaceIfExists = 0x1;
+    constexpr DWORD kPosixSemantics = 0x2;
+
+    std::error_code ec;
+    std::wstring target = std::filesystem::absolute(to, ec).lexically_normal().make_preferred().wstring();
+    if (ec) return false;
+    if (target.rfind(L"\\\\?\\", 0) != 0) {
+        target = target.rfind(L"\\\\", 0) == 0 ? L"\\\\?\\UNC\\" + target.substr(2) : L"\\\\?\\" + target;
+    }
+    const HANDLE h = ::CreateFileW(from.c_str(), DELETE | SYNCHRONIZE,
+                                   FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                                   FILE_FLAG_BACKUP_SEMANTICS, nullptr);  // backup semantics: directories too
+    if (h == INVALID_HANDLE_VALUE) {
+        error = ::GetLastError();
+        return false;
+    }
+    const size_t name_bytes = target.size() * sizeof(WCHAR);
+    const size_t size = offsetof(RenameInfoEx, file_name) + name_bytes + sizeof(WCHAR);
+    static_assert(alignof(RenameInfoEx) <= alignof(std::uint64_t));
+    std::vector<std::uint64_t> buffer((size + sizeof(std::uint64_t) - 1) / sizeof(std::uint64_t));
+    auto* info = reinterpret_cast<RenameInfoEx*>(buffer.data());
+    info->flags = kReplaceIfExists | kPosixSemantics;
+    info->root_directory = nullptr;
+    info->file_name_length = static_cast<DWORD>(name_bytes);
+    std::memcpy(info->file_name, target.c_str(), name_bytes + sizeof(WCHAR));
+    const BOOL ok = ::SetFileInformationByHandle(h, kFileRenameInfoEx, info, static_cast<DWORD>(size));
+    error = ok ? ERROR_SUCCESS : ::GetLastError();
+    ::CloseHandle(h);
+    if (ok) return true;
+    // Not supported by this Windows version or file system: the caller
+    // reports MoveFileEx's error.
+    return error != ERROR_INVALID_PARAMETER && error != ERROR_NOT_SUPPORTED &&
+           error != ERROR_INVALID_FUNCTION;
+}
 }  // namespace win
 #endif
 
@@ -339,7 +396,25 @@ inline void Rename(const std::filesystem::path& from, const std::filesystem::pat
     if (const Fault f = CheckFault(Op::kRename, from)) {
         throw std::filesystem::filesystem_error("rename", from, to, std::error_code(f.error, std::generic_category()));
     }
+#ifdef _WIN32
+    // MoveFileEx first (the common case, and what every Windows supports);
+    // only when it is refused, typically because a reader holds `to` open,
+    // retry with POSIX semantics.
+    std::error_code ec;
+    std::filesystem::rename(from, to, ec);
+    if (!ec) return;
+    if (ec == std::errc::permission_denied || ec.value() == ERROR_ACCESS_DENIED ||
+        ec.value() == ERROR_SHARING_VIOLATION) {
+        DWORD error = ERROR_SUCCESS;
+        if (win::PosixRename(from, to, error)) {
+            if (error == ERROR_SUCCESS) return;
+            ec = std::error_code(static_cast<int>(error), std::system_category());
+        }
+    }
+    throw std::filesystem::filesystem_error("rename", from, to, ec);
+#else
     std::filesystem::rename(from, to);
+#endif
 }
 
 }  // namespace io

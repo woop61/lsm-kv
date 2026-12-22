@@ -27,17 +27,26 @@ std::optional<uint64_t> ParseU64(std::string_view s, int base = 10) {
     return v;
 }
 
-// "000012.sst" -> 12
-std::optional<uint64_t> TableNumber(std::string_view name) {
-    if (!name.ends_with(".sst")) return std::nullopt;
-    return ParseU64(name.substr(0, name.size() - 4));
+// Immutable files that backups share: tables and blob files.
+// "000012.sst" -> 12; "000013.blob" -> 13.
+std::string_view SharedExtension(std::string_view name) {
+    for (std::string_view ext : {std::string_view(".sst"), std::string_view(".blob")}) {
+        if (name.ends_with(ext)) return ext;
+    }
+    return {};
 }
 
-std::string SharedName(uint64_t number, uint32_t crc, uint64_t size) {
+std::optional<uint64_t> TableNumber(std::string_view name) {
+    const std::string_view ext = SharedExtension(name);
+    if (ext.empty()) return std::nullopt;
+    return ParseU64(name.substr(0, name.size() - ext.size()));
+}
+
+std::string SharedName(uint64_t number, uint32_t crc, uint64_t size, std::string_view ext) {
     char buf[64];
-    std::snprintf(buf, sizeof(buf), "%06llu_%s_%llu.sst", static_cast<unsigned long long>(number),
+    std::snprintf(buf, sizeof(buf), "%06llu_%s_%llu", static_cast<unsigned long long>(number),
                   fileutil::Hex32(crc).c_str(), static_cast<unsigned long long>(size));
-    return buf;
+    return std::string(buf) + std::string(ext);
 }
 
 void WriteWholeFile(const fs::path& path, std::string_view data, bool sync) {
@@ -209,12 +218,13 @@ BackupStats BackupEngine::CreateNewBackup(DB& db) {
         std::multimap<std::pair<uint64_t, uint64_t>, std::string> shared;
         for (const auto& entry : fs::directory_iterator(dir_ / "shared")) {
             const std::string name = entry.path().filename().string();
-            if (!name.ends_with(".sst")) continue;
+            const std::string_view ext = SharedExtension(name);
+            if (ext.empty()) continue;
             const auto first = name.find('_');
             const auto last = name.rfind('_');
             if (first == std::string::npos || first == last) continue;
             const auto number = ParseU64(std::string_view(name).substr(0, first));
-            const auto size = ParseU64(std::string_view(name).substr(last + 1, name.size() - last - 5));
+            const auto size = ParseU64(std::string_view(name).substr(last + 1, name.size() - last - 1 - ext.size()));
             if (number && size) shared.emplace(std::make_pair(*number, *size), name);
         }
 
@@ -229,7 +239,7 @@ BackupStats BackupEngine::CreateNewBackup(DB& db) {
             }
             const uint64_t size = fs::file_size(path);
             const auto sum = fileutil::FileChecksum(path);
-            const std::string shared_name = SharedName(*number, sum.crc, sum.bytes);
+            const std::string shared_name = SharedName(*number, sum.crc, sum.bytes, SharedExtension(name));
             bool have = false;
             auto [lo, hi] = shared.equal_range({*number, size});
             for (auto it = lo; it != hi; ++it) have |= it->second == shared_name;

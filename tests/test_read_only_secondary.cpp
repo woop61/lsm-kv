@@ -5,6 +5,7 @@
 
 #include <gtest/gtest.h>
 #include "engine/db.hpp"
+#include "engine/posix_io.hpp"
 #include "engine/transaction.hpp"
 #include "support/temp_dir.hpp"
 
@@ -12,6 +13,7 @@
 #include <cstdio>
 #include <fstream>
 #include <map>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -225,6 +227,35 @@ TEST_F(ReadOnlyTest, SecondarySeesColumnFamiliesComeAndGo) {
 // flushes, compacts and rotates its manifest; a secondary catches up in a
 // loop and must always see a prefix: every key below the largest it sees.
 // Another thread reads from the secondary during the catch-ups.
+// A primary renames a new CURRENT over the old one while a secondary may
+// have it open. On Windows that needs a POSIX-semantics rename: MoveFileEx
+// refuses to replace a file another handle has open.
+TEST_F(ReadOnlyTest, RenameReplacesAFileAnotherHandleHasOpen) {
+    fs::create_directories(dir());
+    const fs::path target = dir() / "CURRENT";
+    const fs::path tmp = dir() / "CURRENT.tmp";
+    auto write = [](const fs::path& path, const std::string& text) {
+        std::ofstream(path, std::ios::binary | std::ios::trunc) << text;
+    };
+    write(target, "old");
+    const int reader = io::Open(target, O_RDONLY | O_CLOEXEC);
+    ASSERT_GE(reader, 0);
+    for (int i = 0; i < 3; ++i) {  // the replaced file's name must be free again at once
+        write(tmp, "new" + std::to_string(i));
+        ASSERT_NO_THROW(io::Rename(tmp, target));
+        std::ifstream in(target, std::ios::binary);
+        std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        EXPECT_EQ(text, "new" + std::to_string(i));
+        EXPECT_FALSE(fs::exists(tmp));
+    }
+    char buf[8] = {};
+    EXPECT_EQ(io::PRead(reader, buf, 3, 0, target), 3);  // the open handle still reads the old file
+    EXPECT_EQ(std::string(buf, 3), "old");
+    io::Close(reader);
+    // A missing source still fails.
+    EXPECT_THROW(io::Rename(dir() / "missing", target), std::system_error);
+}
+
 TEST_F(ReadOnlyTest, SecondaryFollowsALivePrimary) {
     Options o = SmallOptions();
     o.max_manifest_file_size = 4 * 1024;  // rotate the manifest often
@@ -233,17 +264,32 @@ TEST_F(ReadOnlyTest, SecondaryFollowsALivePrimary) {
     auto secondary = DB::OpenAsSecondary(o, dir());
     std::atomic<bool> done{false};
     std::atomic<int> written{1};
+    std::atomic<bool> failed{false};
+    std::mutex errors_mutex;
+    std::vector<std::string> errors;  // an exception in a thread must fail the test, not abort it
+    auto record = [&](const char* who, const std::exception& e) {
+        std::lock_guard l(errors_mutex);
+        errors.push_back(std::string(who) + ": " + e.what());
+        failed = true;
+    };
     std::thread writer([&] {
-        for (int i = 1; i < 20000; ++i) {
-            primary->Put({}, Key(i), std::to_string(i) + std::string(40, 'x'));
-            written = i + 1;
+        try {
+            for (int i = 1; i < 20000 && !failed; ++i) {
+                primary->Put({}, Key(i), std::to_string(i) + std::string(40, 'x'));
+                written = i + 1;
+            }
+        } catch (const std::exception& e) {
+            record("writer", e);
         }
         done = true;
     });
-    std::atomic<bool> failed{false};
     std::thread reader([&] {
-        while (!done && !failed) {
-            if (secondary->Get({}, Key(0)) != "0") failed = true;
+        try {
+            while (!done && !failed) {
+                if (secondary->Get({}, Key(0)) != "0") failed = true;
+            }
+        } catch (const std::exception& e) {
+            record("reader", e);
         }
     });
     int catch_ups = 0;
@@ -265,6 +311,8 @@ TEST_F(ReadOnlyTest, SecondaryFollowsALivePrimary) {
     }
     writer.join();
     reader.join();
+    for (const auto& e : errors) ADD_FAILURE() << e;
+    ASSERT_TRUE(errors.empty());
     ASSERT_TRUE(prefix);
     EXPECT_FALSE(failed);
     secondary->TryCatchUpWithPrimary();

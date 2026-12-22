@@ -112,6 +112,7 @@ MutableOptions MutablePart(const Options& o) {
     m.max_background_compactions = o.max_background_compactions;
     m.max_subcompactions = o.max_subcompactions;
     m.compaction = o.compaction;
+    m.blob = o.blob;
     return m;
 }
 
@@ -131,6 +132,10 @@ void ValidateColumnFamily(const MutableColumnFamilyOptions& m) {
             "universal merge widths must satisfy 2 <= min_merge_width <= max_merge_width");
     Require(u.max_size_amplification_percent >= 0, "universal max_size_amplification_percent must be >= 0");
     Require(m.compaction.fifo.max_table_files_size > 0, "fifo max_table_files_size must be > 0");
+    Require(m.compaction.max_concurrent_compactions >= 0, "max_concurrent_compactions must be >= 0");
+    Require(m.blob.blob_file_size > 0, "blob_file_size must be > 0");
+    Require(m.blob.gc_age_cutoff >= 0 && m.blob.gc_age_cutoff <= 1, "blob gc_age_cutoff must be in [0, 1]");
+    Require(sstable::CompressionSupported(m.blob.compression), "blob compression is not available in this build");
 }
 
 const char* StyleName(CompactionStyle style) {
@@ -150,11 +155,11 @@ size_t StallCount(const Version& version, const MutableColumnFamilyOptions& cm) 
 }
 
 MutableColumnFamilyOptions ColumnFamilyPart(const MutableOptions& m) {
-    return MutableColumnFamilyOptions{m.write_buffer_size, m.disable_auto_compactions, m.compaction};
+    return MutableColumnFamilyOptions{m.write_buffer_size, m.disable_auto_compactions, m.compaction, m.blob};
 }
 
 MutableColumnFamilyOptions ColumnFamilyPart(const ColumnFamilyOptions& o) {
-    return MutableColumnFamilyOptions{o.write_buffer_size, o.disable_auto_compactions, o.compaction};
+    return MutableColumnFamilyOptions{o.write_buffer_size, o.disable_auto_compactions, o.compaction, o.blob};
 }
 
 void ValidateMutable(const MutableOptions& m) {
@@ -200,6 +205,7 @@ void DB::SetColumnFamilyOptions(ColumnFamilyHandle* column_family, const Mutable
             mutable_.write_buffer_size = options.write_buffer_size;
             mutable_.disable_auto_compactions = options.disable_auto_compactions;
             mutable_.compaction = options.compaction;
+            mutable_.blob = options.blob;
         }
     }
     Logf(log(), "SetColumnFamilyOptions(%s): write_buffer_size=%zu disable_auto_compactions=%d style=%s",
@@ -246,6 +252,7 @@ void DB::SetOptions(const MutableOptions& options) {
 
 DB::~DB() {
     StopBackgroundThread();
+    *blob_may_delete_ = false;  // the versions are torn down, not the data
     Logf(log(), "Closing database");
     std::lock_guard writer(writer_mutex_);
     if (wal_ && !write_failed_) {
@@ -330,6 +337,7 @@ std::unique_ptr<DB> DB::Open(const Options& options, const std::filesystem::path
         Logf(db->log(), "Open failed: %s", e.what());
         throw;
     }
+    *db->blob_may_delete_ = true;  // from now on, unreferenced blob files go
     db->StartBackgroundThread();
     return db;
 }
@@ -431,7 +439,7 @@ DB::LoadedState DB::LoadState(const std::map<uint64_t, FileRef>& open_tables) co
         } else if (mode_ == OpenMode::kSecondary) {
             std::shared_ptr<const sstable::Table> table =
                     sstable::Table::Open(sstable::TableFileName(dir_, number), options_.table_options);
-            f = std::make_shared<const FileMeta>(FileMeta{info, std::move(table)});
+            f = std::make_shared<const FileMeta>(FileMeta{info, std::move(table), nullptr, nullptr, BlobFilesFor(info)});
         } else {
             f = OpenTable(info);  // never marked obsolete here, so never deleted
         }
@@ -584,6 +592,7 @@ void DB::FaultPoint(std::string_view point) const {
             // The "process" is dead from here on: nothing may swallow this,
             // and nothing may write after it.
             simulated_crash_ = true;
+            *blob_may_delete_ = false;  // a dead process deletes nothing either
             throw;
         }
     }
@@ -603,8 +612,70 @@ FileRef DB::OpenTable(const TableFileInfo& info) const {
     // Open it now (through the cache): a table that can't be read must fail
     // here, before anything refers to it, not on some later read.
     (void)table_cache_->Get(info.number);
-    return std::make_shared<const FileMeta>(
-            FileMeta{info, nullptr, table_cache_, std::make_shared<TableFileLifetime>(path, info.number, table_cache_)});
+    return std::make_shared<const FileMeta>(FileMeta{info, nullptr, table_cache_,
+                                                     std::make_shared<TableFileLifetime>(path, info.number, table_cache_),
+                                                     BlobFilesFor(info)});
+}
+
+std::vector<BlobFileRef> DB::BlobFilesFor(const TableFileInfo& info) const {
+    std::vector<BlobFileRef> out;
+    if (info.blob_files.empty()) return out;
+    std::lock_guard lock(blob_mutex_);
+    for (uint64_t number : info.blob_files) {
+        std::weak_ptr<const BlobFile>& slot = blob_registry_[number];
+        BlobFileRef file = slot.lock();
+        if (!file) {
+            const auto path = blob::BlobFileName(dir_, number);
+            if (!std::filesystem::exists(path)) {
+                throw ManifestCorruptionError("table " + std::to_string(info.number) + " references missing blob file " +
+                                              path.string());
+            }
+            file = std::make_shared<const BlobFile>(path, number, blob_may_delete_);
+            // A secondary keeps them open: its primary may delete them.
+            if (mode_ == OpenMode::kSecondary) file->Pin();
+            slot = file;
+        }
+        out.push_back(std::move(file));
+    }
+    std::erase_if(blob_registry_, [](const auto& entry) { return entry.second.expired(); });
+    return out;
+}
+
+std::string DB::ResolveBlob(std::string_view user_key, std::string_view index) const {
+    const blob::BlobIndex b = blob::BlobIndex::Decode(index);
+    BlobFileRef file;
+    {
+        std::lock_guard lock(blob_mutex_);
+        if (auto it = blob_registry_.find(b.file_number); it != blob_registry_.end()) file = it->second.lock();
+    }
+    // Every reader holds a Version, whose tables hold their blob files.
+    if (!file) throw sstable::CorruptionError("blob file " + std::to_string(b.file_number) + " is not live");
+    return file->Get(b, user_key);
+}
+
+BlobSettings DB::BlobSettingsFor(const ColumnFamilyData& cfd, const Version* gc_base) {
+    BlobSettings s;
+    {
+        std::lock_guard lock(mutable_mutex_);
+        s.options = cfd.mutable_options.blob;
+    }
+    s.dir = dir_;
+    s.sync = options_.table_options.sync;
+    s.new_file_number = [this] { return next_file_number_++; };
+    s.resolve = blob_resolver_;
+    s.rate_limiter = options_.rate_limiter.get();
+    if (gc_base != nullptr && s.options.gc_age_cutoff > 0) {
+        // The oldest gc_age_cutoff of the column family's live blob files.
+        std::set<uint64_t> live;
+        for (const auto& level : gc_base->levels) {
+            for (const FileRef& f : level) live.insert(f->info.blob_files.begin(), f->info.blob_files.end());
+        }
+        if (!live.empty()) {
+            const auto n = static_cast<size_t>(s.options.gc_age_cutoff * static_cast<double>(live.size()));
+            if (n > 0) s.relocate_below = *std::next(live.begin(), static_cast<std::ptrdiff_t>(std::min(n, live.size()) - 1)) + 1;
+        }
+    }
+    return s;
 }
 
 DB::CfdRef DB::AddColumnFamilyLocked(uint32_t id, const std::string& name, const ColumnFamilyOptions& options) {
@@ -803,9 +874,17 @@ void DB::Recover() {
 
         for (auto& [cf, mem] : mems) {
             const ColumnFamilyData& cfd = *cfs_.at(cf);
-            if (auto meta = sstable::FlushMemTable(mem, dir_, next_file_number_++, cfd.table_options)) {
-                const TableFileInfo info = TableFileInfo::FromMeta(*meta, 0, cf, NowSeconds());
+            const BlobSettings blob_settings = BlobSettingsFor(cfd, nullptr);
+            BlobSeparator blobs(blob_settings.options.enable ? &blob_settings : nullptr);
+            if (auto meta = sstable::FlushMemTable(mem, dir_, next_file_number_++, cfd.table_options,
+                                                   [&](std::string_view key, ValueType& type, std::string& value) {
+                                                       blobs.Process(key, type, value);
+                                                   })) {
+                blobs.Finish();
+                TableFileInfo info = TableFileInfo::FromMeta(*meta, 0, cf, NowSeconds());
+                info.blob_files = blobs.TakeTableRefs();
                 tables[cf].push_back(OpenTable(info));
+                (void)blobs.Release();
                 VersionEdit add;
                 add.AddFile(info);
                 next.Apply(add);
@@ -851,6 +930,10 @@ void DB::Recover() {
     // Step 5.
     FaultPoint("recover:before_delete_obsolete");
     DeleteObsoleteFiles();
+    // Memory now matches the manifest: blob files the recovery compactions
+    // below stop using may go. (Should Open still fail, ~DB switches this
+    // off again before the versions are torn down.)
+    *blob_may_delete_ = true;
 
     // Recovery may have added several L0 tables. With a background thread
     // Open() schedules the work instead of doing it here.
@@ -909,9 +992,14 @@ void DB::LogAndApplyLocked(const VersionEdit& edit) {
 // recognizes by name are touched. Failures are ignored: a leftover file is
 // harmless and is retried on the next Open().
 void DB::DeleteObsoleteFiles() {
+    std::set<uint64_t> live_blobs;
+    for (const auto& [number, info] : version_.files) live_blobs.insert(info.blob_files.begin(), info.blob_files.end());
     for (const auto& [parsed, path] : ListDbFiles(dir_)) {
         bool keep = true;
         switch (parsed.type) {
+            case FileType::kBlob:
+                keep = live_blobs.contains(parsed.number);
+                break;
             case FileType::kLog:
                 keep = parsed.number >= version_.MinLogNumber();
                 break;
@@ -984,10 +1072,19 @@ CheckpointInfo DB::CreateCheckpoint(const std::filesystem::path& target) {
             }
             manifest::SetCurrentFile(tmp, manifest_number);
         }
+        std::set<uint64_t> blob_numbers;
         for (const auto& [number, table] : state.files) {
             const auto from = sstable::TableFileName(dir_, number);
             if (fileutil::LinkOrCopyFile(from, tmp / from.filename())) ++info.linked_table_files;
             ++info.table_files;
+            blob_numbers.insert(table.blob_files.begin(), table.blob_files.end());
+        }
+        // Blob files are immutable like tables (and pinned by the same
+        // versions), so they are linked the same way.
+        for (uint64_t number : blob_numbers) {
+            const auto from = blob::BlobFileName(dir_, number);
+            (void)fileutil::LinkOrCopyFile(from, tmp / from.filename());
+            ++info.blob_files;
         }
         fileutil::SyncDirectory(tmp);
         io::Rename(tmp, target);
@@ -1021,6 +1118,7 @@ void DB::MarkReadOnly(const std::string& why) {
         }
     }
     write_failed_ = true;
+    *blob_may_delete_ = false;  // the manifest may not match memory any more
     state_changed_.notify_all();
     if (first) Notify([&](EventListener& l) { l.OnReadOnly(why); });
 }
@@ -1162,11 +1260,20 @@ bool DB::FlushOldestMemTableLocked(ColumnFamilyData& cfd) {
     FileRef table;
     VersionEdit edit;
     std::optional<sstable::FileMetaData> meta;
+    const BlobSettings blob_settings = BlobSettingsFor(cfd, nullptr);
+    BlobSeparator blobs(blob_settings.options.enable ? &blob_settings : nullptr);
     try {
-        meta = sstable::FlushMemTable(*imm.mem, dir_, number, cfd.table_options);
+        meta = sstable::FlushMemTable(*imm.mem, dir_, number, cfd.table_options,
+                                      [&](std::string_view key, ValueType& type, std::string& value) {
+                                          blobs.Process(key, type, value);
+                                      });
+        blobs.Finish();  // durable before the table that points into it
         FaultPoint("flush:after_table_written");
         if (meta) {
-            table = OpenTable(TableFileInfo::FromMeta(*meta, 0, cfd.id, NowSeconds()));
+            TableFileInfo info = TableFileInfo::FromMeta(*meta, 0, cfd.id, NowSeconds());
+            info.blob_files = blobs.TakeTableRefs();
+            table = OpenTable(info);
+            (void)blobs.Release();  // the table's BlobFiles own them now
             if (options_.paranoid_checks) {
                 table->table()->VerifyChecksums();
             }
@@ -1838,6 +1945,8 @@ std::optional<std::pair<ColumnFamilyData*, Compaction>> DB::PickCompactionLocked
     std::stable_sort(ranked.begin(), ranked.end(),
                      [](const auto& a, const auto& b) { return std::get<0>(a) > std::get<0>(b); });
     for (const auto& [score, cfd, cm] : ranked) {
+        const int limit = cm->compaction.max_concurrent_compactions;
+        if (limit > 0 && cfd->compactions.size() >= static_cast<size_t>(limit)) continue;
         std::shared_ptr<const Version> version;
         {
             std::shared_lock lock(mutex_);
@@ -1931,7 +2040,7 @@ DB::ReadView DB::GetReadView(const ReadOptions& options, const ColumnFamilyData&
 
 std::optional<std::string> DB::LookupKey(const ColumnFamilyData& cfd, const ReadView& view, std::string_view key,
                                          bool fill_cache) const {
-    LookupState state(key, view.snapshot, cfd.options.merge_operator.get());
+    LookupState state(key, view.snapshot, cfd.options.merge_operator.get(), &blob_resolver_);
     for (const auto& mem : view.memtables) {
         state.AddCoveringTombstone(mem->MaxCoveringTombstone(key, view.snapshot));
         mem->ForEachVersion(key, view.snapshot, [&](ValueType type, SequenceNumber seq, std::string_view value) {
@@ -2010,7 +2119,7 @@ std::unique_ptr<DBIterator> DB::NewIterator(const ReadOptions& options, ColumnFa
     ReadView view = GetReadView(options, cfd);
     return NewDBIterator(view.memtables, view.version, view.snapshot, options.lower_bound, options.upper_bound,
                          options.fill_cache, options_.table_options.prefix_extractor, options.prefix_same_as_start,
-                         cfd.options.merge_operator);
+                         cfd.options.merge_operator, &blob_resolver_);
 }
 
 SequenceNumber DB::LastSequence() const {
@@ -2230,7 +2339,7 @@ void DB::RunCompactionLocked(std::unique_lock<std::mutex>& work, ColumnFamilyDat
         edit.AddFile(moved);
         const FileMeta& source = *c.inputs[0][0];
         added.push_back(std::make_shared<const FileMeta>(
-                FileMeta{moved, source.pinned_table, source.table_cache, source.lifetime}));
+                FileMeta{moved, source.pinned_table, source.table_cache, source.lifetime, source.blob_files}));
     } else {
         // Step 1.
         const std::shared_ptr<const Version> base = cfd.current;
@@ -2242,12 +2351,14 @@ void DB::RunCompactionLocked(std::unique_lock<std::mutex>& work, ColumnFamilyDat
             target_file_size = cfd.mutable_options.compaction.target_file_size;
             max_subcompactions = mutable_.max_subcompactions;
         }
+        const BlobSettings blob_settings = BlobSettingsFor(cfd, base.get());
         work.unlock();
         subcompactions = SubcompactionBoundaries(c, static_cast<size_t>(max_subcompactions), target_file_size);
         result = RunSubcompactions(c, *base, snapshots, dir_, cfd.table_options, target_file_size,
                                    [this] { return next_file_number_++; }, [this] { return ShuttingDown(); },
                                    CompactionHooks{cfd.options.merge_operator.get(),
-                                                   cfd.options.compaction_filter.get(), options_.rate_limiter},
+                                                   cfd.options.compaction_filter.get(), options_.rate_limiter,
+                                                   &blob_settings},
                                    subcompactions);
         FaultPoint("compaction:after_tables_written");
         try {
@@ -2265,8 +2376,11 @@ void DB::RunCompactionLocked(std::unique_lock<std::mutex>& work, ColumnFamilyDat
                 }
             }
             if (creation_time == 0) creation_time = NowSeconds();
-            for (const auto& meta : result.outputs) {
-                added.push_back(OpenTable(TableFileInfo::FromMeta(meta, c.output_level, cfd.id, creation_time)));
+            for (size_t i = 0; i < result.outputs.size(); ++i) {
+                const auto& meta = result.outputs[i];
+                TableFileInfo out = TableFileInfo::FromMeta(meta, c.output_level, cfd.id, creation_time);
+                out.blob_files = result.output_blob_refs.at(i);
+                added.push_back(OpenTable(out));
                 if (options_.paranoid_checks) {
                     added.back()->table()->VerifyChecksums();
                 }
@@ -2280,6 +2394,10 @@ void DB::RunCompactionLocked(std::unique_lock<std::mutex>& work, ColumnFamilyDat
             for (const auto& meta : result.outputs) {
                 std::error_code ec;
                 std::filesystem::remove(meta.path, ec);
+            }
+            for (const auto& b : result.blob_outputs) {
+                std::error_code ec;
+                std::filesystem::remove(blob::BlobFileName(dir_, b.number), ec);
             }
             throw;
         }
@@ -2301,7 +2419,9 @@ void DB::RunCompactionLocked(std::unique_lock<std::mutex>& work, ColumnFamilyDat
         } else {
             ++stats_.compactions;
             stats_.bytes_read += c.InputBytes();
-            stats_.bytes_written += result.bytes_written;
+            stats_.bytes_written += result.bytes_written + result.blob_bytes_written;
+            stats_.blob_bytes_written += result.blob_bytes_written;
+            stats_.blobs_relocated += result.blobs_relocated;
             stats_.entries_dropped += result.entries_dropped;
             stats_.entries_filtered += result.entries_filtered;
         }
@@ -2350,7 +2470,7 @@ void DB::RunCompactionLocked(std::unique_lock<std::mutex>& work, ColumnFamilyDat
         }
         for (const FileRef& f : added) job.output_tables.push_back(f->info.number);
         job.bytes_read = c.IsTrivialMove() || c.deletion ? 0 : c.InputBytes();
-        job.bytes_written = result.bytes_written;
+        job.bytes_written = result.bytes_written + result.blob_bytes_written;
         job.entries_dropped = result.entries_dropped;
         job.subcompactions = c.IsTrivialMove() || c.deletion ? 0 : subcompactions.size() + 1;
         job.duration =
@@ -2796,6 +2916,22 @@ std::optional<std::string> DB::GetProperty(ColumnFamilyHandle* column_family, st
     if (what == "last-sequence") {
         return std::to_string(last_sequence);
     }
+    if (what == "num-blob-files" || what == "total-blob-file-size") {
+        std::map<uint64_t, BlobFileRef> blobs;
+        for (const auto& level : version->levels) {
+            for (const FileRef& f : level) {
+                for (const BlobFileRef& b : f->blob_files) blobs.emplace(b->number(), b);
+            }
+        }
+        if (what == "num-blob-files") return std::to_string(blobs.size());
+        uint64_t bytes = 0;
+        for (const auto& [number, b] : blobs) {
+            std::error_code ec;
+            const auto size = std::filesystem::file_size(b->path(), ec);
+            if (!ec) bytes += size;
+        }
+        return std::to_string(bytes);
+    }
     if (what == "total-sst-size") {
         uint64_t bytes = 0;
         for (int level = 0; level < kNumLevels; ++level) bytes += version->LevelBytes(level);
@@ -2870,6 +3006,11 @@ std::optional<std::string> DB::GetProperty(ColumnFamilyHandle* column_family, st
                       static_cast<unsigned long long>(compaction.failed), FormatBytes(compaction.bytes_read).c_str(),
                       FormatBytes(compaction.bytes_written).c_str(),
                       static_cast<unsigned long long>(compaction.entries_dropped));
+        if (compaction.blob_bytes_written > 0 || compaction.blobs_relocated > 0) {
+            out += Printf("Blob files: compactions wrote %s to blob files, relocated %llu values\n",
+                          FormatBytes(compaction.blob_bytes_written).c_str(),
+                          static_cast<unsigned long long>(compaction.blobs_relocated));
+        }
         if (compaction.fifo_deletions > 0) {
             out += Printf("FIFO: %llu deletions, %llu tables deleted\n",
                           static_cast<unsigned long long>(compaction.fifo_deletions),
@@ -2905,12 +3046,18 @@ void DB::VerifyChecksums() const {
         std::shared_lock lock(mutex_);
         for (const auto& [id, cfd] : cfs_) versions.push_back(cfd->current);
     }
+    std::map<uint64_t, BlobFileRef> blobs;
     for (const auto& version : versions) {
         for (const auto& level : version->levels) {
             for (const FileRef& f : level) {
                 f->table()->VerifyChecksums();
+                for (const BlobFileRef& b : f->blob_files) blobs.emplace(b->number(), b);
             }
         }
+    }
+    // Every record of every live blob file (the versions keep them on disk).
+    for (const auto& [number, file] : blobs) {
+        (void)blob::ForEachRecord(file->path(), [](uint64_t, const blob::ParsedRecord&) {});
     }
 }
 

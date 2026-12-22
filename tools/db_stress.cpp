@@ -148,6 +148,14 @@ std::vector<ColumnFamilyDescriptor> MakeDescriptors(const Config& c, const Optio
             d.options.compaction.style = CompactionStyle::kUniversal;
         }
         if (i % 2 == 1) d.options.write_buffer_size = c.write_buffer_size / 2;  // flush at different times
+        if (i == 1) {
+            // Key-value separation, with small blob files and eager
+            // relocation, so blob files come and go all the time.
+            d.options.blob.enable = true;
+            d.options.blob.min_blob_size = std::max<size_t>(c.value_size / 2, 1);
+            d.options.blob.blob_file_size = 64 * 1024;
+            d.options.blob.gc_age_cutoff = 0.5;
+        }
         out.push_back(std::move(d));
     }
     return out;
@@ -585,13 +593,19 @@ int RunCrashWriter(const Config& c, uint64_t start, uint64_t num_keys) {
     o.compaction.target_file_size = 32 * 1024;
     o.compaction.max_bytes_for_level_base = 128 * 1024;
     // Every op goes to the default column family and, in the same atomic
-    // batch, to "mirror" (universal style, smaller memtable: it flushes at
+    // batch, to "mirror" (universal style, blob files, smaller memtable: it flushes at
     // other times, so recovery has to replay each family from its own WAL
     // position). The crash test checks that the two always agree.
     o.create_missing_column_families = true;
     ColumnFamilyDescriptor mirror{"mirror", o.DefaultColumnFamilyOptions()};
     mirror.options.write_buffer_size = 10 * 1024;
     mirror.options.compaction.style = CompactionStyle::kUniversal;
+    // Its larger values live in blob files: a crash may also cut a blob
+    // file write short, or leave one no table points to.
+    mirror.options.blob.enable = true;
+    mirror.options.blob.min_blob_size = 16;
+    mirror.options.blob.blob_file_size = 32 * 1024;
+    mirror.options.blob.gc_age_cutoff = 0.5;
     auto db = DB::Open(o, c.db, {{std::string(kDefaultColumnFamilyName), o.DefaultColumnFamilyOptions()}, mirror});
     ColumnFamilyHandle* mirror_cf = db->GetColumnFamily("mirror");
     const WriteOptions wo{.sync = c.sync};

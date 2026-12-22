@@ -1,5 +1,6 @@
 #pragma once
 
+#include "engine/blob.hpp"
 #include "engine/column_family.hpp"
 #include "engine/compaction.hpp"
 #include "engine/compaction_filter.hpp"
@@ -57,6 +58,8 @@ struct ColumnFamilyOptions {
     // See Options::merge_operator / Options::compaction_filter.
     std::shared_ptr<const MergeOperator> merge_operator;
     std::shared_ptr<const CompactionFilter> compaction_filter;
+    // Key-value separation for large values (see engine/blob.hpp).
+    BlobOptions blob{};
 };
 
 struct ColumnFamilyDescriptor {
@@ -114,6 +117,12 @@ struct Options {
     // Called by compaction for the newest value of each key no snapshot can
     // see; may drop or rewrite it. See engine/compaction_filter.hpp.
     std::shared_ptr<const CompactionFilter> compaction_filter;
+
+    // Key-value separation for the default column family: values of at
+    // least blob.min_blob_size bytes go to blob files and the tables keep a
+    // small index to them, so compactions move the index instead of the
+    // value. See engine/blob.hpp.
+    BlobOptions blob{};
 
     // Caps the disk bandwidth of compaction: every input block it reads from
     // disk and every byte it writes is charged here. Flushes, WAL writes and
@@ -196,6 +205,7 @@ struct Options {
         cf.disable_auto_compactions = disable_auto_compactions;
         cf.merge_operator = merge_operator;
         cf.compaction_filter = compaction_filter;
+        cf.blob = blob;
         return cf;
     }
 
@@ -227,6 +237,7 @@ struct MutableColumnFamilyOptions {
     size_t write_buffer_size = 0;
     bool disable_auto_compactions = false;
     CompactionOptions compaction{};
+    BlobOptions blob{};
 };
 
 // The options that may change while the DB is open (DB::SetOptions); same
@@ -241,6 +252,7 @@ struct MutableOptions {
     int max_background_compactions = 0;
     int max_subcompactions = 1;
     CompactionOptions compaction{};
+    BlobOptions blob{};
 };
 
 struct ReadOptions {
@@ -319,6 +331,8 @@ struct CompactionStats {
     uint64_t bytes_written = 0;
     uint64_t entries_dropped = 0;   // shadowed versions + obsolete tombstones (+ merged operands)
     uint64_t entries_filtered = 0;  // values the compaction filter removed or changed
+    uint64_t blob_bytes_written = 0;  // part of bytes_written that went to blob files
+    uint64_t blobs_relocated = 0;     // values moved out of old blob files (garbage collection)
 };
 
 // What DB::CreateCheckpoint() wrote.
@@ -326,6 +340,7 @@ struct CheckpointInfo {
     SequenceNumber sequence = 0;  // every write up to this one is in the checkpoint
     size_t table_files = 0;
     size_t linked_table_files = 0;  // hard-linked; the rest were copied
+    size_t blob_files = 0;          // linked or copied like the tables
     size_t wal_files = 0;
     uint64_t wal_bytes = 0;
 };
@@ -448,6 +463,7 @@ public:
         mutable_options.write_buffer_size = this->options.write_buffer_size;
         mutable_options.disable_auto_compactions = this->options.disable_auto_compactions;
         mutable_options.compaction = this->options.compaction;
+        mutable_options.blob = this->options.blob;
     }
     ColumnFamilyData(const ColumnFamilyData&) = delete;
     ColumnFamilyData& operator=(const ColumnFamilyData&) = delete;
@@ -784,6 +800,8 @@ public:
     //   "kv.approximate-memory-usage"    bytes in memtables + block cache
     //   "kv.last-sequence"               sequence number of the latest write
     //   "kv.total-sst-size"              bytes of the column family's live tables
+    //   "kv.num-blob-files"              blob files the column family's tables use
+    //   "kv.total-blob-file-size"        their bytes
     //   "kv.read-only"                   "0", or "1: <reason>"
     //   "kv.latency"                     latency percentiles per operation
     //   "kv.column-families"             names of the column families, one per line
@@ -911,6 +929,12 @@ private:
     void WriteNewManifestLocked(const manifest::VersionState& state);
     void DeleteObsoleteFiles();
     FileRef OpenTable(const TableFileInfo& info) const;
+    // Blob files (engine/blob.hpp): the shared BlobFile of each blob file a
+    // table references (created on first use); the value an index points
+    // to; what a flush or compaction of `cfd` needs to write blob files.
+    [[nodiscard]] std::vector<BlobFileRef> BlobFilesFor(const TableFileInfo& info) const;
+    [[nodiscard]] std::string ResolveBlob(std::string_view user_key, std::string_view index) const;
+    [[nodiscard]] BlobSettings BlobSettingsFor(const ColumnFamilyData& cfd, const Version* gc_base);
     // Runs compactions until every level is within budget (in the calling
     // thread: synchronous mode and recovery). Failures other than a failed
     // manifest write are counted and swallowed: compaction is maintenance, a
@@ -952,6 +976,14 @@ private:
     std::vector<ColumnFamilyDescriptor> descriptors_;  // from Open (fixed afterwards)
     // Open tables, at most max_open_files - 10 (see Options).
     const std::shared_ptr<TableCache> table_cache_;
+    // Whether a BlobFile no table references any more is unlinked: only in
+    // a writable DB, from the end of Open until it closes or turns read-only.
+    const std::shared_ptr<std::atomic<bool>> blob_may_delete_ = std::make_shared<std::atomic<bool>>(false);
+    mutable std::mutex blob_mutex_;  // leaf lock: blob_registry_
+    mutable std::map<uint64_t, std::weak_ptr<const BlobFile>> blob_registry_;
+    const LookupState::BlobResolver blob_resolver_ = [this](std::string_view key, std::string_view index) {
+        return ResolveBlob(key, index);
+    };
     std::shared_ptr<Logger> logger_;  // set by Open() before anything else runs
     std::unique_ptr<fileutil::FileLock> dir_lock_;  // LOCK, held while open (Open() only)
     OpenMode mode_ = OpenMode::kReadWrite;           // fixed by the Open* function

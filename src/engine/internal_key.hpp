@@ -18,12 +18,22 @@ enum class ValueType : uint8_t {
     // kMaxSequenceNumber, for the "largest key" of a table whose range
     // tombstones end at that (exclusive) user key: see version.hpp.
     kTypeRangeDeletion = 0x0F,
+    // A value kept in a blob file: the entry's value is an encoded
+    // blob::BlobIndex (see engine/blob.hpp). Only in tables, written by
+    // flushes and compactions; never in a write batch, WAL or memtable.
+    kTypeBlobIndex = 0x03,
 };
 
 // The type to seek with: among entries with the same user key and sequence
 // number the highest type sorts first, so (key, seq, kValueTypeForSeek) is
 // the first internal key of `key` visible at snapshot `seq`.
 inline constexpr ValueType kValueTypeForSeek = ValueType::kTypeRangeDeletion;
+
+// Types a table entry may carry: the write types plus blob indexes.
+inline bool IsKnownTableValueType(uint8_t raw) {
+    return raw <= static_cast<uint8_t>(ValueType::kTypeBlobIndex) ||
+           raw == static_cast<uint8_t>(ValueType::kTypeRangeDeletion);
+}
 
 // Types a write batch / WAL record may carry.
 inline bool IsKnownValueType(uint8_t raw) {

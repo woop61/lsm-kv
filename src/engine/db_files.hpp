@@ -18,7 +18,7 @@ namespace dbfiles {
 inline constexpr std::string_view kLockFileName = "LOCK";
 inline constexpr std::string_view kLogSuffix = ".log";
 
-enum class FileType { kLog, kTable, kTableTemp, kManifest, kCurrent, kCurrentTemp, kLock };
+enum class FileType { kLog, kTable, kTableTemp, kManifest, kCurrent, kCurrentTemp, kLock, kBlob };
 
 struct ParsedFileName {
     FileType type;
@@ -54,6 +54,7 @@ inline std::optional<ParsedFileName> ParseFileName(std::string_view name) {
     if (auto f = with_suffix(kLogSuffix, FileType::kLog)) return f;
     if (auto f = with_suffix(".sst", FileType::kTable)) return f;
     if (auto f = with_suffix(".sst.tmp", FileType::kTableTemp)) return f;
+    if (auto f = with_suffix(".blob", FileType::kBlob)) return f;
     return std::nullopt;
 }
 

@@ -23,6 +23,9 @@
 #include "engine/internal_key.hpp"
 #include "engine/merge_operator.hpp"
 
+#include <functional>
+#include <stdexcept>
+
 #include <algorithm>
 #include <optional>
 #include <string>
@@ -31,8 +34,13 @@
 
 class LookupState {
 public:
-    LookupState(std::string_view key, SequenceNumber snapshot, const MergeOperator* merge_operator = nullptr)
-        : key_(key), snapshot_(snapshot), merge_operator_(merge_operator) {}
+    // `resolve_blob` reads a value kept in a blob file: (user key, encoded
+    // blob index) -> value (see engine/blob.hpp).
+    using BlobResolver = std::function<std::string(std::string_view, std::string_view)>;
+
+    LookupState(std::string_view key, SequenceNumber snapshot, const MergeOperator* merge_operator = nullptr,
+                const BlobResolver* resolve_blob = nullptr)
+        : key_(key), snapshot_(snapshot), merge_operator_(merge_operator), resolve_blob_(resolve_blob) {}
 
     [[nodiscard]] std::string_view key() const noexcept { return key_; }
     [[nodiscard]] SequenceNumber snapshot() const noexcept { return snapshot_; }
@@ -51,6 +59,11 @@ public:
         switch (type) {
             case ValueType::kTypeValue:
                 return Finish(std::string(value));
+            case ValueType::kTypeBlobIndex:
+                if (resolve_blob_ == nullptr || !*resolve_blob_) {
+                    throw std::logic_error("blob index without a blob resolver");
+                }
+                return Finish((*resolve_blob_)(key_, value));
             case ValueType::kTypeMerge:
                 operands_.emplace_back(value);
                 return false;
@@ -92,6 +105,7 @@ private:
     std::string_view key_;
     SequenceNumber snapshot_;
     const MergeOperator* merge_operator_;
+    const BlobResolver* resolve_blob_;
     std::vector<std::string> operands_;  // newest first
     SequenceNumber covering_ = 0;
     bool done_ = false;

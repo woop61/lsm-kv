@@ -12,6 +12,7 @@
 #include <map>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -319,8 +320,12 @@ TEST(UniversalVsLeveledTest, LowerWriteAmplification) {
         const double user = static_cast<double>(db->GetWriteStats().wal_bytes);
         return static_cast<double>(db->GetCompactionStats().bytes_written) / user;
     };
-    const double leveled = run(CompactionStyle::kLevel);
+    // Both at once: each is thousands of tiny flushes, slow where file
+    // creation is (several minutes on the Windows CI runner).
+    double leveled = 0;
+    std::thread level_thread([&] { leveled = run(CompactionStyle::kLevel); });
     const double universal = run(CompactionStyle::kUniversal);
+    level_thread.join();
     RecordProperty("leveled_compaction_write_amp", std::to_string(leveled));
     RecordProperty("universal_compaction_write_amp", std::to_string(universal));
     EXPECT_LT(universal, leveled) << "leveled " << leveled << " universal " << universal;

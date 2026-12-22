@@ -17,6 +17,7 @@
 // swaps a shared_ptr. Readers that copied the old pointer keep a consistent
 // view, and the tables it references stay open until the last reader drops it.
 
+#include "engine/blob.hpp"
 #include "engine/internal_key.hpp"
 #include "engine/lookup.hpp"
 #include "engine/table_cache.hpp"
@@ -80,6 +81,9 @@ struct FileMeta {
     std::shared_ptr<const sstable::Table> pinned_table{};
     std::shared_ptr<TableCache> table_cache{};
     std::shared_ptr<TableFileLifetime> lifetime{};
+    // The blob files of info.blob_files, kept alive (and so on disk) as
+    // long as the table is in some Version.
+    std::vector<BlobFileRef> blob_files{};
 
     // The open table. Hold on to the result while reading from it: the
     // cache may close its own reference at any time.
@@ -163,8 +167,9 @@ public:
     // Point lookup in the tables alone: nullopt = no entry for the key at or
     // below the snapshot; otherwise the value (nullopt inside = deleted).
     using LookupResult = std::optional<std::optional<std::string>>;
-    [[nodiscard]] LookupResult Get(std::string_view key, SequenceNumber snapshot, bool fill_cache = true) const {
-        LookupState state(key, snapshot);
+    [[nodiscard]] LookupResult Get(std::string_view key, SequenceNumber snapshot, bool fill_cache = true,
+                                   const LookupState::BlobResolver* resolve_blob = nullptr) const {
+        LookupState state(key, snapshot, nullptr, resolve_blob);
         Lookup(state, fill_cache);
         state.Finalize();
         if (!state.done()) return std::nullopt;

@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
+#include <functional>
 #include <optional>
 #include <string>
 #include <system_error>
@@ -160,17 +161,32 @@ private:
 // The memtable must no longer receive writes (it is "immutable"); the caller
 // keeps ownership. Returns std::nullopt and creates no file if `mem` is empty.
 // On failure the temporary file is removed and the exception is rethrown.
+//
+// `transform`, if set, may rewrite each entry's type and value before it is
+// written (key-value separation: see engine/blob.hpp).
+using EntryTransform = std::function<void(std::string_view user_key, ValueType& type, std::string& value)>;
+
 inline std::optional<FileMetaData> FlushMemTable(const MemTable& mem,
                                                  const std::filesystem::path& dir,
                                                  uint64_t file_number,
-                                                 const Options& options = {}) {
+                                                 const Options& options = {},
+                                                 const EntryTransform& transform = {}) {
     if (mem.Empty()) {
         return std::nullopt;
     }
     std::filesystem::create_directories(dir);
     TableFileWriter writer(dir, file_number, options);
+    std::string value;
     for (auto it = mem.begin(); it != mem.end(); ++it) {
-        writer.Add(EncodeInternalKey(it.key()), it.value());
+        if (!transform) {
+            writer.Add(EncodeInternalKey(it.key()), it.value());
+            continue;
+        }
+        const InternalKey& key = it.key();
+        ValueType type = key.type();
+        value.assign(it.value());
+        transform(key.user_key(), type, value);
+        writer.Add(EncodeInternalKey(key.user_key(), key.sequence_number(), type), value);
     }
     if (mem.HasRangeTombstones()) {
         writer.SetRangeTombstones(FragmentedRangeTombstones(mem.RangeTombstones()));

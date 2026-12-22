@@ -22,6 +22,11 @@ An embedded key-value store for C++20, built as a log-structured merge tree
   compactions run at once on key ranges that don't overlap, and one large
   compaction can be split into subcompactions that run in parallel. Writes
   slow down, then stop, only when all of that falls behind.
+- **Key-value separation for large values.** Values above a size threshold
+  go to blob files, and the tables keep a small pointer, so compactions move
+  pointers instead of rewriting the values. Compactions relocate the live
+  values out of the oldest blob files, and a blob file is deleted as soon as
+  no table points into it.
 - **Optimistic and pessimistic transactions.** Read your own uncommitted
   writes (point reads and iterators), then commit atomically. Optimistic
   transactions fail cleanly at commit if another writer changed a key you
@@ -164,7 +169,7 @@ every option and method.
 | `Flush()`, `CompactRange(begin, end)` | Manual flush and compaction. |
 | `CreateCheckpoint(dir)` | Writes an openable copy of the DB: tables are hard-linked, the WALs copied. Writers pause only while the WALs are copied. |
 | `BackupEngine` | Incremental backups in a directory: `CreateNewBackup`, `VerifyBackup`, `RestoreDBFromBackup`, `PurgeOldBackups`. See [`backup_engine.hpp`](src/engine/backup_engine.hpp). |
-| `GetProperty(name)` | `"kv.stats"`, `"kv.levels"`, `"kv.sstables"`, `"kv.latency"`, `"kv.num-files-at-level<N>"`, `"kv.total-sst-size"`, `"kv.approximate-memory-usage"`, `"kv.read-only"`, ... |
+| `GetProperty(name)` | `"kv.stats"`, `"kv.levels"`, `"kv.sstables"`, `"kv.latency"`, `"kv.num-files-at-level<N>"`, `"kv.total-sst-size"`, `"kv.num-blob-files"`, `"kv.total-blob-file-size"`, `"kv.approximate-memory-usage"`, `"kv.read-only"`, ... |
 | `GetLatency(type)` | p50/p95/p99/p99.9 of `Get`, `MultiGet`, writes, flushes and compactions. |
 | `VerifyChecksums()` | Reads every block of every table and checks it. |
 | `IsReadOnly()`, `ReadOnlyReason()` | See [errors](#errors-and-durability). |
@@ -180,6 +185,8 @@ every option and method.
 | `table_options.bloom_bits_per_key` | 10 | About 1% false positives. 0 turns bloom filters off. |
 | `compaction.*` | | Style (`kLevel`, `kUniversal` or `kFifo`), L0 trigger (in universal style: the most sorted runs), level size budget and multiplier, target file size, `universal.*` (size ratio, merge width, size amplification limit) and `fifo.*` (`max_table_files_size`, `ttl_seconds`); see [`column_family.hpp`](src/engine/column_family.hpp). |
 | `max_subcompactions` | 1 | Split one large compaction into up to this many key ranges compacted in parallel. |
+| `compaction.max_concurrent_compactions` | 0 (no limit) | Per column family: at most this many of its compactions run at once, leaving the other threads to other families. |
+| `blob.*` | off | Key-value separation, per column family: `enable`, `min_blob_size` (4 KiB), `blob_file_size` (256 MiB), `compression`, `gc_age_cutoff` (0.25: compactions relocate the values of the oldest quarter of blob files). See [`blob.hpp`](src/engine/blob.hpp). |
 | `max_total_wal_size` | 4 × the write buffers | Once the WALs add up to more, the column families that keep the oldest one alive are flushed, so a rarely written family doesn't pin old WALs forever. |
 | `level0_slowdown_writes_trigger` / `level0_stop_writes_trigger` | 8 / 12 | Write throttling when L0 piles up. Universal families count sorted runs, so set these above their compaction trigger; FIFO families never stall on them. |
 | `periodic_work_interval` | 60 s | How often an idle background thread checks for time-based work (FIFO TTL). |
@@ -233,6 +240,7 @@ work is retried. If flushes keep failing, writers stall and then throw
 |---|---|
 | `NNNNNN.log` | WAL shared by every column family's memtable. CRC32-framed records; a batch is one record, and its updates of non-default families carry the family's id. |
 | `NNNNNN.sst` | Sorted table: data blocks, index, then meta blocks found through a metaindex (bloom filter, range tombstones, properties such as the prefix extractor's name), and a footer. Each block is checksummed; data blocks may be compressed. Format v1 tables (no metaindex) are still read. |
+| `NNNNNN.blob` | Blob file: large values, each record checksummed and optionally compressed, with its key. Tables point into it; it is deleted once no table does. |
 | `MANIFEST-NNNNNN` | Log of version edits: column families, live tables per family and level, the oldest WAL each family still needs, sequence. |
 | `CURRENT` | Name of the live manifest, replaced atomically. |
 | `LOCK`, `LOG`, `LOG.old` | Process lock, info log. |
@@ -266,7 +274,7 @@ data take `--cf=NAME` to work on a column family other than the default.
 ## Testing
 
 ```sh
-ctest --test-dir build -j                          # everything (about 660 tests)
+ctest --test-dir build -j                          # everything (about 690 tests)
 ./build/unit_tests --gtest_filter='DiskError*'     # one area
 ```
 
@@ -285,13 +293,14 @@ What the suite covers:
 - **Crash test.** `tests/test_crash.cpp` SIGKILLs a writer process at random
   points and checks the recovered state against the writes it acknowledged.
   Every write also goes, in the same batch, to a second column family with
-  a smaller memtable and universal compaction; after each crash the two
-  must match exactly.
+  a smaller memtable, universal compaction and blob files with a 16-byte
+  threshold; after each crash the two must match exactly.
 - **Stress.** `db_stress` runs concurrent puts, deletes, range deletes,
   reads, MultiGets, scans, snapshots, transactions and compactions against
   an exact model, with reopens. Shared counters incremented by racing
   transactions must add up exactly. It spreads the work over three column
-  families (one of them universal), writes atomic batches across them, and
+  families (one of them universal, one storing values in blob files with
+  relocation GC), writes atomic batches across them, and
   creates and drops scratch column families while the other threads write.
 - **Concurrency.** Parallel compactions are checked with gated background
   threads (a flush completes while a compaction is stuck; three
@@ -336,14 +345,14 @@ features: `multireadrandom`, `prefixscan` and `prefixmiss` (with
 `--prefix_len`), `mergerandom`, `readwhilecompacting` (with
 `--compaction_rate`), `ingest` (bulk load through `SstFileWriter`) and
 `txnrandom` (optimistic transactions). `--compaction_style=fifo`,
-`--max_subcompactions` and `--column_families` select the newer engine
-modes.
+`--max_subcompactions`, `--column_families` and `--enable_blob_files`
+select the newer engine modes.
 
 [docs/BENCHMARKS.md](docs/BENCHMARKS.md) has measured numbers and what they
 mean: MultiGet, prefix bloom filters (seeks to absent prefixes are 4.5x
 faster), merge throughput, how accurately the compaction rate limiter
-holds its rate, the three compaction styles side by side, and what
-subcompactions do to a full compaction.
+holds its rate, the three compaction styles side by side, what
+subcompactions do to a full compaction, and blob files for 4 KiB values.
 
 ## License
 
