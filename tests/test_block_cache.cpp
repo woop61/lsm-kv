@@ -42,6 +42,88 @@ std::string UserKey(int i) {
 // BlockCache
 // ---------------------------------------------------------------------------
 
+namespace {
+
+constexpr size_t kShards = BlockCache::kNumShards;
+
+int Survivors(BlockCache& cache, uint64_t id, int n) {
+    int alive = 0;
+    for (int i = 0; i < n; ++i) alive += cache.Lookup(id, static_cast<uint64_t>(i)) != nullptr ? 1 : 0;
+    return alive;
+}
+
+}  // namespace
+
+TEST(BlockCachePriorityTest, DataChurnDoesNotEvictHighPriorityBlocks) {
+    for (auto priority : {sstable::CachePriority::kHigh, sstable::CachePriority::kLow}) {
+        BlockCache cache(kShards * 10000, 0.5);  // 5000 bytes of high-priority pool per shard
+        auto block = MakeBlock();
+        // 64 x 100 bytes: about 400 per shard, well within each pool.
+        for (int i = 0; i < 64; ++i) cache.Insert(1, static_cast<uint64_t>(i), block, 100, priority);
+        // A scan of 1 MB of data blocks through a 160 KB cache.
+        for (int i = 0; i < 10000; ++i) cache.Insert(2, static_cast<uint64_t>(i), block, 100);
+        const int alive = Survivors(cache, 1, 64);
+        if (priority == sstable::CachePriority::kHigh) {
+            EXPECT_EQ(alive, 64);
+            EXPECT_EQ(cache.Stats().high_priority_usage, 6400u);
+        } else {
+            EXPECT_EQ(alive, 0);
+            EXPECT_EQ(cache.Stats().high_priority_usage, 0u);
+        }
+        EXPECT_LE(cache.Stats().usage, kShards * 10000);
+    }
+}
+
+TEST(BlockCachePriorityTest, ThePoolIsCappedAndOverflowIsDemoted) {
+    BlockCache cache(kShards * 10000, 0.1);  // 1000 bytes of pool per shard
+    auto block = MakeBlock();
+    for (int i = 0; i < 1600; ++i) cache.Insert(1, static_cast<uint64_t>(i), block, 100, sstable::CachePriority::kHigh);
+    EXPECT_LE(cache.Stats().high_priority_usage, kShards * 1000);
+    // Hits promote demoted blocks back into the pool, demoting others.
+    for (int i = 0; i < 1600; ++i) (void)cache.Lookup(1, static_cast<uint64_t>(i));
+    auto s = cache.Stats();
+    EXPECT_LE(s.high_priority_usage, kShards * 1000);
+    EXPECT_LE(s.usage, kShards * 10000);
+    // Data churn takes everything but the pool: ten 100-byte blocks a shard.
+    for (int i = 0; i < 10000; ++i) cache.Insert(2, static_cast<uint64_t>(i), block, 100);
+    EXPECT_EQ(Survivors(cache, 1, 1600), static_cast<int>(kShards * 10));
+}
+
+TEST(BlockCachePriorityTest, ZeroRatioIsAPlainLru) {
+    BlockCache cache(kShards * 10000, 0.0);
+    auto block = MakeBlock();
+    for (int i = 0; i < 64; ++i) cache.Insert(1, static_cast<uint64_t>(i), block, 100, sstable::CachePriority::kHigh);
+    EXPECT_EQ(cache.Stats().high_priority_usage, 0u);
+    for (int i = 0; i < 10000; ++i) cache.Insert(2, static_cast<uint64_t>(i), block, 100);
+    EXPECT_EQ(Survivors(cache, 1, 64), 0);
+    EXPECT_THROW(BlockCache(1000, 1.5), std::invalid_argument);
+}
+
+TEST(BlockCachePriorityTest, ConcurrentMixedPriorities) {
+    BlockCache cache(kShards * 4000, 0.3);
+    auto block = MakeBlock();
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 4; ++t) {
+        threads.emplace_back([&, t] {
+            std::mt19937 rng(static_cast<unsigned>(t));
+            for (int i = 0; i < 20000; ++i) {
+                const uint64_t key = rng() % 2000;
+                const auto priority = key % 3 == 0 ? sstable::CachePriority::kHigh : sstable::CachePriority::kLow;
+                if (rng() % 2) {
+                    cache.Insert(1, key, block, 50 + key % 100, priority);
+                } else {
+                    (void)cache.Lookup(1, key);
+                }
+            }
+        });
+    }
+    for (auto& th : threads) th.join();
+    const auto s = cache.Stats();
+    EXPECT_LE(s.usage, kShards * 4000);
+    EXPECT_LE(s.high_priority_usage, s.usage);
+    EXPECT_LE(s.high_priority_usage, kShards * 1200);
+}
+
 TEST(BlockCacheTest, MissThenHit) {
     BlockCache cache(1 << 20);
     EXPECT_EQ(cache.Lookup(1, 0), nullptr);

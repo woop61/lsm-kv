@@ -11,7 +11,7 @@
 //            [--column_families=1] [--max_subcompactions=1]
 //            [--enable_blob_files=false] [--min_blob_size=4096] [--blob_gc_age_cutoff=0.25]
 //            [--blob_gc_force_threshold=1.0] [--filter_type=bloom|ribbon] [--bloom_bits=10]
-//            [--index_partition_size=0]
+//            [--index_partition_size=0] [--cache_high_priority_ratio=0.5]
 //            [--fifo_allow_compaction=false]
 //
 // The write triggers default to 8 / 12, and for universal style to the
@@ -104,6 +104,7 @@ struct Config {
     filter::FilterType filter_type = filter::FilterType::kBloom;
     int bloom_bits = 10;
     size_t index_partition_size = 0;
+    double cache_high_priority_ratio = 0.5;
     bool fifo_allow_compaction = false;
 };
 
@@ -211,6 +212,7 @@ private:
         Options o;
         o.write_buffer_size = c_.write_buffer_size;
         o.block_cache_size = c_.cache_size;
+        o.block_cache_high_priority_ratio = c_.cache_high_priority_ratio;
         o.table_options.compression = c_.compression;
         o.merge_operator = std::make_shared<UInt64AddOperator>();
         o.max_background_compactions = c_.max_background_compactions;
@@ -610,7 +612,7 @@ int main(int argc, char** argv) {
                     "         [--column_families=1] [--max_subcompactions=1]\n"
                     "         [--enable_blob_files=false] [--min_blob_size=4096] [--blob_gc_age_cutoff=0.25]\n"
                     "         [--blob_gc_force_threshold=1.0] [--filter_type=bloom|ribbon] [--bloom_bits=10]\n"
-                    "         [--index_partition_size=0]\n"
+                    "         [--index_partition_size=0] [--cache_high_priority_ratio=0.5]\n"
                     "         [--fifo_allow_compaction=false]\n"
                     "Other benchmark names: multireadrandom, readmissing, prefixscan, prefixmiss, mergerandom,\n"
                     "readwhilecompacting, compact, ingest, txnrandom (see the top of tools/db_bench.cpp).\n");
@@ -666,6 +668,7 @@ int main(int argc, char** argv) {
         }
         c.bloom_bits = static_cast<int>(flags.Int("bloom_bits", 10));
         c.index_partition_size = static_cast<size_t>(flags.Int("index_partition_size", 0));
+        c.cache_high_priority_ratio = std::stod(flags.Str("cache_high_priority_ratio", "0.5"));
         c.fifo_allow_compaction = flags.Bool("fifo_allow_compaction", false);
         if (c.column_families < 1) throw std::invalid_argument("--column_families must be >= 1");
         if (c.batch_size == 0) throw std::invalid_argument("--batch_size must be positive");

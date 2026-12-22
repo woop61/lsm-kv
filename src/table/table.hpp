@@ -492,7 +492,7 @@ private:
         }
         auto block = std::make_shared<const Block>(ReadBlock(handle, /*verify=*/true));
         if (cache != nullptr && fill_cache) {
-            cache->Insert(cache_id_, handle.offset, block, block->size());
+            cache->Insert(cache_id_, handle.offset, block, block->size(), CachePriority::kHigh);
         }
         return block;
     }

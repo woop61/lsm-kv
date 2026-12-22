@@ -86,6 +86,10 @@ struct Options {
     // Size of the cache of uncompressed data blocks Open() creates when
     // table_options.block_cache is null. 0 disables the cache.
     size_t block_cache_size = 8 * 1024 * 1024;
+    // Share of that cache reserved for index and filter partitions (tables
+    // written with table_options.index_partition_size): data blocks can't
+    // evict them while they fit in it. Unused when no table is partitioned.
+    double block_cache_high_priority_ratio = 0.5;
     // Column families (see engine/column_family.hpp). DB::Open with
     // descriptors creates the ones it names that don't exist yet if this is
     // set, and throws otherwise.

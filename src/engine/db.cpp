@@ -82,7 +82,8 @@ namespace {
 // (on Open, after flushes and compactions) shares one cache.
 Options WithBlockCache(Options options) {
     if (!options.table_options.block_cache && options.block_cache_size > 0) {
-        options.table_options.block_cache = std::make_shared<sstable::BlockCache>(options.block_cache_size);
+        options.table_options.block_cache = std::make_shared<sstable::BlockCache>(options.block_cache_size,
+                                                                           options.block_cache_high_priority_ratio);
     }
     if (!options.table_options.prefix_extractor) {
         options.table_options.prefix_extractor = options.prefix_extractor;
