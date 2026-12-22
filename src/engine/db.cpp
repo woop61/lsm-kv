@@ -82,7 +82,8 @@ namespace {
 // (on Open, after flushes and compactions) shares one cache.
 Options WithBlockCache(Options options) {
     if (!options.table_options.block_cache && options.block_cache_size > 0) {
-        options.table_options.block_cache = std::make_shared<sstable::BlockCache>(options.block_cache_size);
+        options.table_options.block_cache = std::make_shared<sstable::BlockCache>(options.block_cache_size,
+                                                                           options.block_cache_high_priority_ratio);
     }
     if (!options.table_options.prefix_extractor) {
         options.table_options.prefix_extractor = options.prefix_extractor;
@@ -300,6 +301,11 @@ void ValidateOpen(const Options& options, const std::vector<ColumnFamilyDescript
     if (!sstable::CompressionSupported(options.table_options.compression)) {
         throw std::invalid_argument(std::string("compression '") +
                                     sstable::CompressionName(options.table_options.compression) +
+                                    "' is not available in this build");
+    }
+    if (!sstable::CompressionSupported(options.wal_compression)) {
+        throw std::invalid_argument(std::string("wal_compression '") +
+                                    sstable::CompressionName(options.wal_compression) +
                                     "' is not available in this build");
     }
 }
@@ -921,7 +927,7 @@ void DB::Recover() {
 
     // Step 4.
     const uint64_t new_log = next_file_number_++;
-    wal_.emplace(LogFileName(dir_, new_log));
+    wal_.emplace(LogFileName(dir_, new_log), options_.wal_compression, options_.table_options.zstd_level);
     {
         // The old WALs go once the manifest moves past them: the prepared
         // transactions continue in the new one (writer_mutex_ is held).
@@ -1177,7 +1183,7 @@ void DB::SwitchMemTablesLocked(const std::vector<ColumnFamilyData*>* which) {
     }
     // Open the new log first: if that fails, nothing has changed.
     const uint64_t new_number = next_file_number_++;
-    WalWriter writer(LogFileName(dir_, new_number));
+    WalWriter writer(LogFileName(dir_, new_number), options_.wal_compression, options_.table_options.zstd_level);
     try {
         LogPreparedLocked(writer);
     } catch (...) {
@@ -1760,10 +1766,13 @@ std::vector<DB::PendingWrite*> DB::CommitGroupLocked(PendingWrite* self) {
     if (combined->Count() - 1 > kMaxSequenceNumber - first) {
         throw std::overflow_error("sequence numbers exhausted");
     }
+    uint64_t wal_file_bytes = 0;
     try {
         if (!self->disable_wal) {
             FaultPoint("write:wal_append");  // an injected error here is a failed WAL append
+            const uint64_t wal_before = wal_->size();
             wal_->AddBatch(first, *combined);
+            wal_file_bytes = wal_->size() - wal_before;
             if (self->sync) {
                 wal_->Sync();
             }
@@ -1793,6 +1802,7 @@ std::vector<DB::PendingWrite*> DB::CommitGroupLocked(PendingWrite* self) {
     write_stats_.groups += self->disable_wal ? 0 : 1;
     write_stats_.wal_syncs += self->sync ? 1 : 0;
     write_stats_.wal_bytes += self->disable_wal ? 0 : combined->ApproximateSize();
+    write_stats_.wal_file_bytes += wal_file_bytes;
     return group;
 }
 
@@ -1818,6 +1828,7 @@ std::vector<DB::PendingWrite*> DB::CommitTwoPhaseLocked(PendingWrite* self) {
     const uint8_t type = tp.op == TwoPhaseOp::kPrepare  ? wal::kPrepareRecordType
                          : tp.op == TwoPhaseOp::kCommit ? wal::kCommitRecordType
                                                         : wal::kRollbackRecordType;
+    const uint64_t wal_before = wal_->size();
     try {
         FaultPoint("write:wal_append");
         wal_->AddNamedBatch(type, tp.op == TwoPhaseOp::kCommit && !batch.Empty() ? first : 0, tp.name, batch);
@@ -1846,6 +1857,7 @@ std::vector<DB::PendingWrite*> DB::CommitTwoPhaseLocked(PendingWrite* self) {
     write_stats_.groups += 1;
     write_stats_.wal_syncs += self->sync ? 1 : 0;
     write_stats_.wal_bytes += batch.ApproximateSize();
+    write_stats_.wal_file_bytes += wal_->size() - wal_before;
     return {self};
 }
 

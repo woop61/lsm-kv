@@ -11,6 +11,15 @@
 // evenly between the shards. Values are shared_ptrs: a block evicted while
 // an iterator still uses it stays alive until the iterator lets go; it just
 // no longer counts against the capacity.
+//
+// Priorities: index and filter partitions (see table/format.hpp, format v3)
+// are inserted at kHigh, data blocks at kLow. Each shard keeps two LRU
+// lists. Eviction takes the least recently used low-priority block first,
+// so a scan of data blocks can't push out the metadata that every lookup
+// needs. High-priority blocks may fill up to `high_priority_ratio` of the
+// capacity; past that, the least recently used of them are demoted to the
+// front of the low-priority list (they still get a full turn there). When
+// nothing is inserted at kHigh, the cache is a plain LRU.
 
 #include "table/block.hpp"
 
@@ -20,11 +29,15 @@
 #include <list>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
+#include <iterator>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
 namespace sstable {
+
+enum class CachePriority { kLow, kHigh };
 
 struct BlockCacheStats {
     uint64_t hits = 0;
@@ -33,15 +46,22 @@ struct BlockCacheStats {
     uint64_t evictions = 0;
     size_t usage = 0;     // bytes currently charged
     size_t capacity = 0;  // bytes
+    size_t high_priority_usage = 0;  // part of usage in the high-priority pool
 };
 
 class BlockCache {
 public:
     static constexpr size_t kNumShards = 16;
 
-    explicit BlockCache(size_t capacity_bytes) : capacity_(capacity_bytes) {
+    explicit BlockCache(size_t capacity_bytes, double high_priority_ratio = 0.5) : capacity_(capacity_bytes) {
+        if (!(high_priority_ratio >= 0.0 && high_priority_ratio <= 1.0)) {
+            throw std::invalid_argument("high_priority_ratio must be in [0, 1]");
+        }
         const size_t per_shard = (capacity_bytes + kNumShards - 1) / kNumShards;
-        for (auto& shard : shards_) shard.capacity = per_shard;
+        for (auto& shard : shards_) {
+            shard.capacity = per_shard;
+            shard.high_capacity = static_cast<size_t>(static_cast<double>(per_shard) * high_priority_ratio);
+        }
     }
 
     BlockCache(const BlockCache&) = delete;
@@ -59,15 +79,28 @@ public:
             ++shard.misses;
             return nullptr;
         }
-        shard.lru.splice(shard.lru.begin(), shard.lru, it->second);  // move to front
+        Entry& entry = *it->second;
+        if (entry.priority == CachePriority::kHigh) {
+            // Back to the front of the high-priority list (it may have been
+            // demoted).
+            shard.high.splice(shard.high.begin(), entry.in_high ? shard.high : shard.low, it->second);
+            if (!entry.in_high) {
+                entry.in_high = true;
+                shard.high_usage += entry.charge;
+            }
+            DemoteOverflow(shard);
+        } else {
+            shard.low.splice(shard.low.begin(), shard.low, it->second);
+        }
         ++shard.hits;
-        return it->second->block;
+        return entry.block;
     }
 
     // Adds (or replaces) a block, charged `charge` bytes, evicting the least
     // recently used blocks of its shard to stay within capacity. A block
     // larger than a whole shard is not cached.
-    void Insert(uint64_t id, uint64_t offset, std::shared_ptr<const Block> block, size_t charge) {
+    void Insert(uint64_t id, uint64_t offset, std::shared_ptr<const Block> block, size_t charge,
+                CachePriority priority = CachePriority::kLow) {
         Shard& shard = ShardFor(id, offset);
         std::lock_guard lock(shard.mutex);
         if (charge > shard.capacity) {
@@ -75,19 +108,29 @@ public:
         }
         const Key key{id, offset};
         if (auto it = shard.map.find(key); it != shard.map.end()) {
-            shard.usage -= it->second->charge;
-            shard.lru.erase(it->second);
+            Remove(shard, it->second);
             shard.map.erase(it);
         }
-        shard.lru.push_front(Entry{key, std::move(block), charge});
-        shard.map.emplace(key, shard.lru.begin());
+        const bool high = priority == CachePriority::kHigh;
+        Entry entry{key, std::move(block), charge, priority, high};
+        if (high) {
+            shard.high.push_front(std::move(entry));
+            shard.map.emplace(key, shard.high.begin());
+            shard.high_usage += charge;
+        } else {
+            shard.low.push_front(std::move(entry));
+            shard.map.emplace(key, shard.low.begin());
+        }
         shard.usage += charge;
         ++shard.inserts;
+        DemoteOverflow(shard);
         while (shard.usage > shard.capacity) {
-            Entry& victim = shard.lru.back();
-            shard.usage -= victim.charge;
-            shard.map.erase(victim.key);
-            shard.lru.pop_back();
+            // Low-priority blocks go first; the high-priority pool only
+            // when nothing else is left.
+            std::list<Entry>& from = shard.low.empty() ? shard.high : shard.low;
+            auto victim = std::prev(from.end());
+            shard.map.erase(victim->key);
+            Remove(shard, victim);
             ++shard.evictions;
         }
     }
@@ -102,6 +145,7 @@ public:
             s.inserts += shard.inserts;
             s.evictions += shard.evictions;
             s.usage += shard.usage;
+            s.high_priority_usage += shard.high_usage;
         }
         return s;
     }
@@ -128,18 +172,47 @@ private:
         Key key;
         std::shared_ptr<const Block> block;
         size_t charge;
+        CachePriority priority;
+        bool in_high;  // lives in Shard::high and is charged to its pool
     };
     struct Shard {
         mutable std::mutex mutex;
-        std::list<Entry> lru;  // front = most recently used
+        // Front = most recently used. Demoted high-priority blocks live in
+        // `low` until their next hit.
+        std::list<Entry> high;
+        std::list<Entry> low;
         std::unordered_map<Key, std::list<Entry>::iterator, KeyHash> map;
         size_t capacity = 0;
+        size_t high_capacity = 0;
         size_t usage = 0;
+        size_t high_usage = 0;
         uint64_t hits = 0;
         uint64_t misses = 0;
         uint64_t inserts = 0;
         uint64_t evictions = 0;
     };
+
+    // Unlinks an entry (its map slot is the caller's).
+    static void Remove(Shard& shard, std::list<Entry>::iterator it) {
+        shard.usage -= it->charge;
+        if (it->in_high) {
+            shard.high_usage -= it->charge;
+            shard.high.erase(it);
+        } else {
+            shard.low.erase(it);
+        }
+    }
+
+    // Moves the least recently used high-priority blocks past the pool's
+    // share to the front of the low-priority list.
+    static void DemoteOverflow(Shard& shard) {
+        while (shard.high_usage > shard.high_capacity && !shard.high.empty()) {
+            auto it = std::prev(shard.high.end());
+            it->in_high = false;
+            shard.high_usage -= it->charge;
+            shard.low.splice(shard.low.begin(), shard.high, it);
+        }
+    }
 
     Shard& ShardFor(uint64_t id, uint64_t offset) {
         // Top bits pick the shard; the map buckets use the low bits.

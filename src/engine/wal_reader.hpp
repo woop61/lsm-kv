@@ -5,6 +5,7 @@
 #include "engine/internal_key.hpp"
 #include "engine/posix_io.hpp"
 #include "engine/wal_format.hpp"
+#include "table/compression.hpp"
 
 #include <cerrno>
 #include <cstddef>
@@ -12,6 +13,7 @@
 #include <cstring>
 #include <deque>
 #include <filesystem>
+#include <stdexcept>
 #include <string>
 #include <system_error>
 #include <utility>
@@ -101,7 +103,7 @@ public:
         }
 
         const uint32_t expected_crc = coding::DecodeFixed32(header);
-        const uint32_t payload_len = coding::DecodeFixed32(header + wal::kChecksumSize);
+        uint32_t payload_len = coding::DecodeFixed32(header + wal::kChecksumSize);
 
         if (payload_len < wal::kMinPayloadSize || payload_len > wal::kMaxPayloadSize) {
             // The length field is covered by the CRC, but we can't check the
@@ -124,6 +126,17 @@ public:
         }
 
         const char* payload = scratch_.data() + wal::kLengthSize;
+        const uint32_t stored_len = payload_len;
+        if (static_cast<uint8_t>(payload[0]) == wal::kCompressedRecordType) {
+            // Intact (the CRC matched), so a problem from here on is not a
+            // torn write.
+            std::string error;
+            if (!Decompress(payload, payload_len, inflated_, error)) {
+                return Finish(WalReadStatus::kCorruption, error);
+            }
+            payload = inflated_.data();
+            payload_len = static_cast<uint32_t>(inflated_.size());
+        }
         const auto record_type = static_cast<uint8_t>(payload[0]);
         if (record_type == wal::kPrepareRecordType || record_type == wal::kCommitRecordType ||
             record_type == wal::kRollbackRecordType) {
@@ -144,7 +157,7 @@ public:
             return Finish(WalReadStatus::kCorruption, "malformed record payload");
         }
 
-        valid_bytes_ += wal::kHeaderSize + payload_len;
+        valid_bytes_ += wal::kHeaderSize + stored_len;
         return WalReadStatus::kOk;
     }
 
@@ -179,6 +192,40 @@ private:
             total += static_cast<size_t>(r);
         }
         return total;
+    }
+
+    // A compressed record's payload -> the payload it holds. Throws if the
+    // codec is missing from this build: recovery must stop there, not treat
+    // the rest of the WAL as a torn tail and drop it.
+    static bool Decompress(const char* data, size_t size, std::string& out, std::string& error) {
+        if (size < wal::kCompressedHeaderSize) {
+            error = "compressed record too short";
+            return false;
+        }
+        const auto codec = static_cast<uint8_t>(data[1]);
+        const uint32_t raw_len = coding::DecodeFixed32(data + 2);
+        if (codec == 0 || codec > static_cast<uint8_t>(sstable::CompressionType::kZstd) ||
+            raw_len < wal::kMinPayloadSize || raw_len > wal::kMaxPayloadSize) {
+            error = "malformed compressed record header";
+            return false;
+        }
+        const auto type = static_cast<sstable::CompressionType>(codec);
+        if (!sstable::CompressionSupported(type)) {
+            throw std::runtime_error(std::string("WAL record is compressed with ") + sstable::CompressionName(type) +
+                                     ", which this build does not have");
+        }
+        try {
+            out = sstable::Uncompress(type, std::string_view(data + wal::kCompressedHeaderSize,
+                                                             size - wal::kCompressedHeaderSize));
+        } catch (const sstable::CorruptionError& e) {
+            error = std::string("compressed record does not decode: ") + e.what();
+            return false;
+        }
+        if (out.size() != raw_len || static_cast<uint8_t>(out[0]) == wal::kCompressedRecordType) {
+            error = "compressed record has the wrong contents";
+            return false;
+        }
+        return true;
     }
 
     static bool DecodePayload(const char* data, size_t size, WalRecord& record) {
@@ -323,5 +370,6 @@ private:
     WalReadStatus final_status_{WalReadStatus::kOk};
     std::string error_;
     std::string scratch_;
+    std::string inflated_;  // a compressed record's payload
     std::deque<WalRecord> pending_;  // rest of the current batch
 };

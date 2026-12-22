@@ -86,6 +86,10 @@ struct Options {
     // Size of the cache of uncompressed data blocks Open() creates when
     // table_options.block_cache is null. 0 disables the cache.
     size_t block_cache_size = 8 * 1024 * 1024;
+    // Share of that cache reserved for index and filter partitions (tables
+    // written with table_options.index_partition_size): data blocks can't
+    // evict them while they fit in it. Unused when no table is partitioned.
+    double block_cache_high_priority_ratio = 0.5;
     // Column families (see engine/column_family.hpp). DB::Open with
     // descriptors creates the ones it names that don't exist yet if this is
     // set, and throws otherwise.
@@ -130,6 +134,15 @@ struct Options {
     // budget for the disk) and retuned at any time with SetBytesPerSecond.
     // See table/rate_limiter.hpp.
     std::shared_ptr<sstable::RateLimiter> rate_limiter;
+
+    // Compress WAL records with this codec (zstd level from
+    // table_options.zstd_level). Each record is compressed on its own, on
+    // the write path: kSnappy costs little; kZstd shrinks a little more for
+    // noticeably more CPU per write (see docs/BENCHMARKS.md). Records that don't shrink by 1/8 are
+    // written as they are. It applies to WALs created from now on; a WAL
+    // mixing both kinds reads fine. Builds that predate it, or lack the
+    // codec, can't read such a WAL (Open fails rather than skip records).
+    sstable::CompressionType wal_compression = sstable::CompressionType::kNone;
 
     // Level sizes, L0 trigger and output file size for compaction.
     CompactionOptions compaction{};
@@ -318,6 +331,7 @@ struct WriteStats {
     uint64_t groups = 0;        // WAL records written: one per commit group
     uint64_t wal_syncs = 0;     // fdatasync calls on the WAL by writers
     uint64_t wal_bytes = 0;     // payload bytes of updates appended to the WAL
+    uint64_t wal_file_bytes = 0;  // bytes writers appended to WAL files (after wal_compression)
 };
 
 // Counters since Open(), for tests and metrics.

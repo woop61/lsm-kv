@@ -86,6 +86,46 @@ inline bool Compress(CompressionType type, std::string_view input, int zstd_leve
     return false;
 }
 
+// Compress() with a reusable zstd context: a context costs far more to set
+// up than compressing a small record, so callers that compress many small
+// inputs (the WAL writer) keep one. Other codecs go to Compress().
+class Compressor {
+public:
+    Compressor(CompressionType type, int zstd_level) : type_(type), zstd_level_(zstd_level) {}
+    ~Compressor() {
+#ifdef KVSTORE_HAVE_ZSTD
+        if (cctx_ != nullptr) ZSTD_freeCCtx(cctx_);
+#endif
+    }
+    Compressor(const Compressor&) = delete;
+    Compressor& operator=(const Compressor&) = delete;
+
+    [[nodiscard]] CompressionType type() const noexcept { return type_; }
+
+    bool Compress(std::string_view input, std::string& output) {
+#ifdef KVSTORE_HAVE_ZSTD
+        if (type_ == CompressionType::kZstd) {
+            if (cctx_ == nullptr) cctx_ = ZSTD_createCCtx();
+            if (cctx_ == nullptr) return false;
+            output.resize(ZSTD_compressBound(input.size()));
+            const size_t n = ZSTD_compressCCtx(cctx_, output.data(), output.size(), input.data(), input.size(),
+                                               zstd_level_);
+            if (ZSTD_isError(n)) return false;
+            output.resize(n);
+            return true;
+        }
+#endif
+        return sstable::Compress(type_, input, zstd_level_, output);
+    }
+
+private:
+    CompressionType type_;
+    int zstd_level_;
+#ifdef KVSTORE_HAVE_ZSTD
+    ZSTD_CCtx* cctx_ = nullptr;
+#endif
+};
+
 // Largest uncompressed block a table can hold: one entry with the largest
 // value a write accepts (256 MiB, the WAL record limit) plus its key. A
 // block header claiming more is corrupt, and is rejected before anything

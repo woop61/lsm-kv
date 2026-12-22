@@ -8,6 +8,11 @@
 //   kv_tool approximate_size DIR [--from=K] [--to=K]
 //   kv_tool verify DIR                   check every block of every table
 //   kv_tool compact DIR [--from=K] [--to=K]
+//   kv_tool delete_files_in_range DIR --from=K --to=K [--delete_range=false]
+//                                        drop the tables inside [K, K) (DB::DeleteFilesInRange)
+//   kv_tool prepared_transactions DIR    two-phase-commit transactions still prepared
+//   kv_tool commit_prepared DIR NAME     commit one of them
+//   kv_tool rollback_prepared DIR NAME   roll one of them back
 //   kv_tool manifest_dump DIR            the live manifest: tables per level, numbers
 //   kv_tool sst_dump FILE [--limit=N] [--verify]   a table's properties and entries
 //   kv_tool wal_dump FILE [--limit=N]    the entries a WAL holds
@@ -17,7 +22,12 @@
 //   kv_tool create_column_family DIR NAME
 //   kv_tool drop_column_family DIR NAME
 //
-// get, put, delete, scan, stats, approximate_size and compact work on the
+// sst_dump also shows the table's format: whole or partitioned index and
+// filter, and the metadata it pins in memory. wal_dump shows two-phase
+// commit records (PREPARE, COMMIT, ROLLBACK) between the entries.
+//
+// get, put, delete, scan, stats, approximate_size, compact and
+// delete_files_in_range work on the
 // default column family, or on the one named by --cf=NAME. get, scan,
 // stats, verify and approximate_size open the database read-only, so they
 // work while another process has it open.
@@ -29,11 +39,13 @@
 
 #include "engine/db.hpp"
 #include "engine/manifest.hpp"
+#include "engine/transaction_db.hpp"
 #include "engine/wal_recovery.hpp"
 #include "table/table.hpp"
 #include "flags.hpp"
 
 #include <cstdio>
+#include <functional>
 #include <iostream>
 #include <map>
 #include <string>
@@ -88,6 +100,8 @@ void Usage() {
             "  get DIR KEY | put DIR KEY VALUE | delete DIR KEY\n"
             "  scan DIR [--from=K] [--to=K] [--limit=N] [--reverse]\n"
             "  stats DIR | verify DIR | compact DIR [--from=K] [--to=K]\n"
+            "  delete_files_in_range DIR --from=K --to=K [--delete_range=false]\n"
+            "  prepared_transactions DIR | commit_prepared DIR NAME | rollback_prepared DIR NAME\n"
             "  approximate_size DIR [--from=K] [--to=K]\n"
             "  manifest_dump DIR | sst_dump FILE [--limit=N] [--verify] | wal_dump FILE [--limit=N]\n"
             "  repair DIR | destroy DIR\n"
@@ -117,11 +131,15 @@ int Run(const std::vector<std::string>& args, Flags& flags) {
     };
 
     if (cmd == "get" || cmd == "put" || cmd == "delete" || cmd == "scan" || cmd == "stats" || cmd == "verify" ||
-        cmd == "compact" || cmd == "approximate_size") {
-        const auto from = (cmd == "scan" || cmd == "compact" || cmd == "approximate_size") ? OptStr(flags, "from")
-                                                                                          : std::nullopt;
-        const auto to = (cmd == "scan" || cmd == "compact" || cmd == "approximate_size") ? OptStr(flags, "to")
-                                                                                        : std::nullopt;
+        cmd == "compact" || cmd == "approximate_size" || cmd == "delete_files_in_range") {
+        const bool ranged = cmd == "scan" || cmd == "compact" || cmd == "approximate_size" ||
+                            cmd == "delete_files_in_range";
+        const auto from = ranged ? OptStr(flags, "from") : std::nullopt;
+        const auto to = ranged ? OptStr(flags, "to") : std::nullopt;
+        const bool delete_range = cmd == "delete_files_in_range" && flags.Bool("delete_range", true);
+        if (cmd == "delete_files_in_range" && (!from || !to)) {
+            throw std::invalid_argument("delete_files_in_range needs --from and --to");
+        }
         const int64_t limit = cmd == "scan" ? flags.Int("limit", -1) : -1;
         const bool reverse = cmd == "scan" && flags.Bool("reverse", false);
         const std::string cf_name = flags.Str("cf", std::string(kDefaultColumnFamilyName));
@@ -129,7 +147,7 @@ int Run(const std::vector<std::string>& args, Flags& flags) {
         need(cmd == "put" ? 3 : (cmd == "get" || cmd == "delete") ? 2 : 1);
         // Reads open the database read-only (no lock, nothing written), so
         // they work while another process has it open.
-        const bool writes = cmd == "put" || cmd == "delete" || cmd == "compact";
+        const bool writes = cmd == "put" || cmd == "delete" || cmd == "compact" || cmd == "delete_files_in_range";
         auto db = writes ? DB::Open(ToolOptions(), args[1]) : DB::OpenForReadOnly(ToolOptions(), args[1]);
         ColumnFamilyHandle* cf = db->GetColumnFamily(cf_name);
         if (cf == nullptr) throw std::invalid_argument("no column family '" + cf_name + "'");
@@ -165,9 +183,37 @@ int Run(const std::vector<std::string>& args, Flags& flags) {
         } else if (cmd == "compact") {
             db->CompactRange(cf, from, to);
             std::printf("%s", db->GetProperty(cf, "kv.levels")->c_str());
+        } else if (cmd == "delete_files_in_range") {
+            const DeleteFilesInfo info = db->DeleteFilesInRange(cf, *from, *to, delete_range);
+            std::printf("dropped %zu tables, %llu bytes, %llu entries%s\n", info.table_numbers.size(),
+                        static_cast<unsigned long long>(info.bytes), static_cast<unsigned long long>(info.entries),
+                        delete_range ? "; the range is deleted" : "");
         } else {
             const auto sizes = db->GetApproximateSizes(cf, {{from, to}});
             std::printf("%llu\n", static_cast<unsigned long long>(sizes[0]));
+        }
+        return 0;
+    }
+    if (cmd == "prepared_transactions" || cmd == "commit_prepared" || cmd == "rollback_prepared") {
+        flags.CheckAllUsed();
+        need(cmd == "prepared_transactions" ? 1 : 2);
+        // Opening recovers the prepared transactions (and takes the lock).
+        auto tdb = TransactionDB::Open(ToolOptions(), TransactionDBOptions{}, args[1]);
+        if (cmd == "prepared_transactions") {
+            for (const std::string& name : tdb->GetPreparedTransactionNames()) std::printf("%s\n", name.c_str());
+            return 0;
+        }
+        auto txn = tdb->ResumePreparedTransaction(args[2]);
+        if (!txn) {
+            std::fprintf(stderr, "no prepared transaction '%s'\n", args[2].c_str());
+            return 1;
+        }
+        if (cmd == "commit_prepared") {
+            txn->Commit();
+            std::printf("committed '%s'\n", args[2].c_str());
+        } else {
+            txn->Rollback();
+            std::printf("rolled back '%s'\n", args[2].c_str());
         }
         return 0;
     }
@@ -215,6 +261,10 @@ int Run(const std::vector<std::string>& args, Flags& flags) {
         for (const auto& [name, value] : table->Properties()) {
             std::printf("  property %s = %s\n", name.c_str(), Printable(value, 80).c_str());
         }
+        std::printf("  index: %s, filter: %s, %zu bytes pinned while open\n",
+                    table->HasPartitionedIndex() ? "partitioned (format v3)" : "one block",
+                    table->HasPartitionedFilter() ? "partitioned" : table->HasFilter() ? "one block" : "none",
+                    table->PinnedMetadataBytes());
         if (verify) {
             std::printf("  verified: %llu entries\n", static_cast<unsigned long long>(table->VerifyChecksums()));
         }
@@ -245,6 +295,23 @@ int Run(const std::vector<std::string>& args, Flags& flags) {
         ro.mode = WalRecoveryMode::kPointInTime;
         ro.truncate_invalid_tail = false;  // read only
         int64_t n = 0;
+        const std::function<void(const WalRecord&)> markers = [&](const WalRecord& rec) {
+            if (limit >= 0 && n >= limit) return;
+            ++n;
+            switch (rec.kind) {
+                case WalRecordKind::kPrepare:
+                    std::printf("PREPARE '%s' (%u entries)\n", Printable(rec.name).c_str(), rec.count);
+                    break;
+                case WalRecordKind::kCommit:
+                    std::printf("COMMIT '%s' (its entries are listed just above)\n", Printable(rec.name).c_str());
+                    break;
+                case WalRecordKind::kRollback:
+                    std::printf("ROLLBACK '%s'\n", Printable(rec.name).c_str());
+                    break;
+                case WalRecordKind::kData:
+                    break;
+            }
+        };
         const WalRecoveryResult r = RecoverWal(
                 args[1],
                 [&](const WalRecord& rec) {
@@ -256,7 +323,7 @@ int Run(const std::vector<std::string>& args, Flags& flags) {
                     if (rec.column_family != kDefaultColumnFamilyId) std::printf("  (column family #%u)", rec.column_family);
                     std::printf("\n");
                 },
-                ro);
+                ro, &markers);
         std::printf("%llu records, max sequence %llu%s\n", static_cast<unsigned long long>(r.records_applied),
                     static_cast<unsigned long long>(r.max_sequence),
                     r.stop_status == WalReadStatus::kEof ? "" : (", stopped early: " + r.error).c_str());

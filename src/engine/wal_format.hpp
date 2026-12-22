@@ -33,6 +33,14 @@
 //     record (sequence = first), and the end of its prepared state.
 //   kRollbackRecordType: the end of its prepared state (count 0).
 //
+//   compressed record (Options::wal_compression):
+//   payload = kCompressedRecordType (1) | codec (1) | uncompressed length (4) | compressed bytes
+//   The compressed bytes decode to the payload of one of the records above
+//   (never another compressed record). The CRC covers the compressed form,
+//   so a torn or corrupt record is caught before decompression. Records
+//   that don't shrink by at least 1/8 are written uncompressed, so one WAL
+//   can mix both.
+//
 // The CRC is computed over the 4 length bytes followed by the payload, so a
 // corrupted length field is detected instead of being trusted blindly.
 namespace wal {
@@ -55,6 +63,12 @@ inline constexpr uint8_t kCommitRecordType = 0x7D;
 inline constexpr uint8_t kRollbackRecordType = 0x7C;
 // type + sequence + name length + count, with an empty name.
 inline constexpr size_t kNamedHeaderSize = 1 + 8 + 4 + 4;
+// A record whose payload is another record's payload, compressed.
+inline constexpr uint8_t kCompressedRecordType = 0x7B;
+// type + codec + uncompressed length.
+inline constexpr size_t kCompressedHeaderSize = 1 + 1 + 4;
+// Payloads shorter than this are never compressed.
+inline constexpr size_t kMinCompressiblePayload = 64;
 
 // Upper bound on a single record's payload. Anything larger is treated as
 // corruption rather than allocating an arbitrary amount of memory.

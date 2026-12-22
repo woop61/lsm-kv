@@ -258,6 +258,7 @@ public:
     [[nodiscard]] size_t PinnedMetadataBytes() const noexcept { return index_block_->size() + filter_.size(); }
     [[nodiscard]] bool HasPartitionedIndex() const noexcept { return partitioned_index_; }
     [[nodiscard]] bool HasPartitionedFilter() const noexcept { return partitioned_filter_; }
+    [[nodiscard]] bool HasFilter() const noexcept { return partitioned_filter_ || !filter_.empty(); }
 
     // The table's range tombstones, or null if it has none.
     [[nodiscard]] const RangeTombstonesRef& RangeTombstones() const noexcept { return range_tombstones_; }
@@ -492,7 +493,7 @@ private:
         }
         auto block = std::make_shared<const Block>(ReadBlock(handle, /*verify=*/true));
         if (cache != nullptr && fill_cache) {
-            cache->Insert(cache_id_, handle.offset, block, block->size());
+            cache->Insert(cache_id_, handle.offset, block, block->size(), CachePriority::kHigh);
         }
         return block;
     }
