@@ -36,8 +36,28 @@
 // a one-operation transaction. Writes through GetBaseDB() bypass the locks;
 // don't use it to write keys transactions use.
 //
+// Two-phase commit: a named transaction can Prepare() first. That logs its
+// writes (synced if WriteOptions::sync) without applying them; it keeps its
+// locks, readers don't see its writes, and Commit() or Rollback() finishes
+// it. Once prepared, a transaction can't change its writes. An external
+// coordinator (XA, a replicated log) prepares on every participant before
+// committing anywhere:
+//
+//   auto txn = tdb->BeginTransaction();
+//   txn->SetName("xid-42");
+//   txn->Put("k", "v");
+//   txn->Prepare();          // durable: survives a crash
+//   ...                       // the coordinator decides
+//   txn->Commit();            // or Rollback()
+//
+// After a crash, or if a prepared transaction object is destroyed without
+// finishing it, the transaction stays prepared, with its locks:
+// GetPreparedTransactionNames() lists them and ResumePreparedTransaction()
+// hands one back to Commit or Rollback.
+//
 // A PessimisticTransaction is used by one thread at a time and must not
-// outlive its TransactionDB. Destroying it rolls it back.
+// outlive its TransactionDB. Destroying it rolls it back, unless it is
+// prepared.
 
 #include "engine/db.hpp"
 #include "engine/transaction.hpp"
@@ -159,6 +179,13 @@ public:
         return db_->Get(options, key);
     }
     [[nodiscard]] DB* GetBaseDB() const noexcept { return db_.get(); }
+
+    // Prepared transactions that no object holds (recovered after a crash
+    // or reopen, or whose object was destroyed), oldest first.
+    [[nodiscard]] std::vector<std::string> GetPreparedTransactionNames() const;
+    // The prepared transaction `name`, to Commit or Rollback. Throws
+    // std::invalid_argument if no object-less prepared transaction has it.
+    [[nodiscard]] std::unique_ptr<PessimisticTransaction> ResumePreparedTransaction(const std::string& name);
     [[nodiscard]] LockManager& lock_manager() noexcept { return locks_; }
     [[nodiscard]] const TransactionDBOptions& options() const noexcept { return options_; }
 
@@ -166,10 +193,24 @@ private:
     friend class PessimisticTransaction;
     TransactionDB(std::unique_ptr<DB> db, const TransactionDBOptions& options);
 
+    // A prepared transaction no object holds: its id still owns its locks.
+    struct Dormant {
+        uint64_t id;
+        WriteBatch batch;
+        std::set<std::string> locked;
+    };
+    // Reserves `name` for a transaction (throws if taken); Release frees it.
+    void ReserveName(const std::string& name);
+    void ReleaseName(const std::string& name);
+    void AddDormant(const std::string& name, Dormant dormant);
+
     std::unique_ptr<DB> db_;
     TransactionDBOptions options_;
     LockManager locks_;
     std::atomic<uint64_t> next_txn_id_{1};
+    mutable std::mutex names_mutex_;                         // leaf lock
+    std::set<std::string> names_;                            // every named transaction's name
+    std::vector<std::pair<std::string, Dormant>> dormant_;   // oldest first
 };
 
 class PessimisticTransaction {
@@ -209,11 +250,23 @@ public:
 
     // Writes everything atomically, then releases the locks. The object
     // can be reused afterwards (empty, no locks, no snapshot unless
-    // TransactionOptions::set_snapshot). If the write itself fails (what
-    // DB::Write throws), nothing is written and the locks are released too.
+    // TransactionOptions::set_snapshot, no name). If the write itself fails
+    // (what DB::Write throws), nothing is written and the locks are
+    // released too, unless the transaction is prepared: then it stays
+    // prepared, with its locks, and Commit can be retried after a reopen.
     void Commit();
-    // Discards the writes and releases the locks.
+    // Discards the writes and releases the locks (for a prepared
+    // transaction, after logging that it was rolled back).
     void Rollback();
+
+    // Two-phase commit (see the top of this file). The name must be unique
+    // among the TransactionDB's named transactions (std::invalid_argument
+    // otherwise) and set before Prepare. Prepare logs the writes; after it,
+    // Put, Delete, Merge and the savepoint calls throw std::logic_error.
+    void SetName(const std::string& name);
+    [[nodiscard]] const std::string& GetName() const noexcept { return name_; }
+    void Prepare();
+    [[nodiscard]] bool IsPrepared() const noexcept { return prepared_; }
 
     // Savepoints: RollbackToSavePoint() undoes the writes since the
     // matching SetSavePoint() (locks taken since then stay held until
@@ -238,16 +291,21 @@ private:
     ReadOptions WithSnapshot(const ReadOptions& options) const;
     void ReleaseLocks();
     void Reset();
+    void ThrowIfPrepared(const char* what) const;
+    // Adopts a dormant prepared transaction.
+    PessimisticTransaction(TransactionDB& db, const std::string& name, TransactionDB::Dormant dormant);
 
     TransactionDB& tdb_;
     DB& db_;
     const WriteOptions write_options_;
     const TransactionOptions options_;
     const std::chrono::milliseconds lock_timeout_;
-    const uint64_t id_;
+    uint64_t id_;
     std::shared_ptr<const Snapshot> snapshot_;
     WriteBatchWithIndex batch_;
     std::vector<Op> ops_;                  // the writes in order, to rebuild batch_ for savepoints
     std::vector<size_t> savepoints_;       // ops_.size() at each SetSavePoint
     std::set<std::string> locked_;         // tagged keys
+    std::string name_;                     // empty: unnamed
+    bool prepared_ = false;
 };

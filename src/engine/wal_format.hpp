@@ -23,6 +23,16 @@
 //   The i-th entry (from 0) has sequence first + i. The whole batch is one
 //   record under one CRC, so recovery replays all of it or none of it.
 //
+//   two-phase commit (see engine/transaction_db.hpp), a named batch:
+//   payload = record type (1) | sequence (8) | name_len (4) | name | count (4) | entries
+//   kPrepareRecordType: a prepared transaction's writes, NOT applied on
+//     recovery (sequence 0); they wait for a commit or rollback record with
+//     the same name. Every new WAL starts with the prepares still pending,
+//     so the live WALs always hold them all.
+//   kCommitRecordType: the transaction's writes, applied like a batch
+//     record (sequence = first), and the end of its prepared state.
+//   kRollbackRecordType: the end of its prepared state (count 0).
+//
 // The CRC is computed over the 4 length bytes followed by the payload, so a
 // corrupted length field is detected instead of being trusted blindly.
 namespace wal {
@@ -39,6 +49,12 @@ inline constexpr size_t kMinPayloadSize = 1 + 8 + 4 + 4;
 inline constexpr uint8_t kBatchRecordType = 0x7F;
 // Batch header: type + first sequence + count.
 inline constexpr size_t kBatchHeaderSize = 1 + 8 + 4;
+// Two-phase commit records (named batches).
+inline constexpr uint8_t kPrepareRecordType = 0x7E;
+inline constexpr uint8_t kCommitRecordType = 0x7D;
+inline constexpr uint8_t kRollbackRecordType = 0x7C;
+// type + sequence + name length + count, with an empty name.
+inline constexpr size_t kNamedHeaderSize = 1 + 8 + 4 + 4;
 
 // Upper bound on a single record's payload. Anything larger is treated as
 // corruption rather than allocating an arbitrary amount of memory.

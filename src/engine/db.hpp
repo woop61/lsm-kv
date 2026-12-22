@@ -606,6 +606,28 @@ public:
     // for one WAL record (256 MiB).
     void Write(const WriteOptions& options, const WriteBatch& batch);
 
+    // Two-phase commit, the WAL side of TransactionDB's Prepare (see
+    // engine/transaction_db.hpp); applications use TransactionDB.
+    //   kPrepare: logs `batch` under `name` (unique among prepared
+    //     transactions) without applying it.
+    //   kCommit: applies `batch` (what was prepared) and ends `name`'s
+    //     prepared state, in one WAL record.
+    //   kRollback: ends `name`'s prepared state; `batch` is ignored.
+    // The WAL is required (no disable_wal). Prepared transactions survive a
+    // crash: TakeRecoveredTransactions() hands them over after Open.
+    enum class TwoPhaseOp : uint8_t { kPrepare, kCommit, kRollback };
+    void WriteTwoPhase(const WriteOptions& options, TwoPhaseOp op, std::string_view name, const WriteBatch& batch);
+    struct RecoveredTransaction {
+        std::string name;
+        WriteBatch batch;
+    };
+    // The transactions that were prepared, and neither committed nor rolled
+    // back, when the database was last closed or crashed, oldest first.
+    // Once: later calls return nothing. They stay prepared (their WAL
+    // records are kept) until committed or rolled back with WriteTwoPhase.
+    [[nodiscard]] std::vector<RecoveredTransaction> TakeRecoveredTransactions();
+    [[nodiscard]] size_t NumPreparedTransactions() const;
+
     // Returns the value, or std::nullopt if the key does not exist or was deleted.
     [[nodiscard]] std::optional<std::string> Get(const ReadOptions& options, std::string_view key) const;
 
@@ -862,6 +884,10 @@ private:
     struct PendingWrite {
         PendingWrite(const WriteBatch* b, bool s, bool no_wal, const std::function<void()>* v)
             : batch(b), sync(s && !no_wal), disable_wal(no_wal), validate(v) {}
+        struct TwoPhase {
+            TwoPhaseOp op;
+            std::string_view name;
+        };
         const WriteBatch* batch;
         bool sync;
         bool disable_wal;
@@ -869,6 +895,8 @@ private:
         // is logged; throwing fails this write only. A write with one never
         // rides in another writer's group (see CommitGroupLocked).
         const std::function<void()>* validate;
+        // Set for WriteTwoPhase: always its own group.
+        const TwoPhase* two_phase = nullptr;
         bool done = false;
         std::exception_ptr error;
         std::condition_variable cv;
@@ -883,7 +911,12 @@ private:
     [[nodiscard]] LoadedState LoadState(const std::map<uint64_t, FileRef>& open_tables) const;
     void InstallState(LoadedState& state);
     void ThrowIfNotWritable() const;
-    void WriteImpl(const WriteOptions& options, const WriteBatch& batch, const std::function<void()>* validate);
+    void WriteImpl(const WriteOptions& options, const WriteBatch& batch, const std::function<void()>* validate,
+                   const PendingWrite::TwoPhase* two_phase = nullptr);
+    // Logs the prepared transactions into a new WAL (each WAL starts with
+    // them, so the live WALs always hold every prepare). writer_mutex_.
+    void LogPreparedLocked(WalWriter& wal);
+    std::vector<PendingWrite*> CommitTwoPhaseLocked(PendingWrite* self);
     // Sequence number of the newest write that affects `key` (a point
     // version or a covering range tombstone), 0 if none. Exact as long as a
     // snapshot older than that write is live (compaction keeps it then).
@@ -1002,7 +1035,7 @@ private:
     std::mutex manual_mutex_;
     // writer_mutex_ serializes writers: WAL appends, memtable inserts,
     // memtable switches. Held by user threads only.
-    std::mutex writer_mutex_;
+    mutable std::mutex writer_mutex_;
     // flush_mutex_ serializes flushes (they must commit oldest memtable
     // first). Held for a whole flush pass, including its file I/O.
     std::mutex flush_mutex_;
@@ -1058,6 +1091,11 @@ private:
     // holding it.
     std::mutex queue_mutex_;
     std::deque<PendingWrite*> writers_;
+
+    // Prepared two-phase commit transactions by name, oldest first by
+    // insertion (writer_mutex_), and those recovered at Open not yet taken.
+    std::vector<std::pair<std::string, WriteBatch>> prepared_;
+    std::vector<RecoveredTransaction> recovered_transactions_;
 
     // Work state (work_mutex_).
     std::optional<manifest::Writer> manifest_;
