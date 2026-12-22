@@ -354,6 +354,7 @@ protected:
         o.compaction.target_file_size = 32 * 1024;
         o.compaction.level_compaction_dynamic_level_bytes = dynamic;
         o.table_options.compression = sstable::CompressionType::kNone;
+        o.table_options.sync = false;  // hundreds of flushes and compactions (Windows syncs are slow)
         o.now_seconds = [clock = clock_] { return clock->load(); };
         return o;
     }

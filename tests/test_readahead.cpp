@@ -79,21 +79,21 @@ TEST(ReadaheadBufferTest, AutoStartsAfterBackToBackReadsAndDoubles) {
     ReadaheadBuffer ra(0, 64 * 1024);
     std::string out;
     // First block, then a second right after it: no readahead yet.
-    EXPECT_FALSE(ra.Take(0, 1000, &out));
+    EXPECT_EQ(0u, ra.Take(0, 1000, &out));
     EXPECT_EQ(ra.ReadSize(1000, 1 << 20), 1000u);
-    EXPECT_FALSE(ra.Take(1000, 1000, &out));
+    EXPECT_EQ(0u, ra.Take(1000, 1000, &out));
     EXPECT_EQ(ra.ReadSize(1000, 1 << 20), 1000u);
     // The third back-to-back read brings in 8 KiB.
-    EXPECT_FALSE(ra.Take(2000, 1000, &out));
+    EXPECT_EQ(0u, ra.Take(2000, 1000, &out));
     EXPECT_EQ(ra.ReadSize(1000, 1 << 20), 8u * 1024);
     ra.Store(2000, std::string(8 * 1024, 'x'));
     // The next blocks come from the buffer.
-    EXPECT_TRUE(ra.Take(3000, 1000, &out));
+    EXPECT_EQ(1000u, ra.Take(3000, 1000, &out));
     EXPECT_EQ(out.size(), 1000u);
-    for (uint64_t off = 4000; off < 10000; off += 1000) EXPECT_TRUE(ra.Take(off, 1000, &out));
-    // Past it (the buffer ends at 10192): the next read doubles, up to the
-    // cap.
-    EXPECT_FALSE(ra.Take(10000, 1000, &out));
+    for (uint64_t off = 4000; off < 10000; off += 1000) EXPECT_EQ(1000u, ra.Take(off, 1000, &out));
+    // The next block runs past its end (10192): only that part comes from
+    // the buffer, and the read of the rest doubles, up to the cap.
+    EXPECT_EQ(192u, ra.Take(10000, 1000, &out));
     EXPECT_EQ(ra.ReadSize(1000, 1 << 20), 16u * 1024);
     EXPECT_EQ(ra.ReadSize(1000, 1 << 20), 32u * 1024);
     EXPECT_EQ(ra.ReadSize(1000, 1 << 20), 64u * 1024);
@@ -106,39 +106,41 @@ TEST(ReadaheadBufferTest, AutoStartsAfterBackToBackReadsAndDoubles) {
 TEST(ReadaheadBufferTest, AJumpStartsOver) {
     ReadaheadBuffer ra(0, 64 * 1024);
     std::string out;
-    for (uint64_t off = 0; off < 3000; off += 1000) EXPECT_FALSE(ra.Take(off, 1000, &out));
+    for (uint64_t off = 0; off < 3000; off += 1000) EXPECT_EQ(0u, ra.Take(off, 1000, &out));
     EXPECT_EQ(ra.ReadSize(1000, 1 << 20), 8u * 1024);
-    EXPECT_FALSE(ra.Take(50000, 1000, &out));  // a seek
+    EXPECT_EQ(0u, ra.Take(50000, 1000, &out));  // a seek
     EXPECT_EQ(ra.ReadSize(1000, 1 << 20), 1000u);
-    EXPECT_FALSE(ra.Take(49000, 1000, &out));  // backwards
+    EXPECT_EQ(0u, ra.Take(49000, 1000, &out));  // backwards
     EXPECT_EQ(ra.ReadSize(1000, 1 << 20), 1000u);
     // Blocks served by the block cache keep the sequence going.
     ra.Note(50000, 1000);
-    EXPECT_FALSE(ra.Take(51000, 1000, &out));
+    EXPECT_EQ(0u, ra.Take(51000, 1000, &out));
     EXPECT_EQ(ra.ReadSize(1000, 1 << 20), 8u * 1024);
 }
 
 TEST(ReadaheadBufferTest, FixedSizeFromTheFirstReadAndOffMeansOff) {
     ReadaheadBuffer fixed(32 * 1024, 0);
     std::string out;
-    EXPECT_FALSE(fixed.Take(0, 1000, &out));
+    EXPECT_EQ(0u, fixed.Take(0, 1000, &out));
     EXPECT_EQ(fixed.ReadSize(1000, 1 << 20), 32u * 1024);
     EXPECT_EQ(fixed.ReadSize(40000, 1 << 20), 40000u);  // a block bigger than the size
 
     ReadaheadBuffer off(0, 0);
     for (uint64_t o = 0; o < 10000; o += 1000) {
-        EXPECT_FALSE(off.Take(o, 1000, &out));
+        EXPECT_EQ(0u, off.Take(o, 1000, &out));
         EXPECT_EQ(off.ReadSize(1000, 1 << 20), 1000u);
     }
 }
 
-TEST(ReadaheadBufferTest, PartlyBufferedBlocksAreReadAgain) {
+TEST(ReadaheadBufferTest, ABlockPartlyInTheBufferGivesThatPart) {
     ReadaheadBuffer ra(4096, 0);
     std::string out;
     ra.Store(1000, std::string(4096, 'x'));
-    EXPECT_TRUE(ra.Take(1000, 4096, &out));
-    EXPECT_FALSE(ra.Take(4000, 2000, &out));  // runs past the end
-    EXPECT_FALSE(ra.Take(500, 1000, &out));   // starts before it
+    EXPECT_EQ(4096u, ra.Take(1000, 4096, &out));
+    EXPECT_EQ(1096u, ra.Take(4000, 2000, &out));  // runs past the end: the part it has
+    EXPECT_EQ(out.size(), 1096u);
+    EXPECT_EQ(0u, ra.Take(500, 1000, &out));      // starts before it
+    EXPECT_EQ(0u, ra.Take(5096, 100, &out));      // starts right after it
 }
 
 // ---------------------------------------------------------------------------
@@ -228,12 +230,12 @@ TEST_F(ReadaheadTableTest, TheRateLimiterIsChargedForWhatIsRead) {
     auto it = table->NewIterator(false, limiter.get(), 64 * 1024);
     for (it.SeekToFirst(); it.Valid(); it.Next()) {
     }
-    // Every data byte about once: the readahead reads stop at the end of the
-    // data, and only the block that straddles the end of each 64 KiB chunk
-    // is read a second time (~1 KiB per chunk).
+    // Every data byte exactly once: a block that straddles the end of a
+    // chunk takes its first part from the buffer, and the readahead reads
+    // stop at the end of the data.
     const uint64_t charged = limiter->GetStats().bytes;
     EXPECT_GT(charged, fs::file_size(path_) * 9 / 10) << fs::file_size(path_);
-    EXPECT_LE(charged, fs::file_size(path_) * 103 / 100);
+    EXPECT_LE(charged, fs::file_size(path_));
 }
 
 // ---------------------------------------------------------------------------

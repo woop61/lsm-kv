@@ -46,15 +46,18 @@ public:
     ReadaheadBuffer(size_t fixed, size_t max_auto) : fixed_(fixed), max_auto_(max_auto) {}
 
     // Records a read of [offset, offset + n) (block plus trailer), wherever
-    // it is served from, and copies it into `out` if the buffer holds it.
-    bool Take(uint64_t offset, size_t n, std::string* out) {
+    // it is served from, and copies into `out` as much of it as the buffer
+    // holds from `offset` on. Returns how many bytes that was: n if the
+    // whole block was there, less if it runs past the end of the buffer
+    // (the caller reads only the rest), 0 if the buffer doesn't hold its
+    // start.
+    size_t Take(uint64_t offset, size_t n, std::string* out) {
         Note(offset, n);
-        if (data_.empty() || offset < start_ || offset - start_ > data_.size() ||
-            n > data_.size() - (offset - start_)) {
-            return false;
-        }
-        out->assign(data_, static_cast<size_t>(offset - start_), n);
-        return true;
+        if (data_.empty() || offset < start_ || offset - start_ >= data_.size()) return 0;
+        const auto from = static_cast<size_t>(offset - start_);
+        const size_t k = std::min(n, data_.size() - from);
+        out->assign(data_, from, k);
+        return k;
     }
 
     // A block served without reading the file (the block cache had it).
@@ -68,8 +71,8 @@ public:
         next_ = offset + n;
     }
 
-    // Bytes to read from the file for a read of `n` bytes that Take() just
-    // missed, with `available` bytes left before the end of the data.
+    // Bytes to read from the file for the `n` bytes of a block that Take()
+    // didn't have, with `available` bytes left before the end of the data.
     [[nodiscard]] size_t ReadSize(size_t n, uint64_t available) {
         size_t want = n;
         if (fixed_ > 0) {
@@ -538,18 +541,24 @@ private:
             throw CorruptionError("block handle out of range in " + file_->path().string());
         }
         const auto n = static_cast<size_t>(handle.size);
+        const size_t total = n + kBlockTrailerSize;
         std::string data;
-        if (readahead == nullptr || !readahead->Take(handle.offset, n + kBlockTrailerSize, &data)) {
-            const size_t want = readahead == nullptr ? n + kBlockTrailerSize
-                                                     : readahead->ReadSize(n + kBlockTrailerSize,
-                                                                           data_end - handle.offset);
+        // From the readahead buffer, as much as it has; then the rest (and
+        // the next readahead) from the file.
+        const size_t have = readahead == nullptr ? 0 : readahead->Take(handle.offset, total, &data);
+        if (have < total) {
+            const uint64_t from = handle.offset + have;
+            const size_t need = total - have;
+            const size_t want = readahead == nullptr ? need : readahead->ReadSize(need, data_end - from);
             if (limiter != nullptr) limiter->Request(want);
-            if (want > n + kBlockTrailerSize) {
-                std::string chunk = file_->Read(handle.offset, want);
-                data.assign(chunk, 0, n + kBlockTrailerSize);
-                readahead->Store(handle.offset, std::move(chunk));
+            if (want > need) {
+                std::string chunk = file_->Read(from, want);
+                data.append(chunk, 0, need);
+                readahead->Store(from, std::move(chunk));
+            } else if (have == 0) {
+                data = file_->Read(from, need);
             } else {
-                data = file_->Read(handle.offset, want);
+                data += file_->Read(from, need);
             }
         }
 
