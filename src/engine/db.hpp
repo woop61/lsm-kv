@@ -333,6 +333,7 @@ struct CompactionStats {
     uint64_t entries_filtered = 0;  // values the compaction filter removed or changed
     uint64_t blob_bytes_written = 0;  // part of bytes_written that went to blob files
     uint64_t blobs_relocated = 0;     // values moved out of old blob files (garbage collection)
+    uint64_t blob_gc_compactions = 0;  // compactions picked by blob.gc_force_threshold
 };
 
 // What DB::CreateCheckpoint() wrote.
@@ -802,6 +803,7 @@ public:
     //   "kv.total-sst-size"              bytes of the column family's live tables
     //   "kv.num-blob-files"              blob files the column family's tables use
     //   "kv.total-blob-file-size"        their bytes
+    //   "kv.blob-garbage-size"           record bytes in them no live table points to
     //   "kv.read-only"                   "0", or "1: <reason>"
     //   "kv.latency"                     latency percentiles per operation
     //   "kv.column-families"             names of the column families, one per line

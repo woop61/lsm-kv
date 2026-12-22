@@ -267,7 +267,8 @@ RepairInfo DB::Repair(const std::filesystem::path& dir, const Options& options,
         for (size_t i = 0; i < result.outputs.size(); ++i) {
             const auto& meta = result.outputs[i];
             TableFileInfo out = TableFileInfo::FromMeta(meta, 1, cf);
-            out.blob_files = result.output_blob_refs.at(i);
+            out.blob_files = result.output_blob_refs.at(i).files;
+            out.blob_bytes = result.output_blob_refs.at(i).bytes;
             state.files.emplace(out.number, out);
             info.entries += out.num_entries;
             last_sequence = std::max(last_sequence, out.max_sequence);

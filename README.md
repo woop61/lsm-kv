@@ -169,7 +169,7 @@ every option and method.
 | `Flush()`, `CompactRange(begin, end)` | Manual flush and compaction. |
 | `CreateCheckpoint(dir)` | Writes an openable copy of the DB: tables are hard-linked, the WALs copied. Writers pause only while the WALs are copied. |
 | `BackupEngine` | Incremental backups in a directory: `CreateNewBackup`, `VerifyBackup`, `RestoreDBFromBackup`, `PurgeOldBackups`. See [`backup_engine.hpp`](src/engine/backup_engine.hpp). |
-| `GetProperty(name)` | `"kv.stats"`, `"kv.levels"`, `"kv.sstables"`, `"kv.latency"`, `"kv.num-files-at-level<N>"`, `"kv.total-sst-size"`, `"kv.num-blob-files"`, `"kv.total-blob-file-size"`, `"kv.approximate-memory-usage"`, `"kv.read-only"`, ... |
+| `GetProperty(name)` | `"kv.stats"`, `"kv.levels"`, `"kv.sstables"`, `"kv.latency"`, `"kv.num-files-at-level<N>"`, `"kv.total-sst-size"`, `"kv.num-blob-files"`, `"kv.total-blob-file-size"`, `"kv.blob-garbage-size"`, `"kv.approximate-memory-usage"`, `"kv.read-only"`, ... |
 | `GetLatency(type)` | p50/p95/p99/p99.9 of `Get`, `MultiGet`, writes, flushes and compactions. |
 | `VerifyChecksums()` | Reads every block of every table and checks it. |
 | `IsReadOnly()`, `ReadOnlyReason()` | See [errors](#errors-and-durability). |

@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <set>
@@ -77,6 +78,9 @@ struct Compaction {
     // deleted, nothing is written. level == output_level == 0.
     bool deletion = false;
     std::array<std::vector<FileRef>, 2> inputs;  // [0] = level, [1] = output level
+    // Picked by PickBlobGcCompaction: blob files (ascending) whose live
+    // values this compaction relocates, on top of the age-based ones.
+    std::vector<uint64_t> blob_gc_files;
 
     // A single table that overlaps nothing in the next level can simply be
     // re-labelled with the next level: no data needs to be rewritten.
@@ -286,6 +290,111 @@ inline std::optional<Compaction> PickCompaction(const Version& version, const Co
             if (busy != nullptr && busy->Conflicts(c)) continue;
             pointer = std::string(chosen->largest_user_key());
             return c;
+        }
+    }
+    return std::nullopt;
+}
+
+// Garbage of each blob file `version` points into: 1 - (record bytes its
+// tables point to) / (record bytes in the file). Files that some table
+// points into without recording how much are left out.
+inline std::map<uint64_t, double> BlobGarbageRatios(const Version& version) {
+    std::map<uint64_t, uint64_t> live;
+    std::map<uint64_t, const BlobFile*> files;
+    std::set<uint64_t> unknown;
+    for (const auto& level : version.levels) {
+        for (const FileRef& f : level) {
+            const TableFileInfo& info = f->info;
+            const bool known = info.blob_bytes.size() == info.blob_files.size();
+            for (size_t i = 0; i < info.blob_files.size(); ++i) {
+                if (!known) {
+                    unknown.insert(info.blob_files[i]);
+                    continue;
+                }
+                live[info.blob_files[i]] += info.blob_bytes[i];
+                if (i < f->blob_files.size()) files[info.blob_files[i]] = f->blob_files[i].get();
+            }
+        }
+    }
+    std::map<uint64_t, double> out;
+    for (const auto& [number, bytes] : live) {
+        auto file = files.find(number);
+        if (unknown.contains(number) || file == files.end()) continue;
+        const uint64_t total = file->second->RecordBytes();
+        if (total == 0) continue;
+        out[number] = bytes >= total ? 0.0 : 1.0 - static_cast<double>(bytes) / static_cast<double>(total);
+    }
+    return out;
+}
+
+// Forced blob garbage collection (BlobOptions::gc_force_threshold): when a
+// blob file's garbage ratio reaches `threshold`, compacts the tables that
+// point into it so its live values are relocated and the file goes away.
+// Takes the level holding most of the file's live bytes: the deepest
+// non-empty level is rewritten in place, a shallower one is compacted into
+// the next level as usual (level 0 as a whole). Universal style only
+// rewrites the deepest level in place: anything else would merge sorted
+// runs out of age order. Every compaction it returns removes at least one
+// table's references to the file, so repeated picks converge.
+inline std::optional<Compaction> PickBlobGcCompaction(const Version& version, double threshold, bool universal,
+                                                      const CompactionsInProgress* busy = nullptr) {
+    if (threshold >= 1.0) return std::nullopt;
+    std::vector<std::pair<double, uint64_t>> candidates;
+    for (const auto& [number, ratio] : BlobGarbageRatios(version)) {
+        if (ratio > 0 && ratio >= threshold) candidates.emplace_back(ratio, number);
+    }
+    if (candidates.empty()) return std::nullopt;
+    std::sort(candidates.begin(), candidates.end(), std::greater<>());
+    std::vector<uint64_t> gc_files;
+    for (const auto& [ratio, number] : candidates) gc_files.push_back(number);
+    std::sort(gc_files.begin(), gc_files.end());
+
+    const int deepest = version.MaxLevelWithFiles();
+    for (const auto& [ratio, number] : candidates) {
+        std::array<uint64_t, kNumLevels> bytes_at{};
+        std::array<std::vector<FileRef>, kNumLevels> refs_at;
+        for (int level = 0; level < kNumLevels; ++level) {
+            for (const FileRef& f : version.levels[static_cast<size_t>(level)]) {
+                const auto& refs = f->info.blob_files;
+                auto it = std::lower_bound(refs.begin(), refs.end(), number);
+                if (it == refs.end() || *it != number) continue;
+                if (busy != nullptr && busy->IsBusy(f->info.number)) continue;
+                bytes_at[static_cast<size_t>(level)] += f->info.blob_bytes[static_cast<size_t>(it - refs.begin())];
+                refs_at[static_cast<size_t>(level)].push_back(f);
+            }
+        }
+        std::vector<int> levels;
+        for (int level = 0; level < kNumLevels; ++level) {
+            if (refs_at[static_cast<size_t>(level)].empty()) continue;
+            if (universal && (level != deepest || level == 0)) continue;
+            levels.push_back(level);
+        }
+        std::stable_sort(levels.begin(), levels.end(), [&](int a, int b) {
+            return bytes_at[static_cast<size_t>(a)] > bytes_at[static_cast<size_t>(b)];
+        });
+        for (int level : levels) {
+            const auto& refs = refs_at[static_cast<size_t>(level)];
+            std::vector<Compaction> tries;
+            if (level == 0) {
+                tries.push_back(SetupCompaction(version, 0, refs));
+            } else {
+                // All the tables between the first and last referencing one
+                // (outputs must not straddle a table left in the level),
+                // else just one.
+                const auto [smallest, largest] = KeyRange(refs);
+                std::vector<FileRef> span = version.Overlapping(level, smallest, largest);
+                std::vector<std::vector<FileRef>> inputs{std::move(span)};
+                if (refs.size() > 1 || inputs[0].size() > 1) inputs.push_back({refs.front()});
+                for (auto& in : inputs) {
+                    tries.push_back(level == deepest ? SetupInPlaceCompaction(level, std::move(in))
+                                                     : SetupCompaction(version, level, std::move(in)));
+                }
+            }
+            for (Compaction& c : tries) {
+                if (busy != nullptr && busy->Conflicts(c)) continue;
+                c.blob_gc_files = gc_files;
+                return std::move(c);
+            }
         }
     }
     return std::nullopt;
@@ -546,7 +655,7 @@ public:
 struct CompactionResult {
     std::vector<sstable::FileMetaData> outputs;
     // Per output table (same order): the blob files it references.
-    std::vector<std::vector<uint64_t>> output_blob_refs;
+    std::vector<BlobTableRefs> output_blob_refs;
     // Blob files written (separated or relocated values); finished.
     std::vector<BlobFileOutput> blob_outputs;
     uint64_t blobs_separated = 0;   // inline values moved to blob files

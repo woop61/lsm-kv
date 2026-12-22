@@ -86,12 +86,16 @@ struct TableFileInfo {
     // Blob files the table has blob indexes into, ascending (see
     // engine/blob.hpp).
     std::vector<uint64_t> blob_files;
+    // Record bytes the table points to in each of blob_files (same order),
+    // for blob garbage accounting; empty if the build that wrote the table
+    // didn't record them.
+    std::vector<uint64_t> blob_bytes;
 
     static TableFileInfo FromMeta(const sstable::FileMetaData& meta, int level = 0, uint32_t column_family = 0,
                                   uint64_t creation_time = 0) {
         return TableFileInfo{meta.number, meta.file_size, meta.num_entries, meta.max_sequence,
                              meta.smallest, meta.largest, level, column_family, meta.num_range_deletions,
-                             creation_time, {}};
+                             creation_time, {}, {}};
     }
 
     bool operator==(const TableFileInfo&) const = default;
@@ -117,6 +121,7 @@ public:
         // Follows the new-file record it belongs to: file number, count,
         // then that many blob file numbers.
         kFileBlobReferences = 14,
+        kFileBlobBytes = 15,
     };
 
     // Levels a table may live in. Kept here because the manifest validates it.
@@ -207,6 +212,11 @@ public:
                 coding::PutVarint64(out, f.number);
                 coding::PutVarint64(out, f.blob_files.size());
                 for (uint64_t b : f.blob_files) coding::PutVarint64(out, b);
+                if (f.blob_bytes.size() == f.blob_files.size()) {
+                    coding::PutVarint32(out, kFileBlobBytes);
+                    coding::PutVarint64(out, f.number);
+                    for (uint64_t b : f.blob_bytes) coding::PutVarint64(out, b);
+                }
             }
         }
         for (uint32_t id : dropped_column_families) {
@@ -335,6 +345,16 @@ public:
                         if (!refs.empty() && b <= refs.back()) fail("blob references order");
                         refs.push_back(b);
                     }
+                    break;
+                }
+                case kFileBlobBytes: {  // follows kFileBlobReferences, one count per file
+                    const uint64_t number = varint("blob bytes file number");
+                    if (edit.new_files.empty() || edit.new_files.back().number != number ||
+                        edit.new_files.back().blob_files.empty() || !edit.new_files.back().blob_bytes.empty()) {
+                        fail("blob bytes");
+                    }
+                    TableFileInfo& f = edit.new_files.back();
+                    for (size_t i = 0; i < f.blob_files.size(); ++i) f.blob_bytes.push_back(varint("blob bytes"));
                     break;
                 }
                 default:
