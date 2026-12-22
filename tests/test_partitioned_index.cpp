@@ -36,6 +36,9 @@ sstable::Options SmallBlocks(size_t partition_size, bool partition_filters = tru
     sstable::Options o;
     o.sync = false;
     o.block_size = 256;
+    // Partition boundaries (and so which keys share a filter) must not
+    // depend on which codecs the build has.
+    o.compression = CompressionType::kNone;
     o.index_partition_size = partition_size;
     o.partition_filters = partition_filters;
     return o;
@@ -99,8 +102,10 @@ TEST(PartitionedIndexTest, ReadsLikeAnUnpartitionedTableWithAFractionOfThePinned
     }
     // Bloom filters at 10 bits/key: about 1% false positives.
     EXPECT_GT(filtered, kN * 95 / 100);
-    EXPECT_FALSE(b->KeyMayMatch("zzz"));  // past the last partition
-    EXPECT_FALSE(b->KeyMayMatch("a"));    // before the first key
+    // Past the last partition nothing is probed: always false. (A key
+    // before the first one is probed against the first partition's filter,
+    // so it can be a false positive like any other absent key.)
+    EXPECT_FALSE(b->KeyMayMatch("zzz"));
 
     std::mt19937 rng(7);
     for (int round = 0; round < 2000; ++round) {
