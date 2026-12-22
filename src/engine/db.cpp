@@ -135,6 +135,8 @@ void ValidateColumnFamily(const MutableColumnFamilyOptions& m) {
     Require(m.compaction.max_concurrent_compactions >= 0, "max_concurrent_compactions must be >= 0");
     Require(m.blob.blob_file_size > 0, "blob_file_size must be > 0");
     Require(m.blob.gc_age_cutoff >= 0 && m.blob.gc_age_cutoff <= 1, "blob gc_age_cutoff must be in [0, 1]");
+    Require(m.blob.gc_force_threshold >= 0 && m.blob.gc_force_threshold <= 1,
+            "blob gc_force_threshold must be in [0, 1]");
     Require(sstable::CompressionSupported(m.blob.compression), "blob compression is not available in this build");
 }
 
@@ -882,7 +884,11 @@ void DB::Recover() {
                                                    })) {
                 blobs.Finish();
                 TableFileInfo info = TableFileInfo::FromMeta(*meta, 0, cf, NowSeconds());
-                info.blob_files = blobs.TakeTableRefs();
+                {
+                    BlobTableRefs refs = blobs.TakeTableRefs();
+                    info.blob_files = std::move(refs.files);
+                    info.blob_bytes = std::move(refs.bytes);
+                }
                 tables[cf].push_back(OpenTable(info));
                 (void)blobs.Release();
                 VersionEdit add;
@@ -1271,7 +1277,11 @@ bool DB::FlushOldestMemTableLocked(ColumnFamilyData& cfd) {
         FaultPoint("flush:after_table_written");
         if (meta) {
             TableFileInfo info = TableFileInfo::FromMeta(*meta, 0, cfd.id, NowSeconds());
-            info.blob_files = blobs.TakeTableRefs();
+            {
+                BlobTableRefs refs = blobs.TakeTableRefs();
+                info.blob_files = std::move(refs.files);
+                info.blob_bytes = std::move(refs.bytes);
+            }
             table = OpenTable(info);
             (void)blobs.Release();  // the table's BlobFiles own them now
             if (options_.paranoid_checks) {
@@ -1960,6 +1970,12 @@ std::optional<std::pair<ColumnFamilyData*, Compaction>> DB::PickCompactionLocked
         } else {
             c = PickCompaction(*version, cm->compaction, cfd->compact_pointers, &cfd->compactions);
         }
+        // Nothing is due: collect blob files that are mostly garbage.
+        const bool universal = cm->compaction.style == CompactionStyle::kUniversal;
+        if (!c && cm->compaction.style != CompactionStyle::kFifo && cm->blob.gc_force_threshold < 1.0 &&
+            (!universal || cfd->compactions.empty())) {
+            c = PickBlobGcCompaction(*version, cm->blob.gc_force_threshold, universal, &cfd->compactions);
+        }
         if (c) {
             c->column_family = cfd->id;
             return std::pair{cfd, std::move(*c)};
@@ -2351,7 +2367,8 @@ void DB::RunCompactionLocked(std::unique_lock<std::mutex>& work, ColumnFamilyDat
             target_file_size = cfd.mutable_options.compaction.target_file_size;
             max_subcompactions = mutable_.max_subcompactions;
         }
-        const BlobSettings blob_settings = BlobSettingsFor(cfd, base.get());
+        BlobSettings blob_settings = BlobSettingsFor(cfd, base.get());
+        blob_settings.relocate_files = c.blob_gc_files;
         work.unlock();
         subcompactions = SubcompactionBoundaries(c, static_cast<size_t>(max_subcompactions), target_file_size);
         result = RunSubcompactions(c, *base, snapshots, dir_, cfd.table_options, target_file_size,
@@ -2379,7 +2396,8 @@ void DB::RunCompactionLocked(std::unique_lock<std::mutex>& work, ColumnFamilyDat
             for (size_t i = 0; i < result.outputs.size(); ++i) {
                 const auto& meta = result.outputs[i];
                 TableFileInfo out = TableFileInfo::FromMeta(meta, c.output_level, cfd.id, creation_time);
-                out.blob_files = result.output_blob_refs.at(i);
+                out.blob_files = result.output_blob_refs.at(i).files;
+                out.blob_bytes = result.output_blob_refs.at(i).bytes;
                 added.push_back(OpenTable(out));
                 if (options_.paranoid_checks) {
                     added.back()->table()->VerifyChecksums();
@@ -2421,6 +2439,7 @@ void DB::RunCompactionLocked(std::unique_lock<std::mutex>& work, ColumnFamilyDat
             stats_.bytes_read += c.InputBytes();
             stats_.bytes_written += result.bytes_written + result.blob_bytes_written;
             stats_.blob_bytes_written += result.blob_bytes_written;
+            if (!c.blob_gc_files.empty()) ++stats_.blob_gc_compactions;
             stats_.blobs_relocated += result.blobs_relocated;
             stats_.entries_dropped += result.entries_dropped;
             stats_.entries_filtered += result.entries_filtered;
@@ -2932,6 +2951,23 @@ std::optional<std::string> DB::GetProperty(ColumnFamilyHandle* column_family, st
         }
         return std::to_string(bytes);
     }
+    if (what == "blob-garbage-size") {
+        // Record bytes no live table points to, over the blob files whose
+        // tables all recorded their bytes.
+        double bytes = 0;
+        std::map<uint64_t, uint64_t> totals;
+        for (const auto& level : version->levels) {
+            for (const FileRef& f : level) {
+                for (size_t i = 0; i < f->blob_files.size(); ++i) {
+                    totals.emplace(f->blob_files[i]->number(), f->blob_files[i]->RecordBytes());
+                }
+            }
+        }
+        for (const auto& [number, ratio] : BlobGarbageRatios(*version)) {
+            bytes += ratio * static_cast<double>(totals[number]);
+        }
+        return std::to_string(static_cast<uint64_t>(std::llround(bytes)));
+    }
     if (what == "total-sst-size") {
         uint64_t bytes = 0;
         for (int level = 0; level < kNumLevels; ++level) bytes += version->LevelBytes(level);
@@ -3007,9 +3043,11 @@ std::optional<std::string> DB::GetProperty(ColumnFamilyHandle* column_family, st
                       FormatBytes(compaction.bytes_written).c_str(),
                       static_cast<unsigned long long>(compaction.entries_dropped));
         if (compaction.blob_bytes_written > 0 || compaction.blobs_relocated > 0) {
-            out += Printf("Blob files: compactions wrote %s to blob files, relocated %llu values\n",
+            out += Printf("Blob files: compactions wrote %s to blob files, relocated %llu values, %llu forced GC "
+                          "compactions\n",
                           FormatBytes(compaction.blob_bytes_written).c_str(),
-                          static_cast<unsigned long long>(compaction.blobs_relocated));
+                          static_cast<unsigned long long>(compaction.blobs_relocated),
+                          static_cast<unsigned long long>(compaction.blob_gc_compactions));
         }
         if (compaction.fifo_deletions > 0) {
             out += Printf("FIFO: %llu deletions, %llu tables deleted\n",

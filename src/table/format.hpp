@@ -33,6 +33,7 @@
 
 #include "engine/internal_key.hpp"
 #include "engine/coding.hpp"
+#include "table/ribbon_filter.hpp"
 
 #include <cstdint>
 #include <memory>
@@ -61,6 +62,11 @@ struct Options {
     int block_restart_interval = 16;
     // Bloom filter bits per key; 0 disables the filter.
     int bloom_bits_per_key = 10;
+    // Filter written into new tables. kRibbon reaches the false positive
+    // rate of a Bloom filter with bloom_bits_per_key bits per key in about
+    // 30% less space, for more CPU while the table is built. Tables of
+    // either kind are read whatever this says.
+    filter::FilterType filter_type = filter::FilterType::kBloom;
     // Verify block checksums on every read.
     bool verify_checksums = true;
     // fsync the table file (and its directory on flush) before returning.

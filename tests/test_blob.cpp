@@ -152,6 +152,26 @@ TEST(BlobFormatTest, ManifestRecordsBlobReferences) {
     EXPECT_EQ(decoded.new_files.at(0).blob_files, (std::vector<uint64_t>{3, 9, 11}));
 }
 
+TEST(BlobFormatTest, ManifestRecordsBlobBytes) {
+    VersionEdit edit;
+    TableFileInfo t;
+    t.number = 12;
+    t.file_size = 100;
+    t.smallest = InternalKey("a", 1, ValueType::kTypeValue);
+    t.largest = InternalKey("b", 2, ValueType::kTypeBlobIndex);
+    t.blob_files = {3, 9};
+    t.blob_bytes = {4000, 17};
+    edit.AddFile(t);
+    TableFileInfo old = t;  // written by a build that didn't record bytes
+    old.number = 13;
+    old.blob_bytes.clear();
+    edit.AddFile(old);
+    const VersionEdit decoded = VersionEdit::Decode(edit.Encode());
+    EXPECT_EQ(decoded, edit);
+    EXPECT_EQ(decoded.new_files.at(0).blob_bytes, (std::vector<uint64_t>{4000, 17}));
+    EXPECT_TRUE(decoded.new_files.at(1).blob_bytes.empty());
+}
+
 // ---------------------------------------------------------------------------
 // DB
 // ---------------------------------------------------------------------------
@@ -271,6 +291,88 @@ TEST_P(BlobDbTest, OverwritesBecomeGarbageThatRelocationReclaims) {
     db->WaitForBackgroundWork();
     EXPECT_TRUE(BlobFilesIn(dir()).empty());
     EXPECT_TRUE(Scan(*db).empty());
+}
+
+// Forced GC: with age-based relocation off, a blob file that is mostly
+// garbage is still reclaimed once its garbage passes gc_force_threshold.
+TEST_P(BlobDbTest, ForcedGcReclaimsAFileThatIsMostlyGarbage) {
+    for (const bool force : {false, true}) {
+        SCOPED_TRACE(force ? "forced GC" : "no forced GC");
+        ScopedTempDir tmp;
+        Options o = BlobDbOptions();
+        o.blob.gc_age_cutoff = 0;
+        o.blob.blob_file_size = 1 << 20;  // one blob file per flush
+        o.blob.gc_force_threshold = force ? 0.5 : 1.0;
+        o.write_buffer_size = 4 << 20;
+        auto db = DB::Open(o, tmp.path() / "db");
+        for (int i = 0; i < 400; ++i) db->Put({}, Key(i), Big(i));
+        db->Flush();
+        const std::vector<fs::path> first = BlobFilesIn(tmp.path() / "db");
+        ASSERT_EQ(first.size(), 1u);
+        EXPECT_EQ(*db->GetProperty("kv.blob-garbage-size"), "0");
+        // Three quarters of those values are overwritten (into a new blob
+        // file); a full compaction drops the old versions.
+        for (int i = 0; i < 300; ++i) db->Put({}, Key(i), Big(i, 1));
+        db->Flush();
+        db->CompactRange(std::nullopt, std::nullopt);
+        db->WaitForBackgroundWork();
+        if (!force) {
+            // Nothing relocates: the first file stays, 3/4 garbage.
+            EXPECT_TRUE(fs::exists(first[0]));
+            const double garbage = std::stod(*db->GetProperty("kv.blob-garbage-size"));
+            EXPECT_GT(garbage, 0.7 * 400 * 2000);
+            EXPECT_EQ(db->GetCompactionStats().blob_gc_compactions, 0u);
+        } else {
+            // A write and flush give the picker its turn (it also ran after
+            // the overwrite flush, but then nothing was garbage yet).
+            db->Put({}, "zzz", "x");
+            db->Flush();
+            db->WaitForBackgroundWork();
+            EXPECT_FALSE(fs::exists(first[0]));
+            EXPECT_GT(db->GetCompactionStats().blob_gc_compactions, 0u);
+            EXPECT_EQ(db->GetCompactionStats().blobs_relocated, 100u);
+            EXPECT_EQ(*db->GetProperty("kv.blob-garbage-size"), "0");
+        }
+        for (int i = 0; i < 400; ++i) ASSERT_EQ(db->Get({}, Key(i)), Big(i, i < 300 ? 1 : 0)) << i;
+        db.reset();
+        db = DB::Open(o, tmp.path() / "db");  // the bytes survive in the manifest
+        for (int i = 0; i < 400; i += 13) ASSERT_EQ(db->Get({}, Key(i)), Big(i, i < 300 ? 1 : 0)) << i;
+        if (force) EXPECT_EQ(*db->GetProperty("kv.blob-garbage-size"), "0");
+    }
+}
+
+TEST_P(BlobDbTest, ForcedGcWithUniversalCompaction) {
+    Options o = BlobDbOptions();
+    o.compaction.style = CompactionStyle::kUniversal;
+    o.compaction.level0_file_num_compaction_trigger = 8;
+    o.level0_slowdown_writes_trigger = 20;
+    o.level0_stop_writes_trigger = 30;
+    o.blob.gc_age_cutoff = 0;
+    o.blob.blob_file_size = 1 << 20;
+    o.blob.gc_force_threshold = 0.3;
+    o.write_buffer_size = 4 << 20;
+    auto db = DB::Open(o, dir());
+    std::map<std::string, std::string> model;
+    std::mt19937 rng(9);
+    for (int round = 0; round < 6; ++round) {
+        for (int i = 0; i < 200; ++i) {
+            const int k = static_cast<int>(rng() % 300);
+            db->Put({}, Key(k), Big(k, round));
+            model[Key(k)] = Big(k, round);
+        }
+        db->Flush();
+        db->CompactRange(std::nullopt, std::nullopt);  // one run: old versions dropped
+        db->Put({}, "zzz", std::to_string(round));
+        model["zzz"] = std::to_string(round);
+        db->Flush();
+        db->WaitForBackgroundWork();
+        // No blob file is left with garbage at or past the threshold.
+        const double garbage = std::stod(*db->GetProperty("kv.blob-garbage-size"));
+        const double total = std::stod(*db->GetProperty("kv.total-blob-file-size"));
+        EXPECT_LT(garbage, 0.3 * total + 1) << "round " << round;
+    }
+    EXPECT_GT(db->GetCompactionStats().blob_gc_compactions, 0u);
+    EXPECT_EQ(Scan(*db), model);
 }
 
 TEST_P(BlobDbTest, SnapshotsAndIteratorsKeepTheirBlobFiles) {
@@ -398,6 +500,11 @@ TEST_P(BlobDbTest, ChangingTheOptionsAtRuntime) {
 
     m.blob.gc_age_cutoff = 2;
     EXPECT_THROW(db->SetColumnFamilyOptions(nullptr, m), std::invalid_argument);
+    m.blob.gc_age_cutoff = 0.25;
+    m.blob.gc_force_threshold = -0.1;
+    EXPECT_THROW(db->SetColumnFamilyOptions(nullptr, m), std::invalid_argument);
+    m.blob.gc_force_threshold = 0.5;
+    db->SetColumnFamilyOptions(nullptr, m);
 }
 
 TEST_P(BlobDbTest, OrphanAndMissingBlobFilesOnOpen) {
@@ -495,6 +602,7 @@ TEST_P(BlobDbTest, ModelCheckWithConcurrentCompactionsAndReopen) {
     o.max_background_compactions = 3;
     o.max_subcompactions = 2;
     o.blob.blob_file_size = 64 * 1024;
+    o.blob.gc_force_threshold = 0.4;  // forced GC at every level, next to the other compactions
     o.merge_operator = std::make_shared<StringAppendOperator>(",");
     std::mt19937 rng(42);
     std::map<std::string, std::string> model;

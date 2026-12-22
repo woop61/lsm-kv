@@ -48,6 +48,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -71,6 +72,12 @@ struct BlobOptions {
     // fraction of the live blob files, oldest first (0 turns relocation
     // off; old blob files then shrink only when values die).
     double gc_age_cutoff = 0.25;
+    // A blob file whose garbage (bytes of values no live table points to)
+    // reaches this fraction of its size has its tables compacted ahead of
+    // need, relocating the live values, so the file is deleted even when it
+    // is not among the oldest. 1 turns it off. Leveled and universal styles;
+    // only counts tables written by builds that record blob bytes.
+    double gc_force_threshold = 1.0;
 };
 
 namespace blob {
@@ -281,6 +288,20 @@ public:
     [[nodiscard]] uint64_t number() const noexcept { return number_; }
     [[nodiscard]] const std::filesystem::path& path() const noexcept { return path_; }
 
+    // Bytes of records in the file (its size without header and footer);
+    // 0 if it can't be read. Blob files never change, so it is read once.
+    [[nodiscard]] uint64_t RecordBytes() const {
+        uint64_t bytes = record_bytes_.load(std::memory_order_relaxed);
+        if (bytes == kUnknown) {
+            std::error_code ec;
+            const uint64_t size = std::filesystem::file_size(path_, ec);
+            const uint64_t overhead = blob::kMagic.size() + blob::kFooterSize;
+            bytes = ec || size < overhead ? 0 : size - overhead;
+            record_bytes_.store(bytes, std::memory_order_relaxed);
+        }
+        return bytes;
+    }
+
     // Opens the file now (a secondary instance keeps its blob files open
     // so the primary deleting them doesn't matter).
     void Pin() const { (void)Reader(); }
@@ -311,6 +332,8 @@ private:
     const std::filesystem::path path_;
     const uint64_t number_;
     const std::shared_ptr<const std::atomic<bool>> may_delete_;
+    static constexpr uint64_t kUnknown = ~uint64_t{0};
+    mutable std::atomic<uint64_t> record_bytes_{kUnknown};
     mutable std::mutex mu_;
     mutable std::shared_ptr<const sstable::RandomAccessFile> reader_;
 };
@@ -326,9 +349,22 @@ struct BlobSettings {
     bool sync = true;
     std::function<uint64_t()> new_file_number;
     BlobResolver resolve;  // to relocate values out of old blob files
-    // Values in blob files numbered below this are relocated (0: none).
+    // Values in blob files numbered below this are relocated (0: none),
+    // and those in relocate_files (ascending): files forced GC picked.
     uint64_t relocate_below = 0;
+    std::vector<uint64_t> relocate_files;
+
+    [[nodiscard]] bool Relocates(uint64_t file) const {
+        return file < relocate_below || std::binary_search(relocate_files.begin(), relocate_files.end(), file);
+    }
     sstable::RateLimiter* rate_limiter = nullptr;
+};
+
+// The blob files one table points into (ascending) and how many record
+// bytes of each it points to.
+struct BlobTableRefs {
+    std::vector<uint64_t> files;
+    std::vector<uint64_t> bytes;
 };
 
 // A finished blob file a flush or compaction wrote.
@@ -360,8 +396,7 @@ public:
                 value = Writer().Add(user_key, value);
                 type = ValueType::kTypeBlobIndex;
                 ++separated_;
-            } else if (type == ValueType::kTypeBlobIndex && settings_->relocate_below > 0 &&
-                       blob::FileNumberOf(value) < settings_->relocate_below) {
+            } else if (type == ValueType::kTypeBlobIndex && settings_->Relocates(blob::FileNumberOf(value))) {
                 std::string full = settings_->resolve(user_key, value);
                 if (o.enable && full.size() >= std::max<size_t>(o.min_blob_size, 1)) {
                     value = Writer().Add(user_key, full);
@@ -374,13 +409,20 @@ public:
                 ++relocated_;
             }
         }
-        if (type == ValueType::kTypeBlobIndex) table_refs_.insert(blob::FileNumberOf(value));
+        if (type == ValueType::kTypeBlobIndex) {
+            const blob::BlobIndex index = blob::BlobIndex::Decode(value);
+            table_refs_[index.file_number] += index.size;
+        }
     }
 
-    // The blob files the table being written references; resets for the
-    // next table.
-    std::vector<uint64_t> TakeTableRefs() {
-        std::vector<uint64_t> out(table_refs_.begin(), table_refs_.end());
+    // The blob files the table being written references, and the bytes it
+    // references in each; resets for the next table.
+    BlobTableRefs TakeTableRefs() {
+        BlobTableRefs out;
+        for (const auto& [file, bytes] : table_refs_) {
+            out.files.push_back(file);
+            out.bytes.push_back(bytes);
+        }
         table_refs_.clear();
         return out;
     }
@@ -434,7 +476,7 @@ private:
     std::optional<blob::BlobFileWriter> writer_;
     std::vector<BlobFileOutput> outputs_;
     std::vector<std::filesystem::path> paths_;  // written, for Abandon()
-    std::set<uint64_t> table_refs_;
+    std::map<uint64_t, uint64_t> table_refs_;  // blob file -> bytes referenced
     uint64_t separated_ = 0;
     uint64_t relocated_ = 0;
 };

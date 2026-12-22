@@ -312,3 +312,86 @@ of 1 KiB and more, uncompressed (the tables use Snappy).
   relocation empties it, and these blob files are uncompressed: 567 MB against
   412 MB. `blob.compression` and a larger `gc_age_cutoff` trade CPU and write
   amplification for space.
+
+## Blob garbage collection: by age, by garbage ratio, or not at all
+
+Same 200,000 writes of 4 KiB values then 200,000 overwrites, values of 1 KiB
+and more in blob files, measured after `overwrite`. Garbage collection by
+age (`gc_age_cutoff`) relocates the oldest blob files whatever they hold;
+by garbage ratio (`gc_force_threshold`) compacts only the tables of blob
+files that are at least that much garbage.
+
+| settings | `overwrite` ops/s | write amp | stalls | blob files on disk |
+|---|---:|---:|---:|---:|
+| no GC (`gc_age_cutoff=0`) | 63,400 | 0.02 | 0.2 s | 833 MB |
+| ratio 0.5 (`gc_age_cutoff=0`, `gc_force_threshold=0.5`) | 50,600 | 0.39 | 0.7 s | 686 MB |
+| age, the default (`gc_age_cutoff=0.25`) | 29,300 | 1.09 | 4.9 s | 595 MB |
+| ratio 0.25 (`gc_age_cutoff=0`, `gc_force_threshold=0.25`) | 21,900 | 1.36 | 6.6 s | 603 MB |
+| age and ratio 0.5 | 29,800 | 1.04 | 4.8 s | 654 MB |
+
+```sh
+./build-release/db_bench --num=200000 --value_size=4096 --write_buffer_size=16777216 \
+  --enable_blob_files=true --min_blob_size=1024 --benchmarks=fillrandom,overwrite \
+  --blob_gc_age_cutoff=0 --blob_gc_force_threshold=0.5
+```
+
+- **Ratio-based GC buys most of the space for a third of the work.** At 0.5
+  it reclaims 147 MB (age-based GC: 238 MB) of what no GC leaves behind, at write
+  amplification 0.39, against 1.09 for age-based GC, and overwrites run 1.7x
+  faster. It works only on files known to be at least half garbage, so
+  each byte it rewrites frees at least another.
+- **Age-based GC is tighter on space but less selective.** It also rewrites
+  old files that are still mostly live. A lower ratio (0.25) reaches the
+  same space as age-based GC, at a little more write amplification.
+- **Combining them is not additive here.** With the age cutoff on, ratio GC
+  rarely finds files past 0.5: relocation has already emptied them. Pick
+  one: `gc_force_threshold` alone when write amplification matters,
+  `gc_age_cutoff` alone when space does.
+
+## Ribbon against Bloom filters
+
+1,000,000 random writes of 100-byte values, a full compaction, then 300,000
+random reads of existing keys (`readrandom`) and of absent keys that sort
+between them (`readmissing`), with a 64 MiB block cache. The filter
+builders alone, on 100,000 keys:
+
+| bits per key setting | filter | bits per key used | false positives | build time |
+|---:|---|---:|---:|---:|
+| 6 | Bloom | 6.00 | 5.6% | 1.3 ms |
+| 6 | ribbon | 4.26 | 6.2% | 10.8 ms |
+| 10 | Bloom | 10.00 | 0.81% | 1.7 ms |
+| 10 | ribbon | 7.45 | 0.77% | 12.3 ms |
+| 14 | Bloom | 14.00 | 0.091% | 2.5 ms |
+| 14 | ribbon | 10.64 | 0.100% | 14.7 ms |
+
+In the database:
+
+| filter | `fillrandom` ops/s | `readrandom` ops/s | `readmissing` ops/s | database on disk |
+|---|---:|---:|---:|---:|
+| Bloom | 260,300 | 307,400 | 2,699,500 | 44.99 MB |
+| ribbon | 247,200 | 359,200 | 2,721,300 | 44.79 MB |
+
+- **The same false positives in 25-29% fewer bits.** That space is memory
+  as well as disk: every open table keeps its filter in memory.
+- **Builds cost more, reads don't.** Building a ribbon filter is about 7x
+  the CPU of a Bloom filter (still around 0.1 µs per key), so fills run
+  5% slower; a query reads `r` 64-bit words with one popcount each, about
+  as fast as Bloom's probes. The `readrandom` gap is within run-to-run
+  noise.
+
+## FIFO with and without merging
+
+500,000 random writes of 100-byte values into a FIFO column family with a
+256 KiB write buffer (no size limit reached), then 100,000 random reads of
+present and of absent keys.
+
+| `fifo.allow_compaction` | tables after the fill | write amp | `readrandom` ops/s | `readmissing` ops/s |
+|---|---:|---:|---:|---:|
+| false | 453 | 0 | 20,200 | 13,700 |
+| true | 14 | 1.46 | 114,600 | 388,400 |
+
+A read in a FIFO family checks every table whose key range covers the key,
+and random keys make every range cover everything: 453 filter probes (and
+about 4 false-positive block reads) per lookup. Merging small tables keeps
+that to 14, for 5.7x faster reads of present keys and 28x of absent ones,
+at write amplification 1.46.

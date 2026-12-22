@@ -155,6 +155,7 @@ std::vector<ColumnFamilyDescriptor> MakeDescriptors(const Config& c, const Optio
             d.options.blob.min_blob_size = std::max<size_t>(c.value_size / 2, 1);
             d.options.blob.blob_file_size = 64 * 1024;
             d.options.blob.gc_age_cutoff = 0.5;
+            d.options.blob.gc_force_threshold = 0.4;
         }
         out.push_back(std::move(d));
     }
@@ -606,6 +607,7 @@ int RunCrashWriter(const Config& c, uint64_t start, uint64_t num_keys) {
     mirror.options.blob.min_blob_size = 16;
     mirror.options.blob.blob_file_size = 32 * 1024;
     mirror.options.blob.gc_age_cutoff = 0.5;
+    mirror.options.blob.gc_force_threshold = 0.4;
     auto db = DB::Open(o, c.db, {{std::string(kDefaultColumnFamilyName), o.DefaultColumnFamilyOptions()}, mirror});
     ColumnFamilyHandle* mirror_cf = db->GetColumnFamily("mirror");
     const WriteOptions wo{.sync = c.sync};

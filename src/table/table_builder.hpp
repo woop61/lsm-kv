@@ -4,7 +4,7 @@
 // See table/format.hpp for the file layout.
 
 #include "table/block.hpp"
-#include "table/bloom_filter.hpp"
+#include "table/ribbon_filter.hpp"
 #include "engine/coding.hpp"
 #include "table/compression.hpp"
 #include "table/file.hpp"
@@ -31,8 +31,7 @@ public:
         : options_(options),
           file_(path, options.rate_limiter.get()),
           data_block_(options.block_restart_interval),
-          index_block_(1),
-          filter_policy_(options.bloom_bits_per_key) {
+          index_block_(1) {
         if (options_.block_size == 0) {
             throw std::invalid_argument("block_size must be positive");
         }
@@ -125,7 +124,7 @@ public:
         // Filter block (only if it has something in it).
         if (options_.bloom_bits_per_key > 0 && !filter_keys_.empty()) {
             std::string filter;
-            filter_policy_.CreateFilter(filter_keys_, filter);
+            filter::CreateFilter(options_.filter_type, options_.bloom_bits_per_key, filter_keys_, filter);
             add_meta(kFilterBlockName, WriteRawBlock(filter));
             filter_keys_.clear();
             filter_keys_.shrink_to_fit();
@@ -230,7 +229,6 @@ private:
     WritableFile file_;
     BlockBuilder data_block_;
     BlockBuilder index_block_;
-    bloom::BloomFilterPolicy filter_policy_;
     std::vector<std::string> filter_keys_;
     std::string last_prefix_;
     bool has_last_prefix_ = false;

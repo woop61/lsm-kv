@@ -10,7 +10,7 @@
 
 #include "table/block.hpp"
 #include "table/block_cache.hpp"
-#include "table/bloom_filter.hpp"
+#include "table/ribbon_filter.hpp"
 #include "table/compression.hpp"
 #include "engine/coding.hpp"
 #include "table/file.hpp"
@@ -189,10 +189,10 @@ public:
     // prefix, if the table's filter was built by the current extractor.
     [[nodiscard]] bool KeyMayMatch(std::string_view user_key) const {
         if (filter_.empty()) return true;
-        if (filter_whole_keys_) return bloom::BloomFilterPolicy::KeyMayMatch(user_key, filter_);
+        if (filter_whole_keys_) return filter::KeyMayMatch(user_key, filter_);
         const PrefixExtractor* extractor = MatchingPrefixExtractor();
         if (extractor == nullptr || !extractor->InDomain(user_key)) return true;
-        return bloom::BloomFilterPolicy::KeyMayMatch(extractor->Transform(user_key), filter_);
+        return filter::KeyMayMatch(extractor->Transform(user_key), filter_);
     }
 
     // False means no key in this table has prefix `prefix` (a value of the
@@ -200,7 +200,7 @@ public:
     // filter or whose filter was built with another extractor.
     [[nodiscard]] bool PrefixMayMatch(std::string_view prefix) const {
         if (filter_.empty() || MatchingPrefixExtractor() == nullptr) return true;
-        return bloom::BloomFilterPolicy::KeyMayMatch(prefix, filter_);
+        return filter::KeyMayMatch(prefix, filter_);
     }
 
     // The table's range tombstones, or null if it has none.

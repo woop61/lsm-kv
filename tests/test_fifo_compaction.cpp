@@ -15,7 +15,9 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <map>
 #include <memory>
+#include <random>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -431,6 +433,88 @@ TEST_P(FifoDbTest, ListenersSeeDeletionsAsSuch) {
         EXPECT_EQ(job.bytes_written, 0u);
         EXPECT_EQ(job.subcompactions, 0u);
     }
+}
+
+// allow_compaction: small level-0 tables are merged (newest first, in
+// age order), deletion still goes oldest first, and nothing is lost that
+// the size limit doesn't take.
+TEST_P(FifoDbTest, AllowCompactionMergesSmallTablesInAgeOrder) {
+    Options o = FifoOptions(1 << 30);
+    o.compaction.fifo.allow_compaction = true;
+    o.compaction.level0_file_num_compaction_trigger = 4;
+    o.compaction.target_file_size = 64 * 1024;
+    auto db = DB::Open(o, dir());
+    std::map<std::string, std::string> model;
+    std::mt19937 rng(17);
+    for (int round = 0; round < 40; ++round) {
+        for (int i = 0; i < 60; ++i) {
+            const int k = static_cast<int>(rng() % 2000);
+            const std::string v = "r" + std::to_string(round) + "-" + std::string(80, 'x');
+            if (rng() % 10 == 0) {
+                db->Delete({}, Key(k));
+                model.erase(Key(k));
+            } else {
+                db->Put({}, Key(k), v);
+                model[Key(k)] = v;
+            }
+        }
+        db->Flush();  // ~40 tiny tables without merging
+    }
+    db->WaitForBackgroundWork();
+    const CompactionStats stats = db->GetCompactionStats();
+    EXPECT_GT(stats.compactions, 0u);
+    EXPECT_EQ(stats.fifo_deletions, 0u);
+    // Fewer tables than flushes, all still in level 0, fewer than the
+    // trigger left small.
+    EXPECT_LT(db->NumFilesAtLevel(0), 20u);
+    for (int level = 1; level < kNumLevels; ++level) EXPECT_EQ(db->NumFilesAtLevel(level), 0u) << level;
+    // Newest versions win and deletes still hide older values.
+    std::map<std::string, std::string> seen;
+    auto it = db->NewIterator({});
+    for (it->SeekToFirst(); it->Valid(); it->Next()) seen.emplace(std::string(it->key()), std::string(it->value()));
+    it.reset();
+    EXPECT_EQ(seen, model);
+    db.reset();
+    db = DB::Open(o, dir());
+    for (const auto& [k, v] : model) ASSERT_EQ(db->Get({}, k), v) << k;
+
+    // Turning it off keeps the tables as they are; a size limit then drops
+    // the oldest data first.
+    const size_t before = db->NumFilesAtLevel(0);
+    MutableColumnFamilyOptions m = db->GetColumnFamilyOptions(nullptr);
+    m.compaction.fifo.allow_compaction = false;
+    m.compaction.fifo.max_table_files_size = TotalSize(*db) / 2;
+    db->SetColumnFamilyOptions(nullptr, m);
+    db->Put({}, Key(5000), "newest");
+    db->Flush();
+    db->WaitForBackgroundWork();
+    EXPECT_LE(TotalSize(*db), m.compaction.fifo.max_table_files_size);
+    EXPECT_LE(db->NumFilesAtLevel(0), before + 1);
+    EXPECT_EQ(db->Get({}, Key(5000)), "newest");
+}
+
+TEST(FifoPickerTest, AllowCompactionNeedsEnoughSmallTables) {
+    CompactionOptions o = Fifo(1 << 30);
+    o.fifo.allow_compaction = true;
+    o.level0_file_num_compaction_trigger = 3;
+    o.target_file_size = 1000;
+    Version v;
+    const uint64_t sizes[] = {100, 100, 100, 5000, 100};  // oldest .. newest
+    for (int i = 0; i < 5; ++i) {
+        v.levels[0].push_back(Fake(static_cast<uint64_t>(i + 1), 0, static_cast<uint64_t>((i + 1) * 10), sizes[i]));
+    }
+    auto c = PickFifoCompaction(v, o, 0);
+    ASSERT_TRUE(c.has_value());
+    EXPECT_FALSE(c->deletion);
+    EXPECT_EQ(c->output_level, 0);
+    // The newest table is alone before the big one: the first run of two
+    // or more consecutive small tables is 3, 2, 1 (newest first).
+    EXPECT_EQ(Numbers(c->inputs[0]), (std::vector<uint64_t>{3, 2, 1}));
+    o.level0_file_num_compaction_trigger = 5;  // only 4 small tables
+    EXPECT_FALSE(PickFifoCompaction(v, o, 0).has_value());
+    o.level0_file_num_compaction_trigger = 3;
+    o.fifo.allow_compaction = false;
+    EXPECT_FALSE(PickFifoCompaction(v, o, 0).has_value());
 }
 
 TEST_P(FifoDbTest, InvalidSizeLimitIsRejected) {
