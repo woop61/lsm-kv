@@ -450,3 +450,44 @@ The 134 MB database above; delete the lower half of the key space
 
 33 tables (65 MB) are dropped in one manifest edit; the compaction
 afterwards only has the tables at the range's edges left to rewrite.
+
+## High-priority cache space for partitions
+
+The partitioned 3,000,000-key database from above (4.3 MB of index and
+filter partitions) with a 4 MiB block cache, so partitions and data blocks
+compete for it. Two rounds of 300,000 `readrandom` and `readmissing` each,
+with `--cache_high_priority_ratio` 0 (a plain LRU) and 0.5 (the default):
+
+| ratio | `readrandom` ops/s | `readmissing` ops/s |
+|---:|---:|---:|
+| 0 | 58,800 / 64,300 | 575,900 / 550,300 |
+| 0.5 | 69,200 / 67,600 | within run-to-run noise of ratio 0 |
+
+- **Reads of present keys go 5-15% faster** once data blocks can't evict
+  the partitions every lookup needs.
+- **Lookups of absent keys don't change.** They touch only filter
+  partitions, which a plain LRU already keeps (they are the hottest
+  blocks), so the remaining gap to an unpartitioned table (see above) is
+  the cost of a cache lookup per probe, not of cache misses. Pinning level
+  0's partitions in memory, the other way to close it, would not help
+  either for the same reason, so it was left out.
+
+## WAL compression
+
+`fillrandom` of 16-byte keys, one key per write, values that compress to
+about 50%:
+
+| values | `wal_compression` | ops/s | WAL written |
+|---|---|---:|---:|
+| 1,000,000 × 100 bytes | none | 228,500 | 134.5 MB |
+| | snappy | 224,900 | 97.0 MB (-28%) |
+| | zstd | 117,300 | 101.9 MB (-24%) |
+| 200,000 × 1,000 bytes | none | 76,400 | 198.6 MB |
+| | snappy | 69,700 | 120.2 MB (-40%) |
+| | zstd | 56,300 | 109.4 MB (-45%) |
+
+Each record is compressed on its own on the write path (the writer keeps
+one zstd context, without which zstd ran at 41,600 ops/s). Snappy is
+nearly free and gets most of the saving; zstd squeezes a little more out
+of large records at a real CPU cost. With small records the 6-byte record
+header and the codec's own framing eat into the gain.

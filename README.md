@@ -4,7 +4,8 @@ An embedded key-value store for C++20, built as a log-structured merge tree
 (LSM tree). Keys and values are arbitrary byte strings, kept in key order.
 
 - **Durable writes.** Every write goes to a checksummed write-ahead log
-  (WAL) first. With `sync = true`, a write survives power loss.
+  (WAL) first. With `sync = true`, a write survives power loss. WAL records
+  can be compressed with Snappy or zstd.
 - **Atomic batches and group commit.** A `WriteBatch` applies many updates
   at once, all or nothing. When several threads write at the same time,
   their writes share one WAL append and one `fdatasync`.
@@ -47,7 +48,9 @@ An embedded key-value store for C++20, built as a log-structured merge tree
   about 25% less space. Optional Snappy or zstd block compression. Prefix
   filters let prefix seeks skip tables that don't have the prefix. Large
   tables can split their index and filter into partitions read on demand
-  through the block cache, so open tables pin only a small top-level index.
+  through the block cache, so open tables pin only a small top-level index;
+  the cache keeps a high-priority share for those partitions, so data
+  blocks don't push them out.
 - **Range deletes, batched reads and merges.** `DeleteRange` removes a key
   range with one tombstone; `DeleteFilesInRange` also gives the space back
   at once by dropping the tables inside the range. `MultiGet` reads many keys from one consistent
@@ -189,6 +192,8 @@ every option and method.
 |---|---|---|
 | `write_buffer_size` | 4 MiB | Memtable size. Larger means fewer, bigger flushes. |
 | `block_cache_size` | 8 MiB | Cache of uncompressed data blocks. Several DBs can share one through `table_options.block_cache`. |
+| `block_cache_high_priority_ratio` | 0.5 | Share of the cache that index and filter partitions keep against data blocks (only partitioned tables use it). |
+| `wal_compression` | `kNone` | Compress WAL records: `kSnappy` costs little and cut the WAL by ~40% in the benchmarks; `kZstd` saves a bit more for more CPU per write. Older builds, and builds without the codec, can't read such a WAL. |
 | `max_open_files` | 1000 | At most `max_open_files - 10` tables stay open. Keep it under `ulimit -n`. |
 | `table_options.compression` | Snappy if built in | `kNone`, `kSnappy` or `kZstd`, per block. |
 | `table_options.bloom_bits_per_key` | 10 | About 1% false positives. 0 turns filters off. |
@@ -249,7 +254,7 @@ work is retried. If flushes keep failing, writers stall and then throw
 
 | File | Contents |
 |---|---|
-| `NNNNNN.log` | WAL shared by every column family's memtable. CRC32-framed records; a batch is one record, and its updates of non-default families carry the family's id. Two-phase commit adds named prepare, commit and rollback records (older builds can't read a WAL that has them). |
+| `NNNNNN.log` | WAL shared by every column family's memtable. CRC32-framed records; a batch is one record, and its updates of non-default families carry the family's id. Two-phase commit adds named prepare, commit and rollback records, and `wal_compression` adds compressed records (older builds can't read a WAL that has either). |
 | `NNNNNN.sst` | Sorted table: data blocks, index, then meta blocks found through a metaindex (bloom filter, range tombstones, properties such as the prefix extractor's name), and a footer. Each block is checksummed; data blocks may be compressed. Format v3 tables have a partitioned index (and filter) under a top-level index; v1 tables (no metaindex) are still read. |
 | `NNNNNN.blob` | Blob file: large values, each record checksummed and optionally compressed, with its key. Tables point into it; it is deleted once no table does. |
 | `MANIFEST-NNNNNN` | Log of version edits: column families, live tables per family and level, the oldest WAL each family still needs, sequence. |
@@ -289,7 +294,7 @@ data take `--cf=NAME` to work on a column family other than the default.
 ## Testing
 
 ```sh
-ctest --test-dir build -j                          # everything (about 730 tests)
+ctest --test-dir build -j                          # everything (about 740 tests)
 ./build/unit_tests --gtest_filter='DiskError*'     # one area
 ```
 
