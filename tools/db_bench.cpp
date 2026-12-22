@@ -11,6 +11,7 @@
 //            [--column_families=1] [--max_subcompactions=1]
 //            [--enable_blob_files=false] [--min_blob_size=4096] [--blob_gc_age_cutoff=0.25]
 //            [--blob_gc_force_threshold=1.0] [--filter_type=bloom|ribbon] [--bloom_bits=10]
+//            [--index_partition_size=0]
 //            [--fifo_allow_compaction=false]
 //
 // The write triggers default to 8 / 12, and for universal style to the
@@ -102,6 +103,7 @@ struct Config {
     double blob_gc_force_threshold = 1.0;
     filter::FilterType filter_type = filter::FilterType::kBloom;
     int bloom_bits = 10;
+    size_t index_partition_size = 0;
     bool fifo_allow_compaction = false;
 };
 
@@ -225,6 +227,7 @@ private:
         o.blob.gc_force_threshold = c_.blob_gc_force_threshold;
         o.table_options.filter_type = c_.filter_type;
         o.table_options.bloom_bits_per_key = c_.bloom_bits;
+        o.table_options.index_partition_size = c_.index_partition_size;
         o.compaction.fifo.allow_compaction = c_.fifo_allow_compaction;
         o.create_missing_column_families = true;
         if (c_.prefix_len > 0 && c_.prefix_bloom) o.prefix_extractor = sstable::NewFixedPrefixExtractor(c_.prefix_len);
@@ -530,6 +533,8 @@ private:
                                                             static_cast<double>(hits + misses))
                       << "%";
             }
+            extra << ", table readers " << std::stoull(*db_->GetProperty("kv.estimate-table-readers-mem")) / 1024
+                  << " KB pinned";
         }
         const double micros = r.ops ? secs * 1e6 / static_cast<double>(r.ops) : 0;
         std::printf("%-12s : %9.3f micros/op %10.0f ops/s %8.1f MB/s%s\n", name.c_str(), micros,
@@ -605,6 +610,7 @@ int main(int argc, char** argv) {
                     "         [--column_families=1] [--max_subcompactions=1]\n"
                     "         [--enable_blob_files=false] [--min_blob_size=4096] [--blob_gc_age_cutoff=0.25]\n"
                     "         [--blob_gc_force_threshold=1.0] [--filter_type=bloom|ribbon] [--bloom_bits=10]\n"
+                    "         [--index_partition_size=0]\n"
                     "         [--fifo_allow_compaction=false]\n"
                     "Other benchmark names: multireadrandom, readmissing, prefixscan, prefixmiss, mergerandom,\n"
                     "readwhilecompacting, compact, ingest, txnrandom (see the top of tools/db_bench.cpp).\n");
@@ -659,6 +665,7 @@ int main(int argc, char** argv) {
             throw std::invalid_argument("unknown --filter_type " + filter_type);
         }
         c.bloom_bits = static_cast<int>(flags.Int("bloom_bits", 10));
+        c.index_partition_size = static_cast<size_t>(flags.Int("index_partition_size", 0));
         c.fifo_allow_compaction = flags.Bool("fifo_allow_compaction", false);
         if (c.column_families < 1) throw std::invalid_argument("--column_families must be >= 1");
         if (c.batch_size == 0) throw std::invalid_argument("--batch_size must be positive");

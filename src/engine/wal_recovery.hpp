@@ -7,6 +7,7 @@
 #include <cerrno>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -72,9 +73,14 @@ inline void TruncateAndSync(const std::filesystem::path& path, uint64_t size) {
 // missing file is a fresh database and yields an empty result.
 // result.max_sequence is the highest sequence in the log (of any column
 // family); the DB continues its global sequence counter from there.
+//
+// Two-phase commit markers (WalRecordKind other than kData) go to `markers`
+// if given, else are skipped; they don't count in records_applied or
+// max_sequence. A commit's updates are data records like any batch's.
 template <typename Apply>
 inline WalRecoveryResult RecoverWal(const std::filesystem::path& path, Apply&& apply,
-                                    const WalRecoveryOptions& options = {}) {
+                                    const WalRecoveryOptions& options = {},
+                                    const std::function<void(const WalRecord&)>* markers = nullptr) {
     WalRecoveryResult result;
 
     std::error_code ec;
@@ -90,6 +96,10 @@ inline WalRecoveryResult RecoverWal(const std::filesystem::path& path, Apply&& a
     WalRecord record;
     WalReadStatus status;
     while ((status = reader.ReadRecord(record)) == WalReadStatus::kOk) {
+        if (record.kind != WalRecordKind::kData) {
+            if (markers != nullptr) (*markers)(static_cast<const WalRecord&>(record));
+            continue;
+        }
         apply(static_cast<const WalRecord&>(record));
         result.max_sequence = std::max(result.max_sequence, record.sequence);
         ++result.records_applied;

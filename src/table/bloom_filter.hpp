@@ -66,7 +66,13 @@ public:
         size_t bits = keys.size() * static_cast<size_t>(bits_per_key_);
         // Small key sets would otherwise have a very high false positive rate.
         bits = std::max<size_t>(bits, 64);
-        const size_t bytes = (bits + 7) / 8;
+        size_t bytes = (bits + 7) / 8;
+        // Probe positions are hash % bits. With a power-of-two size that
+        // keeps only the hash's low bits, which short keys differing in
+        // their last byte share (they land in the same positions): a filter
+        // over "p000" would match "p001". One more byte avoids it. Readers
+        // take the size from the filter, so nothing else changes.
+        if ((bytes & (bytes - 1)) == 0) ++bytes;
         bits = bytes * 8;
 
         const size_t init_size = dst.size();

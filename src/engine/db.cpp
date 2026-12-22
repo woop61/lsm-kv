@@ -830,7 +830,8 @@ void DB::Recover() {
          static_cast<unsigned long long>(version_.last_sequence),
          options_.paranoid_checks ? " (all tables verified)" : "");
 
-    // Step 3.
+    // Step 3. Two-phase commit transactions still prepared, oldest first.
+    std::vector<std::pair<std::string, WriteBatch>> prepared;
     std::vector<uint64_t> live_logs;
     for (uint64_t number : logs) {
         if (number >= version_.MinLogNumber()) {
@@ -851,6 +852,16 @@ void DB::Recover() {
 
         std::map<uint32_t, MemTable> mems;
         uint64_t skipped = 0;
+        const std::function<void(const WalRecord&)> markers = [&](const WalRecord& r) {
+            auto it = std::find_if(prepared.begin(), prepared.end(), [&](const auto& p) { return p.first == r.name; });
+            if (r.kind == WalRecordKind::kPrepare) {
+                // Each WAL starts with the prepares still pending: the same
+                // one may come again.
+                if (it == prepared.end()) prepared.emplace_back(r.name, WriteBatch::FromRep(r.value));
+            } else if (it != prepared.end()) {
+                prepared.erase(it);  // committed (its writes are data records) or rolled back
+            }
+        };
         const WalRecoveryResult result = RecoverWal(
                 path,
                 [&](const WalRecord& r) {
@@ -862,7 +873,7 @@ void DB::Recover() {
                     }
                     mems[r.column_family].Add(r.sequence, r.type, r.key, r.value);
                 },
-                recovery);
+                recovery, &markers);
         Logf(log(), "Recovery: replayed WAL #%llu: %llu records (%llu skipped), %llu bytes dropped%s",
              static_cast<unsigned long long>(number), static_cast<unsigned long long>(result.records_applied),
              static_cast<unsigned long long>(skipped), static_cast<unsigned long long>(result.dropped_bytes),
@@ -911,6 +922,13 @@ void DB::Recover() {
     // Step 4.
     const uint64_t new_log = next_file_number_++;
     wal_.emplace(LogFileName(dir_, new_log));
+    {
+        // The old WALs go once the manifest moves past them: the prepared
+        // transactions continue in the new one (writer_mutex_ is held).
+        prepared_ = std::move(prepared);
+        for (const auto& [name, batch] : prepared_) recovered_transactions_.push_back({name, batch});
+        LogPreparedLocked(*wal_);
+    }
     SyncDirectory(dir_);
     for (const auto& [id, cf] : next.column_families) next.column_families[id].log_number = new_log;
     next.log_number = new_log;
@@ -1160,6 +1178,16 @@ void DB::SwitchMemTablesLocked(const std::vector<ColumnFamilyData*>* which) {
     // Open the new log first: if that fails, nothing has changed.
     const uint64_t new_number = next_file_number_++;
     WalWriter writer(LogFileName(dir_, new_number));
+    try {
+        LogPreparedLocked(writer);
+    } catch (...) {
+        // A stray WAL with stale prepares would outrank the current one at
+        // recovery: it must not stay.
+        writer.Close();
+        std::error_code ec;
+        std::filesystem::remove(LogFileName(dir_, new_number), ec);
+        throw;
+    }
     SyncDirectory(dir_);  // make the new file's directory entry durable
     if (wal_) {
         try {
@@ -1598,9 +1626,34 @@ template <typename Fn>
 ScopeExit(Fn) -> ScopeExit<Fn>;
 }  // namespace
 
-void DB::WriteImpl(const WriteOptions& options, const WriteBatch& batch, const std::function<void()>* validate) {
+void DB::WriteTwoPhase(const WriteOptions& options, TwoPhaseOp op, std::string_view name, const WriteBatch& batch) {
+    if (options.disable_wal) throw std::invalid_argument("two-phase commit needs the WAL (disable_wal is set)");
+    if (name.empty()) throw std::invalid_argument("two-phase commit needs a transaction name");
+    const PendingWrite::TwoPhase two_phase{op, name};
+    static const WriteBatch kEmpty;
+    WriteImpl(options, op == TwoPhaseOp::kRollback ? kEmpty : batch, nullptr, &two_phase);
+}
+
+std::vector<DB::RecoveredTransaction> DB::TakeRecoveredTransactions() {
+    std::lock_guard writer(writer_mutex_);
+    return std::exchange(recovered_transactions_, {});
+}
+
+size_t DB::NumPreparedTransactions() const {
+    std::lock_guard writer(writer_mutex_);
+    return prepared_.size();
+}
+
+void DB::LogPreparedLocked(WalWriter& wal) {
+    if (prepared_.empty()) return;
+    for (const auto& [name, batch] : prepared_) wal.AddNamedBatch(wal::kPrepareRecordType, 0, name, batch);
+    wal.Sync();
+}
+
+void DB::WriteImpl(const WriteOptions& options, const WriteBatch& batch, const std::function<void()>* validate,
+                   const PendingWrite::TwoPhase* two_phase) {
     ThrowIfNotWritable();
-    if (batch.Empty()) {
+    if (batch.Empty() && two_phase == nullptr) {
         return;
     }
     CheckBatchSize(batch.ApproximateSize());
@@ -1608,6 +1661,7 @@ void DB::WriteImpl(const WriteOptions& options, const WriteBatch& batch, const s
     ScopeExit record{[&] { RecordLatency(LatencyType::kWrite, start); }};
 
     PendingWrite self(&batch, options.sync, options.disable_wal, validate);
+    self.two_phase = two_phase;
     std::unique_lock queue(queue_mutex_);
     writers_.push_back(&self);
     self.cv.wait(queue, [&] { return self.done || writers_.front() == &self; });
@@ -1676,12 +1730,13 @@ std::vector<DB::PendingWrite*> DB::CommitGroupLocked(PendingWrite* self) {
     std::vector<PendingWrite*> group{self};
     size_t group_bytes = self->batch->ApproximateSize();
     const size_t max_bytes = group_bytes <= (128 << 10) ? group_bytes + (128 << 10) : (1 << 20);
+    if (self->two_phase != nullptr) return CommitTwoPhaseLocked(self);
     {
         std::lock_guard queue(queue_mutex_);
         for (size_t i = 1; i < writers_.size(); ++i) {
             PendingWrite* w = writers_[i];
             if (w->sync && !self->sync) break;
-            if (w->validate != nullptr) break;
+            if (w->validate != nullptr || w->two_phase != nullptr) break;
             if (w->disable_wal != self->disable_wal) break;  // a group is logged as one record, or not at all
             if (!HasColumnFamilies(cfs_, *w->batch)) break;  // it fails on its own
             group_bytes += w->batch->ApproximateSize();
@@ -1739,6 +1794,59 @@ std::vector<DB::PendingWrite*> DB::CommitGroupLocked(PendingWrite* self) {
     write_stats_.wal_syncs += self->sync ? 1 : 0;
     write_stats_.wal_bytes += self->disable_wal ? 0 : combined->ApproximateSize();
     return group;
+}
+
+// A two-phase commit write (WriteTwoPhase), always alone in its group.
+std::vector<DB::PendingWrite*> DB::CommitTwoPhaseLocked(PendingWrite* self) {
+    const PendingWrite::TwoPhase& tp = *self->two_phase;
+    const WriteBatch& batch = *self->batch;
+    auto it = std::find_if(prepared_.begin(), prepared_.end(), [&](const auto& p) { return p.first == tp.name; });
+    if (tp.op == TwoPhaseOp::kPrepare && it != prepared_.end()) {
+        throw std::invalid_argument("a transaction named '" + std::string(tp.name) + "' is already prepared");
+    }
+    if (tp.op != TwoPhaseOp::kPrepare && it == prepared_.end()) {
+        throw std::logic_error("no prepared transaction named '" + std::string(tp.name) + "'");
+    }
+    SequenceNumber first = 0;
+    if (tp.op == TwoPhaseOp::kCommit) {
+        std::shared_lock lock(mutex_);
+        first = last_sequence_ + 1;
+    }
+    if (!batch.Empty() && batch.Count() - 1 > kMaxSequenceNumber - first) {
+        throw std::overflow_error("sequence numbers exhausted");
+    }
+    const uint8_t type = tp.op == TwoPhaseOp::kPrepare  ? wal::kPrepareRecordType
+                         : tp.op == TwoPhaseOp::kCommit ? wal::kCommitRecordType
+                                                        : wal::kRollbackRecordType;
+    try {
+        FaultPoint("write:wal_append");
+        wal_->AddNamedBatch(type, tp.op == TwoPhaseOp::kCommit && !batch.Empty() ? first : 0, tp.name, batch);
+        if (self->sync) wal_->Sync();
+    } catch (...) {
+        MarkReadOnly("WAL write failed: " + DescribeCurrentException());
+        throw;
+    }
+    if (tp.op == TwoPhaseOp::kPrepare) {
+        prepared_.emplace_back(std::string(tp.name), batch);
+    } else {
+        prepared_.erase(it);
+    }
+    std::unique_lock lock(mutex_);
+    if (tp.op == TwoPhaseOp::kCommit && !batch.Empty()) {
+        SequenceNumber seq = first;
+        ColumnFamilyData* cfd = default_cf_;
+        batch.ForEach([&](uint32_t cf, ValueType vt, std::string_view key, std::string_view value) {
+            if (cf != cfd->id) cfd = cfs_.at(cf).get();
+            cfd->mem->Add(seq++, vt, key, value);
+        });
+        last_sequence_ = seq - 1;
+        write_stats_.updates += batch.Count();
+    }
+    write_stats_.writes += 1;
+    write_stats_.groups += 1;
+    write_stats_.wal_syncs += self->sync ? 1 : 0;
+    write_stats_.wal_bytes += batch.ApproximateSize();
+    return {self};
 }
 
 WriteStats DB::GetWriteStats() const {
@@ -2718,6 +2826,83 @@ IngestInfo DB::IngestExternalFiles(ColumnFamilyHandle* column_family, const std:
     return info;
 }
 
+DeleteFilesInfo DB::DeleteFilesInRange(std::string_view begin, std::string_view end, bool delete_range) {
+    return DeleteFilesInRange(nullptr, begin, end, delete_range);
+}
+
+DeleteFilesInfo DB::DeleteFilesInRange(ColumnFamilyHandle* column_family, std::string_view begin,
+                                       std::string_view end, bool delete_range) {
+    ThrowIfNotWritable();
+    ColumnFamilyData& cfd = *Cfd(column_family);
+    CheckSizes(begin, end);
+    if (begin > end) throw std::invalid_argument("DeleteFilesInRange: begin > end");
+    DeleteFilesInfo info;
+    if (begin == end) return info;
+
+    // Only tables with nothing newer than `newest` may go. The tombstone
+    // gets a sequence above it, so a table it has reached (flushed and
+    // compacted meanwhile) stays.
+    SequenceNumber newest = kMaxSequenceNumber;
+    if (delete_range) {
+        newest = LastSequence();
+        // Synced: once the manifest no longer lists the dropped tables, a
+        // crash must not lose the tombstone, or their keys would come back
+        // with older values (or vanish without a trace in the WAL).
+        WriteOptions synced;
+        synced.sync = true;
+        DeleteRange(synced, &cfd.handle, begin, end);
+        FaultPoint("delete_files_in_range:after_delete_range");
+    }
+
+    const auto start = std::chrono::steady_clock::now();
+    // No compaction may hold the tables while they are dropped. This takes
+    // no writer_mutex_ afterwards (see ManualCompactionGuard).
+    ManualCompactionGuard manual(*this);
+    std::unique_lock work(work_mutex_);
+    ThrowIfWriteFailedLocked();
+    (void)Cfd(&cfd.handle);  // not dropped meanwhile
+
+    VersionEdit edit;
+    std::vector<FileRef> dropped;
+    for (int level = 1; level < kNumLevels; ++level) {
+        for (const FileRef& f : cfd.current->levels[level]) {
+            const std::string_view smallest = f->info.smallest.user_key();
+            const std::string_view largest = f->info.largest.user_key();
+            // A largest key that is a range tombstone's sentinel is
+            // exclusive: the table ends just before it.
+            const bool below_end = largest < end || (largest == end && f->largest_is_exclusive());
+            if (smallest >= begin && below_end && f->info.max_sequence <= newest) {
+                edit.DeleteFile(f->info.number);
+                dropped.push_back(f);
+            }
+        }
+    }
+    if (dropped.empty()) return info;
+    edit.next_file_number = next_file_number_.load();
+    FaultPoint("delete_files_in_range:before_commit");
+    LogAndApplyLocked(edit);
+    {
+        std::unique_lock lock(mutex_);
+        cfd.current = cfd.current->Apply(edit.deleted_files, {});
+        stats_.tables_deleted_in_range += dropped.size();
+    }
+    // Readers of older Versions may still need them; each file goes when
+    // the last one lets go.
+    for (const FileRef& f : dropped) {
+        if (f->lifetime) f->lifetime->MarkObsolete();
+        info.table_numbers.push_back(f->info.number);
+        info.entries += f->info.num_entries;
+        info.bytes += f->info.file_size;
+    }
+    state_changed_.notify_all();
+    Logf(log(), "[%s] DeleteFilesInRange dropped %zu tables (%s, %llu entries) in %lld ms", cfd.name.c_str(),
+         dropped.size(), FormatBytes(info.bytes).c_str(), static_cast<unsigned long long>(info.entries),
+         static_cast<long long>(
+                 std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start)
+                         .count()));
+    return info;
+}
+
 std::vector<uint64_t> DB::GetApproximateSizes(
         const std::vector<std::pair<std::optional<std::string>, std::optional<std::string>>>& ranges) const {
     return GetApproximateSizes(nullptr, ranges);
@@ -2932,6 +3117,9 @@ std::optional<std::string> DB::GetProperty(ColumnFamilyHandle* column_family, st
     if (what == "approximate-memory-usage") {
         return std::to_string(mem_usage + imm_usage + cache.usage);
     }
+    if (what == "estimate-table-readers-mem") {
+        return std::to_string(table_cache_->PinnedMetadataBytes());
+    }
     if (what == "last-sequence") {
         return std::to_string(last_sequence);
     }
@@ -3048,6 +3236,10 @@ std::optional<std::string> DB::GetProperty(ColumnFamilyHandle* column_family, st
                           FormatBytes(compaction.blob_bytes_written).c_str(),
                           static_cast<unsigned long long>(compaction.blobs_relocated),
                           static_cast<unsigned long long>(compaction.blob_gc_compactions));
+        }
+        if (compaction.tables_deleted_in_range > 0) {
+            out += Printf("DeleteFilesInRange: %llu tables dropped\n",
+                          static_cast<unsigned long long>(compaction.tables_deleted_in_range));
         }
         if (compaction.fifo_deletions > 0) {
             out += Printf("FIFO: %llu deletions, %llu tables deleted\n",

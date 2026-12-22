@@ -110,6 +110,18 @@ public:
     [[nodiscard]] size_t ApproximateSize() const noexcept { return rep_.size(); }
     [[nodiscard]] const std::string& Rep() const noexcept { return rep_; }
 
+    // A batch from entries encoded as Rep() returns them; they must be well
+    // formed (the WAL reader checks them before handing them out).
+    static WriteBatch FromRep(std::string rep) {
+        WriteBatch b;
+        b.rep_ = std::move(rep);
+        b.ForEach([&](uint32_t cf, ValueType, std::string_view, std::string_view) {
+            ++b.count_;
+            if (cf != kDefaultColumnFamilyId) b.NoteColumnFamily(cf);
+        });
+        return b;
+    }
+
     // Calls fn(column_family_id, type, key, value) for each update, in order.
     template <typename Fn>
     void ForEach(Fn&& fn) const {

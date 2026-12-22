@@ -121,7 +121,56 @@ std::unique_ptr<TransactionDB> TransactionDB::Open(const Options& options, const
                                                    const std::filesystem::path& dir,
                                                    const std::vector<ColumnFamilyDescriptor>& column_families) {
     auto db = DB::Open(options, dir, column_families);
-    return std::unique_ptr<TransactionDB>(new TransactionDB(std::move(db), txn_options));
+    std::vector<DB::RecoveredTransaction> recovered = db->TakeRecoveredTransactions();
+    std::unique_ptr<TransactionDB> tdb(new TransactionDB(std::move(db), txn_options));
+    // Prepared before the crash or close: they get their locks back (nobody
+    // else holds any yet) and wait for ResumePreparedTransaction.
+    for (DB::RecoveredTransaction& r : recovered) {
+        Dormant d{tdb->next_txn_id_++, std::move(r.batch), {}};
+        d.batch.ForEach([&](uint32_t cf, ValueType, std::string_view key, std::string_view) {
+            d.locked.insert(TaggedKey(cf, key));
+        });
+        for (const std::string& key : d.locked) tdb->locks_.Lock(d.id, key, std::chrono::milliseconds(0), false);
+        tdb->ReserveName(r.name);
+        tdb->AddDormant(r.name, std::move(d));
+    }
+    return tdb;
+}
+
+void TransactionDB::ReserveName(const std::string& name) {
+    std::lock_guard lock(names_mutex_);
+    if (!names_.insert(name).second) {
+        throw std::invalid_argument("a transaction named '" + name + "' already exists");
+    }
+}
+
+void TransactionDB::ReleaseName(const std::string& name) {
+    std::lock_guard lock(names_mutex_);
+    names_.erase(name);
+}
+
+void TransactionDB::AddDormant(const std::string& name, Dormant dormant) {
+    std::lock_guard lock(names_mutex_);
+    dormant_.emplace_back(name, std::move(dormant));
+}
+
+std::vector<std::string> TransactionDB::GetPreparedTransactionNames() const {
+    std::lock_guard lock(names_mutex_);
+    std::vector<std::string> out;
+    for (const auto& [name, d] : dormant_) out.push_back(name);
+    return out;
+}
+
+std::unique_ptr<PessimisticTransaction> TransactionDB::ResumePreparedTransaction(const std::string& name) {
+    Dormant d;
+    {
+        std::lock_guard lock(names_mutex_);
+        auto it = std::find_if(dormant_.begin(), dormant_.end(), [&](const auto& e) { return e.first == name; });
+        if (it == dormant_.end()) throw std::invalid_argument("no prepared transaction named '" + name + "' to resume");
+        d = std::move(it->second);
+        dormant_.erase(it);
+    }
+    return std::unique_ptr<PessimisticTransaction>(new PessimisticTransaction(*this, name, std::move(d)));
 }
 
 TransactionDB::TransactionDB(std::unique_ptr<DB> db, const TransactionDBOptions& options)
@@ -192,8 +241,64 @@ PessimisticTransaction::PessimisticTransaction(TransactionDB& db, const WriteOpt
     if (options_.set_snapshot) SetSnapshot();
 }
 
+PessimisticTransaction::PessimisticTransaction(TransactionDB& db, const std::string& name,
+                                               TransactionDB::Dormant dormant)
+    : tdb_(db),
+      db_(*db.db_),
+      write_options_(WriteOptions{}),
+      options_(TransactionOptions{}),
+      lock_timeout_(db.options_.default_lock_timeout),
+      id_(dormant.id),
+      locked_(std::move(dormant.locked)),
+      name_(name),
+      prepared_(true) {
+    // Rebuild the writes (column family ids back to handles).
+    std::shared_lock lock(db_.mutex_);
+    dormant.batch.ForEach([&](uint32_t cf, ValueType type, std::string_view key, std::string_view value) {
+        ColumnFamilyHandle* handle = &db_.cfs_.at(cf)->handle;
+        switch (type) {
+            case ValueType::kTypeValue: batch_.Put(handle, key, value); break;
+            case ValueType::kTypeDeletion: batch_.Delete(handle, key); break;
+            case ValueType::kTypeMerge: batch_.Merge(handle, key, value); break;
+            default: throw std::logic_error("unexpected value type in a prepared transaction");
+        }
+        ops_.push_back(Op{handle, type, std::string(key), std::string(value)});
+    });
+}
+
 PessimisticTransaction::~PessimisticTransaction() {
+    if (prepared_) {
+        // Still prepared in the WAL: it keeps its locks under its id and
+        // waits for ResumePreparedTransaction, as after a crash.
+        try {
+            tdb_.AddDormant(name_, TransactionDB::Dormant{id_, batch_.GetWriteBatch(), std::move(locked_)});
+            return;
+        } catch (...) {
+            // Out of memory: nothing better than letting the locks go.
+        }
+    }
     ReleaseLocks();
+    if (!name_.empty()) tdb_.ReleaseName(name_);
+}
+
+void PessimisticTransaction::ThrowIfPrepared(const char* what) const {
+    if (prepared_) throw std::logic_error(std::string(what) + " on a prepared transaction");
+}
+
+void PessimisticTransaction::SetName(const std::string& name) {
+    ThrowIfPrepared("SetName");
+    if (name.empty()) throw std::invalid_argument("transaction name must not be empty");
+    if (name == name_) return;
+    tdb_.ReserveName(name);
+    if (!name_.empty()) tdb_.ReleaseName(name_);
+    name_ = name;
+}
+
+void PessimisticTransaction::Prepare() {
+    ThrowIfPrepared("Prepare");
+    if (name_.empty()) throw std::logic_error("Prepare needs a name (SetName)");
+    db_.WriteTwoPhase(write_options_, DB::TwoPhaseOp::kPrepare, name_, batch_.GetWriteBatch());
+    prepared_ = true;
 }
 
 void PessimisticTransaction::LockKey(ColumnFamilyHandle* column_family, std::string_view key) {
@@ -238,17 +343,20 @@ void PessimisticTransaction::Buffer(ColumnFamilyHandle* column_family, ValueType
 }
 
 void PessimisticTransaction::Put(ColumnFamilyHandle* column_family, std::string_view key, std::string_view value) {
+    ThrowIfPrepared("Put");
     LockKey(column_family, key);
     Buffer(column_family, ValueType::kTypeValue, key, value);
 }
 
 void PessimisticTransaction::Delete(ColumnFamilyHandle* column_family, std::string_view key) {
+    ThrowIfPrepared("Delete");
     LockKey(column_family, key);
     Buffer(column_family, ValueType::kTypeDeletion, key, {});
 }
 
 void PessimisticTransaction::Merge(ColumnFamilyHandle* column_family, std::string_view key,
                                    std::string_view operand) {
+    ThrowIfPrepared("Merge");
     if (!db_.MergeOperatorOf(column_family)) {
         throw std::logic_error("PessimisticTransaction::Merge needs a merge operator");
     }
@@ -289,10 +397,12 @@ void PessimisticTransaction::SetSnapshot() {
 }
 
 void PessimisticTransaction::SetSavePoint() {
+    ThrowIfPrepared("SetSavePoint");
     savepoints_.push_back(ops_.size());
 }
 
 void PessimisticTransaction::RollbackToSavePoint() {
+    ThrowIfPrepared("RollbackToSavePoint");
     if (savepoints_.empty()) throw std::logic_error("RollbackToSavePoint without a savepoint");
     const size_t keep = savepoints_.back();
     savepoints_.pop_back();
@@ -310,6 +420,9 @@ void PessimisticTransaction::ReleaseLocks() {
 
 void PessimisticTransaction::Reset() {
     ReleaseLocks();
+    if (!name_.empty()) tdb_.ReleaseName(name_);
+    name_.clear();
+    prepared_ = false;
     batch_.Clear();
     ops_.clear();
     savepoints_.clear();
@@ -318,6 +431,12 @@ void PessimisticTransaction::Reset() {
 }
 
 void PessimisticTransaction::Commit() {
+    if (prepared_) {
+        // A failure leaves it prepared, locks and all (rethrown as is).
+        db_.WriteTwoPhase(write_options_, DB::TwoPhaseOp::kCommit, name_, batch_.GetWriteBatch());
+        Reset();
+        return;
+    }
     // Locks are released only after the write: until then nobody else can
     // change what this transaction read and wrote.
     try {
@@ -330,5 +449,6 @@ void PessimisticTransaction::Commit() {
 }
 
 void PessimisticTransaction::Rollback() {
+    if (prepared_) db_.WriteTwoPhase(write_options_, DB::TwoPhaseOp::kRollback, name_, {});
     Reset();
 }

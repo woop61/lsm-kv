@@ -68,6 +68,7 @@ struct Config {
     bool sync = false;
     int column_families = 3;
     bool universal = true;
+    int64_t index_partition_size = -1;  // -1: by seed (odd = partitioned)
 };
 
 std::string Key(int k) {
@@ -133,6 +134,10 @@ Options MakeOptions(const Config& c, sstable::CompressionType codec) {
     o.table_options.compression = codec;
     o.merge_operator = std::make_shared<StringAppendOperator>(",");
     o.table_options.block_size = 1024;
+    // Odd seeds write partitioned indexes and filters (format v3), even
+    // seeds plain ones, unless --index_partition_size says.
+    o.table_options.index_partition_size =
+            c.index_partition_size >= 0 ? static_cast<size_t>(c.index_partition_size) : (c.seed % 2 == 1 ? 256 : 0);
     o.table_options.sync = c.sync;
     o.compaction.target_file_size = 4 * c.write_buffer_size;
     o.compaction.max_bytes_for_level_base = 4 * c.write_buffer_size;
@@ -260,7 +265,13 @@ void Worker(DB& db, const Config& c, int t, const std::vector<ColumnFamilyHandle
                 const int base = own_block() * kBlock;
                 const int a = static_cast<int>(rng() % kBlock);
                 const int b = a + 1 + static_cast<int>(rng() % static_cast<uint64_t>(kBlock - a));
-                db.DeleteRange(wo, cf, Key(base + a), Key(base + b));
+                if (rng() % 4 == 0) {
+                    // Same effect for readers without snapshots, which is
+                    // all the checks below use for these keys.
+                    db.DeleteFilesInRange(cf, Key(base + a), Key(base + b));
+                } else {
+                    db.DeleteRange(wo, cf, Key(base + a), Key(base + b));
+                }
                 for (int k = base + a; k < base + b && k < c.keys; ++k) model[static_cast<size_t>(k)].reset();
                 ++counters.range_deletes;
             } else if (dice < 66) {
@@ -657,6 +668,7 @@ int main(int argc, char** argv) {
         c.sync = flags.Bool("sync", false);
         c.column_families = static_cast<int>(flags.Int("column_families", 3));
         c.universal = flags.Bool("universal", true);
+        c.index_partition_size = flags.Int("index_partition_size", -1);
         const auto start = static_cast<uint64_t>(flags.Int("start", 0));
         const auto crash_keys = static_cast<uint64_t>(flags.Int("crash_keys", 2000));
         flags.CheckAllUsed();

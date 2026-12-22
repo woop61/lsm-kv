@@ -116,6 +116,33 @@ public:
         WriteAll(buffer.data(), buffer.size());
     }
 
+    // Appends a two-phase commit record (wal_format.hpp): `type` is one of
+    // kPrepareRecordType, kCommitRecordType, kRollbackRecordType. `batch`
+    // may be empty.
+    void AddNamedBatch(uint8_t type, SequenceNumber first_sequence, std::string_view name, const WriteBatch& batch) {
+        if (fd_ < 0) {
+            throw std::logic_error("WalWriter::AddNamedBatch on a closed WAL");
+        }
+        const size_t payload_size = wal::kNamedHeaderSize + name.size() + batch.Rep().size();
+        if (payload_size > wal::kMaxPayloadSize || batch.Count() > UINT32_MAX) {
+            throw std::length_error("WAL named batch record exceeds maximum payload size");
+        }
+        std::string buffer;
+        buffer.reserve(wal::kHeaderSize + payload_size);
+        buffer.resize(wal::kChecksumSize);
+        coding::PutFixed32(buffer, static_cast<uint32_t>(payload_size));
+        buffer.push_back(static_cast<char>(type));
+        coding::PutFixed64(buffer, first_sequence);
+        coding::PutFixed32(buffer, static_cast<uint32_t>(name.size()));
+        buffer.append(name);
+        coding::PutFixed32(buffer, static_cast<uint32_t>(batch.Count()));
+        buffer.append(batch.Rep());
+        const uint32_t checksum = crc32::Checksum(buffer.data() + wal::kChecksumSize,
+                                                  wal::kLengthSize + payload_size);
+        coding::EncodeFixed32(buffer.data(), checksum);
+        WriteAll(buffer.data(), buffer.size());
+    }
+
     void Sync() {
         if (fd_ >= 0) {
             if (io::Fdatasync(fd_, path_) < 0) {

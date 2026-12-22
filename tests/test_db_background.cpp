@@ -198,11 +198,12 @@ TEST_F(DBBackgroundTest, LevelZeroSlowdownAndStop) {
         ++i;
     }
     EXPECT_EQ(db_->GetWriteStallStats().slowdowns, 0u);
-    // Let flushes through: the background thread flushes all of them (L0
-    // grows to 7), then blocks in the first compaction.
+    // Let flushes through: the background threads flush all of them (L0
+    // grows to 7) while the first compaction, which can start as soon as
+    // L0 reaches the trigger, blocks.
     flush_gate_.Open();
     ASSERT_TRUE(compaction_gate_.WaitForWaiter());
-    ASSERT_GE(db_->NumFilesAtLevel(0), 5u);
+    ASSERT_TRUE(Eventually([&] { return db_->NumFilesAtLevel(0) >= 5u; }));
 
     std::atomic<int> progress{0};
     std::atomic<bool> finished{false};

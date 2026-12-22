@@ -326,6 +326,7 @@ struct CompactionStats {
     uint64_t trivial_moves = 0;     // tables moved to the next level as-is
     uint64_t fifo_deletions = 0;    // FIFO compactions (tables deleted, nothing written)
     uint64_t tables_deleted = 0;    // tables those deleted
+    uint64_t tables_deleted_in_range = 0;  // tables DeleteFilesInRange() dropped
     uint64_t failed = 0;            // automatic compactions that threw (retried later)
     uint64_t bytes_read = 0;
     uint64_t bytes_written = 0;
@@ -352,6 +353,13 @@ struct CheckpointInfo {
 struct IngestExternalFileOptions {
     // Remove the input files once they are safely in the database.
     bool delete_input_files = false;
+};
+
+// DB::DeleteFilesInRange().
+struct DeleteFilesInfo {
+    std::vector<uint64_t> table_numbers;  // the tables dropped
+    uint64_t entries = 0;
+    uint64_t bytes = 0;
 };
 
 struct IngestInfo {
@@ -606,6 +614,28 @@ public:
     // for one WAL record (256 MiB).
     void Write(const WriteOptions& options, const WriteBatch& batch);
 
+    // Two-phase commit, the WAL side of TransactionDB's Prepare (see
+    // engine/transaction_db.hpp); applications use TransactionDB.
+    //   kPrepare: logs `batch` under `name` (unique among prepared
+    //     transactions) without applying it.
+    //   kCommit: applies `batch` (what was prepared) and ends `name`'s
+    //     prepared state, in one WAL record.
+    //   kRollback: ends `name`'s prepared state; `batch` is ignored.
+    // The WAL is required (no disable_wal). Prepared transactions survive a
+    // crash: TakeRecoveredTransactions() hands them over after Open.
+    enum class TwoPhaseOp : uint8_t { kPrepare, kCommit, kRollback };
+    void WriteTwoPhase(const WriteOptions& options, TwoPhaseOp op, std::string_view name, const WriteBatch& batch);
+    struct RecoveredTransaction {
+        std::string name;
+        WriteBatch batch;
+    };
+    // The transactions that were prepared, and neither committed nor rolled
+    // back, when the database was last closed or crashed, oldest first.
+    // Once: later calls return nothing. They stay prepared (their WAL
+    // records are kept) until committed or rolled back with WriteTwoPhase.
+    [[nodiscard]] std::vector<RecoveredTransaction> TakeRecoveredTransactions();
+    [[nodiscard]] size_t NumPreparedTransactions() const;
+
     // Returns the value, or std::nullopt if the key does not exist or was deleted.
     [[nodiscard]] std::optional<std::string> Get(const ReadOptions& options, std::string_view key) const;
 
@@ -735,8 +765,32 @@ public:
     // family into the last level (the whole column family, whatever the
     // range).
     void CompactRange(std::optional<std::string_view> begin, std::optional<std::string_view> end);
+
     void CompactRange(ColumnFamilyHandle* column_family, std::optional<std::string_view> begin,
                       std::optional<std::string_view> end);
+
+    // Deletes the user keys in [begin, end) and gives back their space at
+    // once: drops the tables of levels 1 and up whose keys all lie in the
+    // range, without reading or rewriting them, in one manifest edit.
+    // Tables that only overlap the range, level 0 tables, and the memtables
+    // keep their data until compactions reach it.
+    //
+    // With `delete_range` (the default) it first writes DeleteRange(begin,
+    // end), synced, so the whole range reads as deleted from then on, also
+    // after a crash; tables newer than that tombstone are kept, so it can't
+    // drop the tombstone itself.
+    // Without it, it only drops tables: keys in the range that also live in
+    // tables it keeps (a level 0 table, a table that sticks out of the
+    // range, an older version deeper down) can come back with an older
+    // value, and keys in the dropped tables that a range tombstone there
+    // hid come back. Neither mode keeps what a snapshot taken before the
+    // call reads in the range: the dropped tables are gone for every
+    // reader that starts afterwards (iterators already open still see
+    // them). Universal and FIFO compaction keep most tables in level 0,
+    // which this never drops.
+    DeleteFilesInfo DeleteFilesInRange(std::string_view begin, std::string_view end, bool delete_range = true);
+    DeleteFilesInfo DeleteFilesInRange(ColumnFamilyHandle* column_family, std::string_view begin,
+                                       std::string_view end, bool delete_range = true);
 
     // Merges every table of `level` (0 .. kNumLevels - 2) with the
     // overlapping tables of `level + 1`, as one compaction, regardless of
@@ -799,6 +853,7 @@ public:
     //   "kv.sstables"                    every live table: level, number, size, key range
     //   "kv.num-files-at-level<N>"       number of tables in level N
     //   "kv.approximate-memory-usage"    bytes in memtables + block cache
+    //   "kv.estimate-table-readers-mem"  index + filter bytes pinned by open tables
     //   "kv.last-sequence"               sequence number of the latest write
     //   "kv.total-sst-size"              bytes of the column family's live tables
     //   "kv.num-blob-files"              blob files the column family's tables use
@@ -862,6 +917,10 @@ private:
     struct PendingWrite {
         PendingWrite(const WriteBatch* b, bool s, bool no_wal, const std::function<void()>* v)
             : batch(b), sync(s && !no_wal), disable_wal(no_wal), validate(v) {}
+        struct TwoPhase {
+            TwoPhaseOp op;
+            std::string_view name;
+        };
         const WriteBatch* batch;
         bool sync;
         bool disable_wal;
@@ -869,6 +928,8 @@ private:
         // is logged; throwing fails this write only. A write with one never
         // rides in another writer's group (see CommitGroupLocked).
         const std::function<void()>* validate;
+        // Set for WriteTwoPhase: always its own group.
+        const TwoPhase* two_phase = nullptr;
         bool done = false;
         std::exception_ptr error;
         std::condition_variable cv;
@@ -883,7 +944,12 @@ private:
     [[nodiscard]] LoadedState LoadState(const std::map<uint64_t, FileRef>& open_tables) const;
     void InstallState(LoadedState& state);
     void ThrowIfNotWritable() const;
-    void WriteImpl(const WriteOptions& options, const WriteBatch& batch, const std::function<void()>* validate);
+    void WriteImpl(const WriteOptions& options, const WriteBatch& batch, const std::function<void()>* validate,
+                   const PendingWrite::TwoPhase* two_phase = nullptr);
+    // Logs the prepared transactions into a new WAL (each WAL starts with
+    // them, so the live WALs always hold every prepare). writer_mutex_.
+    void LogPreparedLocked(WalWriter& wal);
+    std::vector<PendingWrite*> CommitTwoPhaseLocked(PendingWrite* self);
     // Sequence number of the newest write that affects `key` (a point
     // version or a covering range tombstone), 0 if none. Exact as long as a
     // snapshot older than that write is live (compaction keeps it then).
@@ -1002,7 +1068,7 @@ private:
     std::mutex manual_mutex_;
     // writer_mutex_ serializes writers: WAL appends, memtable inserts,
     // memtable switches. Held by user threads only.
-    std::mutex writer_mutex_;
+    mutable std::mutex writer_mutex_;
     // flush_mutex_ serializes flushes (they must commit oldest memtable
     // first). Held for a whole flush pass, including its file I/O.
     std::mutex flush_mutex_;
@@ -1058,6 +1124,11 @@ private:
     // holding it.
     std::mutex queue_mutex_;
     std::deque<PendingWrite*> writers_;
+
+    // Prepared two-phase commit transactions by name, oldest first by
+    // insertion (writer_mutex_), and those recovered at Open not yet taken.
+    std::vector<std::pair<std::string, WriteBatch>> prepared_;
+    std::vector<RecoveredTransaction> recovered_transactions_;
 
     // Work state (work_mutex_).
     std::optional<manifest::Writer> manifest_;

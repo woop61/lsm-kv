@@ -18,7 +18,15 @@
 
 #include <fcntl.h>
 
+// What a WAL record is: an update to replay, or a two-phase commit marker
+// (wal_format.hpp). Markers carry the transaction's name; a prepare marker
+// also carries its writes (`value` = WriteBatch entries, `count` of them).
+enum class WalRecordKind : uint8_t { kData, kPrepare, kCommit, kRollback };
+
 struct WalRecord {
+    WalRecordKind kind{WalRecordKind::kData};
+    std::string name;    // markers only
+    uint32_t count{0};   // prepare markers only
     uint32_t column_family{0};  // see engine/column_family.hpp
     ValueType type{ValueType::kTypeValue};
     SequenceNumber sequence{0};
@@ -116,7 +124,16 @@ public:
         }
 
         const char* payload = scratch_.data() + wal::kLengthSize;
-        if (static_cast<uint8_t>(payload[0]) == wal::kBatchRecordType) {
+        const auto record_type = static_cast<uint8_t>(payload[0]);
+        if (record_type == wal::kPrepareRecordType || record_type == wal::kCommitRecordType ||
+            record_type == wal::kRollbackRecordType) {
+            if (!DecodeNamed(payload, payload_len, pending_)) {
+                pending_.clear();
+                return Finish(WalReadStatus::kCorruption, "malformed two-phase commit record");
+            }
+            record = std::move(pending_.front());
+            pending_.pop_front();
+        } else if (record_type == wal::kBatchRecordType) {
             if (!DecodeBatch(payload, payload_len, pending_)) {
                 pending_.clear();
                 return Finish(WalReadStatus::kCorruption, "malformed batch record");
@@ -190,6 +207,9 @@ private:
             return false;  // must consume the payload exactly
         }
 
+        record.kind = WalRecordKind::kData;
+        record.name.clear();
+        record.count = 0;
         record.column_family = 0;  // plain records are always the default column family
         record.type = static_cast<ValueType>(raw_type);
         record.sequence = seq;
@@ -210,6 +230,55 @@ private:
         p += 4;
         // Each entry takes at least 9 bytes: rejects absurd counts before
         // allocating anything.
+        if (count == 0) return false;
+        return DecodeEntries(p, end, first, count, out);
+    }
+
+    // A named (two-phase commit) record: a prepare marker holding its
+    // entries, or a commit's entries followed by its marker, or a rollback
+    // marker.
+    static bool DecodeNamed(const char* data, size_t size, std::deque<WalRecord>& out) {
+        if (size < wal::kNamedHeaderSize) return false;
+        const char* const end = data + size;
+        const auto type = static_cast<uint8_t>(data[0]);
+        const char* p = data + 1;
+        const SequenceNumber first = coding::DecodeFixed64(p);
+        p += 8;
+        const uint32_t name_len = coding::DecodeFixed32(p);
+        p += 4;
+        if (static_cast<size_t>(end - p) < static_cast<size_t>(name_len) + 4) return false;
+        std::string name(p, name_len);
+        p += name_len;
+        const uint32_t count = coding::DecodeFixed32(p);
+        p += 4;
+        std::deque<WalRecord> records;
+        if (count > 0) {
+            // Prepared writes have no sequence yet: decode them at 1 to check them.
+            if (!DecodeEntries(p, end, type == wal::kCommitRecordType ? first : 1, count, records)) return false;
+        } else if (p != end) {
+            return false;
+        }
+        WalRecord marker;
+        marker.name = std::move(name);
+        if (type == wal::kPrepareRecordType) {
+            if (first != 0) return false;
+            marker.kind = WalRecordKind::kPrepare;
+            marker.count = count;
+            marker.value.assign(p, static_cast<size_t>(end - p));
+            records.clear();
+        } else if (type == wal::kCommitRecordType) {
+            marker.kind = WalRecordKind::kCommit;
+        } else {
+            if (first != 0 || count != 0) return false;
+            marker.kind = WalRecordKind::kRollback;
+        }
+        records.push_back(std::move(marker));
+        out = std::move(records);
+        return true;
+    }
+
+    static bool DecodeEntries(const char* p, const char* end, SequenceNumber first, uint32_t count,
+                              std::deque<WalRecord>& out) {
         if (count == 0 || count > static_cast<size_t>(end - p) / 9) return false;
         if (first > kMaxSequenceNumber || count - 1 > kMaxSequenceNumber - first) return false;
 

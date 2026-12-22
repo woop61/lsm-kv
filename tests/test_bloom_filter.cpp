@@ -79,3 +79,22 @@ TEST(BloomFilterTest, HashIsDeterministic) {
     EXPECT_NE(bloom::Hash("abc"), bloom::Hash("abd"));
     EXPECT_NE(bloom::Hash(""), bloom::Hash(std::string_view("\0", 1)));
 }
+
+// A filter over a key or two used to be exactly 64 bits, and probe
+// positions hash % 64 kept only the hash's low bits, which short keys that
+// differ in their last byte share: a filter over "p000" matched "p001".
+TEST(BloomFilterTest, TinyFiltersTellApartKeysDifferingInTheirLastByte) {
+    for (size_t n : {1, 2, 3, 6, 12, 25}) {
+        std::vector<std::string> keys;
+        for (size_t i = 0; i < n; ++i) keys.push_back("p" + std::to_string(100 + 2 * i));
+        std::string filter;
+        bloom::BloomFilterPolicy(10).CreateFilter(keys, filter);
+        const size_t bytes = filter.size() - 1;
+        EXPECT_NE(bytes & (bytes - 1), 0U) << "power-of-two size for n=" << n;
+        int hits = 0;
+        for (int i = 0; i < 100; ++i) {
+            hits += bloom::BloomFilterPolicy::KeyMayMatch("p" + std::to_string(101 + 2 * i), filter) ? 1 : 0;
+        }
+        EXPECT_LT(hits, 15) << "n=" << n;
+    }
+}

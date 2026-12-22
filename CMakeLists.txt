@@ -125,6 +125,8 @@ if(KVSTORE_BUILD_TESTS)
             tests/test_coding.cpp
             tests/test_bloom_filter.cpp
             tests/test_ribbon_filter.cpp
+            tests/test_partitioned_index.cpp
+            tests/test_delete_files_in_range.cpp
             tests/test_internal_key_format.cpp
             tests/test_block.cpp
             tests/test_sstable.cpp
@@ -162,6 +164,7 @@ if(KVSTORE_BUILD_TESTS)
             tests/test_blob.cpp
             tests/test_read_only_secondary.cpp
             tests/test_transaction_db.cpp
+            tests/test_two_phase_commit.cpp
             tests/test_subcompactions.cpp
     )
     target_link_libraries(unit_tests PRIVATE kvstore_core GTest::gtest_main)

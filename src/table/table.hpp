@@ -50,7 +50,9 @@ public:
             table->cache_id_ = cache_id != 0 ? cache_id : table->options_.block_cache->NewId();
         }
         // The index and meta blocks are always checksum-verified, regardless of options.
+        // With a partitioned index this is the top-level index only.
         table->index_block_ = std::make_unique<Block>(table->ReadBlock(footer.index_handle, true));
+        table->partitioned_index_ = footer.version == kFormatVersionPartitioned;
         if (footer.version == kFormatVersionLegacy) {
             if (footer.meta_handle.size > 0) {
                 table->filter_ = table->ReadBlock(footer.meta_handle, true);
@@ -68,8 +70,13 @@ public:
         if (auto props = block(kPropertiesBlockName)) {
             table->properties_ = DecodeMetaBlock(*props);
         }
-        if (auto filter = block(kFilterBlockName)) {
-            table->filter_ = std::move(*filter);
+        auto partitioned_filter = table->properties_.find(kPropPartitionedFilter);
+        table->partitioned_filter_ = table->partitioned_index_ && partitioned_filter != table->properties_.end() &&
+                                     partitioned_filter->second == "1";
+        std::optional<std::string> filter;
+        if (!table->partitioned_filter_) filter = block(kFilterBlockName);
+        if (filter || table->partitioned_filter_) {
+            if (filter) table->filter_ = std::move(*filter);
             auto whole = table->properties_.find(kPropWholeKeyFiltering);
             table->filter_whole_keys_ = whole == table->properties_.end() || whole->second != "0";
             auto prefix = table->properties_.find(kPropPrefixExtractor);
@@ -125,9 +132,10 @@ public:
 
     // Approximate offset in the file where `internal_key` is (or would be):
     // the start of the data block that holds it, or the end of the data if
-    // it is past the last key. Reads only the index block (in memory).
+    // it is past the last key. Reads only the index (one partition of it,
+    // through the block cache, when it is partitioned).
     [[nodiscard]] uint64_t ApproximateOffsetOf(std::string_view internal_key) const {
-        auto index = index_block_->NewIterator();
+        IndexIterator index(this, /*fill_cache=*/true);
         index.Seek(internal_key);
         if (index.Valid()) {
             std::string_view handle_input = index.value();
@@ -148,7 +156,16 @@ public:
     uint64_t VerifyChecksums() const {
         uint64_t entries = 0;
         std::string previous;
-        auto index = index_block_->NewIterator();
+        if (partitioned_index_) {
+            // Partitions and filter partitions, checksums verified.
+            auto top = index_block_->NewIterator();
+            for (top.SeekToFirst(); top.Valid(); top.Next()) {
+                std::string_view input = top.value();
+                (void)Block(ReadBlock(BlockHandle::DecodeFrom(input), true));
+                if (partitioned_filter_) (void)Block(ReadBlock(BlockHandle::DecodeFrom(input), true));
+            }
+        }
+        IndexIterator index(this, /*fill_cache=*/false);
         for (index.SeekToFirst(); index.Valid(); index.Next()) {
             std::string_view handle_input = index.value();
             const BlockHandle handle = BlockHandle::DecodeFrom(handle_input);
@@ -187,7 +204,25 @@ public:
     // Bloom filter probe only. False means the key is definitely absent.
     // Uses the whole-key filter if the table has one; otherwise the key's
     // prefix, if the table's filter was built by the current extractor.
+    // With partitioned filters this reads (through the block cache) the
+    // filter of the one partition that can hold the key's newest version.
     [[nodiscard]] bool KeyMayMatch(std::string_view user_key) const {
+        if (partitioned_filter_) {
+            // The first entry >= (user_key, newest) is in the partition the
+            // top-level index finds for it; if any version of user_key is
+            // in the table, that entry is one, and the key is in that
+            // partition's filter. Past every partition: nothing is there.
+            std::string_view probe = user_key;
+            if (!filter_whole_keys_) {
+                const PrefixExtractor* extractor = MatchingPrefixExtractor();
+                if (extractor == nullptr || !extractor->InDomain(user_key)) return true;
+                probe = extractor->Transform(user_key);
+            }
+            auto top = index_block_->NewIterator();
+            top.Seek(EncodeInternalKey(user_key, kMaxSequenceNumber, kValueTypeForSeek));
+            if (!top.Valid()) return false;
+            return PartitionMayMatch(top.value(), probe);
+        }
         if (filter_.empty()) return true;
         if (filter_whole_keys_) return filter::KeyMayMatch(user_key, filter_);
         const PrefixExtractor* extractor = MatchingPrefixExtractor();
@@ -198,10 +233,31 @@ public:
     // False means no key in this table has prefix `prefix` (a value of the
     // current Options::prefix_extractor). Always true for a table without a
     // filter or whose filter was built with another extractor.
+    // With partitioned filters this probes the partitions that can hold
+    // keys starting with `prefix` (they are consecutive) until one says yes.
     [[nodiscard]] bool PrefixMayMatch(std::string_view prefix) const {
-        if (filter_.empty() || MatchingPrefixExtractor() == nullptr) return true;
+        if (MatchingPrefixExtractor() == nullptr) return true;
+        if (partitioned_filter_) {
+            auto top = index_block_->NewIterator();
+            for (top.Seek(EncodeInternalKey(prefix, kMaxSequenceNumber, kValueTypeForSeek)); top.Valid();
+                 top.Next()) {
+                if (PartitionMayMatch(top.value(), prefix)) return true;
+                // Keys past this partition's last key can start with the
+                // prefix only if that last key does.
+                if (!ExtractUserKey(top.key()).starts_with(prefix)) return false;
+            }
+            return false;
+        }
+        if (filter_.empty()) return true;
         return filter::KeyMayMatch(prefix, filter_);
     }
+
+    // Index and filter bytes held in memory while the table is open (with a
+    // partitioned index, the top-level index only; partitions live in the
+    // block cache).
+    [[nodiscard]] size_t PinnedMetadataBytes() const noexcept { return index_block_->size() + filter_.size(); }
+    [[nodiscard]] bool HasPartitionedIndex() const noexcept { return partitioned_index_; }
+    [[nodiscard]] bool HasPartitionedFilter() const noexcept { return partitioned_filter_; }
 
     // The table's range tombstones, or null if it has none.
     [[nodiscard]] const RangeTombstonesRef& RangeTombstones() const noexcept { return range_tombstones_; }
@@ -213,13 +269,96 @@ public:
     [[nodiscard]] uint64_t CacheId() const noexcept { return cache_id_; }
     [[nodiscard]] const std::filesystem::path& path() const noexcept { return file_->path(); }
 
+    // Iterator over the index entries (last key of a data block -> its
+    // handle): the index block itself, or the partitions of a partitioned
+    // index one after another, each read when the iterator reaches it.
+    class IndexIterator {
+    public:
+        IndexIterator(const Table* table, bool fill_cache)
+            : table_(table), top_(table->index_block_->NewIterator()), fill_cache_(fill_cache) {}
+
+        [[nodiscard]] bool Valid() const noexcept {
+            return table_->partitioned_index_ ? part_iter_ && part_iter_->Valid() : top_.Valid();
+        }
+        [[nodiscard]] std::string_view key() const { return table_->partitioned_index_ ? part_iter_->key() : top_.key(); }
+        [[nodiscard]] std::string_view value() const {
+            return table_->partitioned_index_ ? part_iter_->value() : top_.value();
+        }
+
+        void SeekToFirst() {
+            top_.SeekToFirst();
+            if (!table_->partitioned_index_) return;
+            InitPartition();
+            if (part_iter_) part_iter_->SeekToFirst();
+            SkipEmptyForward();
+        }
+        void SeekToLast() {
+            top_.SeekToLast();
+            if (!table_->partitioned_index_) return;
+            InitPartition();
+            if (part_iter_) part_iter_->SeekToLast();
+            SkipEmptyBackward();
+        }
+        void Seek(std::string_view target) {
+            top_.Seek(target);
+            if (!table_->partitioned_index_) return;
+            InitPartition();
+            if (part_iter_) part_iter_->Seek(target);
+            SkipEmptyForward();
+        }
+        void Next() {
+            if (!table_->partitioned_index_) return top_.Next();
+            part_iter_->Next();
+            SkipEmptyForward();
+        }
+        void Prev() {
+            if (!table_->partitioned_index_) return top_.Prev();
+            part_iter_->Prev();
+            SkipEmptyBackward();
+        }
+
+    private:
+        void InitPartition() {
+            part_iter_.reset();
+            partition_.reset();
+            if (!top_.Valid()) return;
+            std::string_view input = top_.value();
+            partition_ = table_->ReadMetaBlock(BlockHandle::DecodeFrom(input), fill_cache_);
+            part_iter_.emplace(partition_->NewIterator());
+        }
+        void SkipEmptyForward() {
+            while (part_iter_ && !part_iter_->Valid()) {
+                top_.Next();
+                InitPartition();
+                if (part_iter_) part_iter_->SeekToFirst();
+            }
+        }
+        void SkipEmptyBackward() {
+            while (part_iter_ && !part_iter_->Valid()) {
+                if (!top_.Valid()) {
+                    part_iter_.reset();
+                    return;
+                }
+                top_.Prev();
+                InitPartition();
+                if (part_iter_) part_iter_->SeekToLast();
+            }
+        }
+
+        const Table* table_;
+        Block::Iterator top_;
+        bool fill_cache_;
+        std::shared_ptr<const Block> partition_;
+        std::optional<Block::Iterator> part_iter_;
+    };
+
     // Two-level iterator over all entries (encoded internal keys) in order.
     class Iterator {
     public:
         // `limiter`, when set, is charged for every data block read from
         // disk (not for cache hits).
         explicit Iterator(const Table* table, bool fill_cache = true, RateLimiter* limiter = nullptr)
-            : table_(table), index_iter_(table->index_block_->NewIterator()), fill_cache_(fill_cache),
+            : table_(table), index_iter_(table, fill_cache), fill_cache_(fill_cache),
               limiter_(limiter) {}
 
         [[nodiscard]] bool Valid() const noexcept { return data_iter_ && data_iter_->Valid(); }
@@ -292,7 +431,7 @@ public:
         }
 
         const Table* table_;
-        Block::Iterator index_iter_;
+        IndexIterator index_iter_;
         bool fill_cache_;
         RateLimiter* limiter_;
         std::shared_ptr<const Block> data_block_;
@@ -342,6 +481,34 @@ private:
     }
 
     // A data block from the cache, or read from disk (and cached if asked).
+    // An index or filter partition: like a data block, through the block
+    // cache, but always checksum-verified when read from disk.
+    std::shared_ptr<const Block> ReadMetaBlock(const BlockHandle& handle, bool fill_cache) const {
+        BlockCache* cache = options_.block_cache.get();
+        if (cache != nullptr) {
+            if (auto block = cache->Lookup(cache_id_, handle.offset)) {
+                return block;
+            }
+        }
+        auto block = std::make_shared<const Block>(ReadBlock(handle, /*verify=*/true));
+        if (cache != nullptr && fill_cache) {
+            cache->Insert(cache_id_, handle.offset, block, block->size());
+        }
+        return block;
+    }
+
+    // `top_value` is a top-level index value: index partition handle, then
+    // filter partition handle.
+    bool PartitionMayMatch(std::string_view top_value, std::string_view probe) const {
+        (void)BlockHandle::DecodeFrom(top_value);
+        const BlockHandle filter_handle = BlockHandle::DecodeFrom(top_value);
+        const auto block = ReadMetaBlock(filter_handle, /*fill_cache=*/true);
+        auto it = block->NewIterator();
+        it.SeekToFirst();
+        if (!it.Valid() || it.value().empty()) return true;
+        return filter::KeyMayMatch(probe, it.value());
+    }
+
     std::shared_ptr<const Block> ReadDataBlock(const BlockHandle& handle, bool fill_cache,
                                                RateLimiter* limiter = nullptr) const {
         BlockCache* cache = options_.block_cache.get();
@@ -362,6 +529,8 @@ private:
     Options options_;
     std::unique_ptr<Block> index_block_;
     std::string filter_;
+    bool partitioned_index_ = false;   // index_block_ is the top-level index (format v3)
+    bool partitioned_filter_ = false;  // filter_ is empty; one filter per partition
     bool filter_whole_keys_ = true;        // v1 filters always hold whole keys
     bool prefix_filter_matches_ = false;   // filter holds the current extractor's prefixes
     MetaMap properties_;

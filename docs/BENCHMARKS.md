@@ -395,3 +395,58 @@ and random keys make every range cover everything: 453 filter probes (and
 about 4 false-positive block reads) per lookup. Merging small tables keeps
 that to 14, for 5.7x faster reads of present keys and 28x of absent ones,
 at write amplification 1.46.
+
+## Partitioned index and filters
+
+3,000,000 random writes of 100-byte values (134 MB of tables), then
+300,000 random reads of existing keys (`readrandom`) and of absent keys
+(`readmissing`), each at two block cache sizes. `--index_partition_size=4096`
+against the default single index block:
+
+| index | pinned by open tables | `readrandom`, 8 MiB cache | `readrandom`, 64 MiB cache | `readmissing`, 8 MiB | `readmissing`, 64 MiB |
+|---|---:|---:|---:|---:|---:|
+| one block | 4,320 KB | 123,400 ops/s | 127,900 ops/s | 1,294,400 ops/s | 1,299,700 ops/s |
+| partitioned | 22 KB | 91,900 ops/s | 113,600 ops/s | 506,400 ops/s | 427,300 ops/s |
+
+("Pinned" is `kv.estimate-table-readers-mem`: index and filter bytes held
+for as long as the tables are open.)
+
+- **200x less memory per open table.** The whole index and filter, about
+  3% of the data here, against a top-level index of one entry per 4 KB of
+  index. At 1 TB of tables that is the difference between ~32 GB that must
+  stay in memory and ~160 MB.
+- **Point reads pay a block cache lookup per table probed.** A read of a
+  present key goes 8-28% slower (less with a larger cache, since
+  partitions then stay cached). A read of an absent key, which probes
+  every level's filter, goes about 2.5-3x slower: each probe is now a
+  top-level index seek plus a cache lookup instead of a probe of a filter
+  already in memory. So partition when the metadata doesn't fit in memory
+  next to the cache you want; keep one index block when it does.
+
+## Two-phase commit
+
+`TransactionDB` transactions that write two keys, with and without
+`SetName` + `Prepare` before `Commit` (a throwaway program, not db_bench):
+
+| `sync` | plain commit | prepare + commit |
+|---|---:|---:|
+| false | 3.0 µs | 4.3 µs |
+| true | 77.8 µs | 101.2 µs |
+
+A prepare appends one more WAL record (with the batch) and a commit of a
+prepared transaction appends a commit record; with `sync` both are synced.
+On this VM's disk the second sync costs less than the first, so the
+overhead is 1.3x rather than 2x.
+
+## DeleteFilesInRange
+
+The 134 MB database above; delete the lower half of the key space
+(1,500,000 keys), then `CompactRange` over it:
+
+| call | right after the call | after `CompactRange` | total time |
+|---|---:|---:|---:|
+| `DeleteRange` | 134 MB (0 ms) | 66 MB | 0.90 s |
+| `DeleteFilesInRange` | 69 MB (4 ms) | 66 MB | 0.36 s |
+
+33 tables (65 MB) are dropped in one manifest edit; the compaction
+afterwards only has the tables at the range's edges left to rewrite.
