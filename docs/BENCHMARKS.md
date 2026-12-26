@@ -541,3 +541,44 @@ automatic readahead and 1.58-1.93 s with `--compaction_readahead_size=1048576`.
   cloud volumes), which is why compaction readahead defaults to automatic
   rather than a fixed size: a fixed buffer per input table costs memory for
   no gain on local disks.
+
+## Compression per level and zstd dictionaries
+
+`fillrandom` then `readrandom` of 1,000,000 keys with 150-byte JSON-like
+records (`--value_kind=json`: the same field names and formats in every
+record, varying values), dynamic level sizing on, 4 KiB blocks. Size is the
+whole database directory afterwards.
+
+| codecs | fillrandom ops/s | readrandom ops/s | size |
+|---|---:|---:|---:|
+| Snappy | 231,600 | 129,600 | 48.4 MB |
+| zstd | 177,800 | 118,600 | 33.6 MB |
+| Snappy, zstd in the last level | 202,900 | 119,200 | 34.2 MB |
+| zstd + 16 KiB dictionary | 184,700 | 119,600 | 27.7 MB |
+| Snappy, zstd + 16 KiB dictionary in the last level | 172,600 | 120,900 | 28.5 MB |
+
+- **The last level is where compression pays.** With dynamic level sizing
+  about 90% of the data sits there, so zstd at the bottom gets almost all
+  of zstd's saving, while flushes and the upper levels, which rewrite data
+  most often, stay on the cheaper codec: 14% faster writes than zstd
+  everywhere for 2% more space.
+- **Dictionaries suit small, similar values.** A 4 KiB block holds ~25 of
+  these records, too few for zstd to learn their shared structure; a
+  dictionary trained on the table's first 160 KiB carries it into every
+  block, cutting another 18%. On random values the gain was 4% (55.3 MB
+  against 57.5 MB) while writes slowed by 25%, so leave it off for data
+  that doesn't repeat. Training on more than 10x the dictionary size
+  compressed no better and slowed writes (1.6 MB of samples: 84,000
+  writes/s instead of 139,000). Each open table also pins its dictionary
+  (here 1.9 MB of table-reader memory instead of 1.7 MB).
+- **zstd used to be slower than it had to be.** Before this change every
+  block created and freed a zstd context. Keeping one per table builder
+  and one per reading thread took zstd `readrandom` from 54,700 to 111,800
+  ops/s and `fillrandom` from 101,800 to 139,700 (same workload, static
+  levels).
+
+Whole-file checksums (`--file_checksums`) made no measurable difference to
+`fillrandom` (209,900-227,000 ops/s against 212,100-212,900 without, two
+runs each), since the CRC32C is computed over bytes already in memory.
+`kv_tool verify` of the resulting 70 MB took 0.30 s instead of 0.27 s, from
+the page cache: one extra pass over each file.

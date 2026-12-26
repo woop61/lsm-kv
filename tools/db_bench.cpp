@@ -13,7 +13,7 @@
 //            [--blob_gc_force_threshold=1.0] [--filter_type=bloom|ribbon] [--bloom_bits=10]
 //            [--index_partition_size=0] [--cache_high_priority_ratio=0.5] [--wal_compression=none|snappy|zstd]
 //            [--fifo_allow_compaction=false] [--dynamic_level_bytes=false] [--periodic_compaction_seconds=0]
-//            [--zstd_dict_bytes=0] [--zstd_max_train_bytes=0] [--bottommost_compression=none|snappy|zstd] [--value_kind=random|json]
+//            [--zstd_dict_bytes=0] [--zstd_max_train_bytes=0] [--bottommost_compression=none|snappy|zstd] [--value_kind=random|json] [--file_checksums=false]
 //            [--readahead_size=0] [--compaction_readahead_size=0] [--max_auto_readahead_size=262144]
 //
 // The write triggers default to 8 / 12, and for universal style to the
@@ -109,6 +109,7 @@ struct Config {
     double cache_high_priority_ratio = 0.5;
     bool dynamic_level_bytes = false;
     size_t zstd_dict_bytes = 0;
+    bool file_checksums = false;
     size_t zstd_max_train_bytes = 0;
     bool json_values = false;
     std::optional<sstable::CompressionType> bottommost_compression;
@@ -137,15 +138,16 @@ public:
         static constexpr const char* kPlans[] = {"free", "pro", "team", "enterprise"};
         while (data_.size() < std::max<size_t>(1 << 20, value_size * 4)) {
             if (json) {
-                const unsigned id = rng() % 10000000;
+                auto next = [&rng](unsigned n) { return static_cast<unsigned>(rng() % n); };
+                const unsigned id = next(10000000);
                 char record[320];
                 std::snprintf(record, sizeof(record),
                               "{\"user_id\":%u,\"name\":\"user_%u\",\"email\":\"user%u@example.com\","
                               "\"country\":\"%s\",\"plan\":\"%s\",\"created_at\":\"2026-%02u-%02uT%02u:%02u:%02uZ\","
                               "\"score\":%u.%03u,\"active\":%s}",
-                              id, id, id, kCountries[rng() % 8], kPlans[rng() % 4], 1 + rng() % 12, 1 + rng() % 28,
-                              rng() % 24, rng() % 60, rng() % 60, rng() % 100, rng() % 1000,
-                              rng() % 2 ? "true" : "false");
+                              id, id, id, kCountries[next(8)], kPlans[next(4)], 1 + next(12), 1 + next(28),
+                              next(24), next(60), next(60), next(100), next(1000),
+                              next(2) ? "true" : "false");
                 data_ += record;
                 continue;
             }
@@ -252,6 +254,7 @@ private:
         o.compaction.level_compaction_dynamic_level_bytes = c_.dynamic_level_bytes;
         o.compaction.bottommost_compression = c_.bottommost_compression;
         o.table_options.zstd_dict_bytes = c_.zstd_dict_bytes;
+        o.file_checksums = c_.file_checksums;
         o.table_options.zstd_max_train_bytes = c_.zstd_max_train_bytes;
         o.compaction_readahead_size = c_.compaction_readahead_size;
         o.table_options.max_auto_readahead_size = c_.max_auto_readahead_size;
@@ -654,7 +657,7 @@ int main(int argc, char** argv) {
                     "         [--blob_gc_force_threshold=1.0] [--filter_type=bloom|ribbon] [--bloom_bits=10]\n"
                     "         [--index_partition_size=0] [--cache_high_priority_ratio=0.5] [--wal_compression=none|snappy|zstd]\n"
                     "         [--fifo_allow_compaction=false] [--dynamic_level_bytes=false] [--periodic_compaction_seconds=0]\n"
-                    "         [--zstd_dict_bytes=0] [--zstd_max_train_bytes=0] [--bottommost_compression=none|snappy|zstd] [--value_kind=random|json]\n"
+                    "         [--zstd_dict_bytes=0] [--zstd_max_train_bytes=0] [--bottommost_compression=none|snappy|zstd] [--value_kind=random|json] [--file_checksums=false]\n"
                     "         [--readahead_size=0] [--compaction_readahead_size=0] [--max_auto_readahead_size=262144]\n"
                     "Other benchmark names: multireadrandom, readmissing, prefixscan, prefixmiss, mergerandom,\n"
                     "readwhilecompacting, compact, ingest, txnrandom (see the top of tools/db_bench.cpp).\n");
@@ -715,6 +718,7 @@ int main(int argc, char** argv) {
         c.fifo_allow_compaction = flags.Bool("fifo_allow_compaction", false);
         c.dynamic_level_bytes = flags.Bool("dynamic_level_bytes", false);
         c.zstd_dict_bytes = static_cast<size_t>(flags.Int("zstd_dict_bytes", 0));
+        c.file_checksums = flags.Bool("file_checksums", false);
         c.zstd_max_train_bytes = static_cast<size_t>(flags.Int("zstd_max_train_bytes", 0));
         if (const std::string kind = flags.Str("value_kind", "random"); kind == "json") {
             c.json_values = true;

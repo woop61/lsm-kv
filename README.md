@@ -48,7 +48,10 @@ An embedded key-value store for C++20, built as a log-structured merge tree
   into the deepest level they fit in.
 - **Bloom or ribbon filters, a block cache, and a cap on open files.**
   Ribbon filters reach the same false positive rate as Bloom filters in
-  about 25% less space. Optional Snappy or zstd block compression. Prefix
+  about 25% less space. Optional Snappy or zstd block compression, chosen
+  per level (fast codecs up top, zstd in the last level where most data
+  lives), with optional zstd dictionaries trained per table that shrink
+  small, similar values by another ~20%. Prefix
   filters let prefix seeks skip tables that don't have the prefix. Large
   tables can split their index and filter into partitions read on demand
   through the block cache, so open tables pin only a small top-level index;
@@ -72,7 +75,10 @@ An embedded key-value store for C++20, built as a log-structured merge tree
   options can change while the database is open.
 - **Linux, macOS and Windows.** POSIX I/O, plus a Win32 layer for Windows
   (MSVC). All three are tested in CI.
-- **Crash safety you can check.** Recovery handles a torn WAL tail. A failed
+- **Crash safety you can check.** Every block is checksummed, and the
+  manifest can also record a checksum of each whole table, which
+  verification and backups compare, so a table that is intact but not the
+  right one (swapped, restored from elsewhere) is caught too. Recovery handles a torn WAL tail. A failed
   disk write makes the DB read-only instead of corrupting it. All of this is
   covered by fault-injection, SIGKILL crash, stress and fuzz tests.
 
@@ -200,6 +206,8 @@ every option and method.
 | `wal_compression` | `kNone` | Compress WAL records: `kSnappy` costs little and cut the WAL by ~40% in the benchmarks; `kZstd` saves a bit more for more CPU per write. Older builds, and builds without the codec, can't read such a WAL. |
 | `max_open_files` | 1000 | At most `max_open_files - 10` tables stay open. Keep it under `ulimit -n`. |
 | `table_options.compression` | Snappy if built in | `kNone`, `kSnappy` or `kZstd`, per block. |
+| `compaction.compression_per_level` / `compaction.bottommost_compression` | empty / unset | Codec by level: entry *i* for level *i* (the last entry for deeper levels), and a separate codec for the deepest level with data. With dynamic level sizing, Snappy above and zstd at the bottom wrote 14% faster than zstd everywhere for 2% more space, and took 29% less space than Snappy everywhere. Tables moved down without a rewrite are rewritten when the codec differs. |
+| `table_options.zstd_dict_bytes` | 0 (off) | zstd only: train a dictionary of this size (16 KiB is a good start) from each table's first `zstd_max_train_bytes` of blocks (default 10x the dictionary) and compress every block with it. Cut the tables by 19% for 150-byte JSON values, and by 4% for random ones. Older builds can't read such tables. |
 | `table_options.bloom_bits_per_key` | 10 | About 1% false positives. 0 turns filters off. |
 | `table_options.index_partition_size` | 0 (off) | Split each table's index into partitions of about this many bytes (4096 is a good start), and with `partition_filters` (default on) its filter too. Open tables then keep only a top-level index in memory; partitions go through the block cache. Older builds can't read such tables. |
 | `table_options.filter_type` | `kBloom` | `kRibbon`: the false positive rate of a Bloom filter with `bloom_bits_per_key` in about 25% less space, for more CPU while building tables. Both kinds are read whatever this says. |
@@ -215,6 +223,7 @@ every option and method.
 | `periodic_work_interval` | 60 s | How often an idle background thread checks for time-based work (FIFO TTL, periodic compaction). |
 | `info_log` | `dir/LOG` | Human-readable event log. The previous run's log is kept as `LOG.old`. Pass a `NullLogger` to turn it off. |
 | `paranoid_checks` | off | Verify every table on `Open`, and read back every new table before it is committed. |
+| `file_checksums` | off | Record a CRC32C of every new table in the manifest; `VerifyChecksums` and backups then compare whole files too. No measurable write cost; a full verify took ~10% longer. Once a table has one, older builds can't read the manifest. |
 | `prefix_extractor` | none | E.g. `sstable::NewFixedPrefixExtractor(8)`. Adds key prefixes to the bloom filters. With `ReadOptions::prefix_same_as_start`, a seek stays within the target's prefix and skips tables without it. |
 | `merge_operator` | none | Needed for `Merge`. `UInt64AddOperator` and `StringAppendOperator` are included. |
 | `compaction_filter` | none | Sees the newest value of each key that no snapshot can see, and may keep, drop or rewrite it. `TtlCompactionFilter` drops expired values (see [`compaction_filter.hpp`](src/engine/compaction_filter.hpp)). |
@@ -262,9 +271,9 @@ work is retried. If flushes keep failing, writers stall and then throw
 | File | Contents |
 |---|---|
 | `NNNNNN.log` | WAL shared by every column family's memtable. CRC32-framed records; a batch is one record, and its updates of non-default families carry the family's id. Two-phase commit adds named prepare, commit and rollback records, and `wal_compression` adds compressed records (older builds can't read a WAL that has either). |
-| `NNNNNN.sst` | Sorted table: data blocks, index, then meta blocks found through a metaindex (bloom filter, range tombstones, properties such as the prefix extractor's name), and a footer. Each block is checksummed; data blocks may be compressed. Format v3 tables have a partitioned index (and filter) under a top-level index; v1 tables (no metaindex) are still read. |
+| `NNNNNN.sst` | Sorted table: data blocks, index, then meta blocks found through a metaindex (bloom filter, range tombstones, zstd dictionary, properties such as the codec and the prefix extractor's name), and a footer. Each block is checksummed; data blocks may be compressed (with the table's dictionary, if it has one). Format v3 tables have a partitioned index (and filter) under a top-level index; v1 tables (no metaindex) are still read. |
 | `NNNNNN.blob` | Blob file: large values, each record checksummed and optionally compressed, with its key. Tables point into it; it is deleted once no table does. |
-| `MANIFEST-NNNNNN` | Log of version edits: column families, live tables per family and level (with creation time, blob references and, while periodic compaction is on, write time), the oldest WAL each family still needs, sequence. |
+| `MANIFEST-NNNNNN` | Log of version edits: column families, live tables per family and level (with creation time, blob references and, while periodic compaction and file checksums are on, write time and whole-file checksum), the oldest WAL each family still needs, sequence. |
 | `CURRENT` | Name of the live manifest, replaced atomically. |
 | `LOCK`, `LOG`, `LOG.old` | Process lock, info log. |
 
@@ -375,15 +384,17 @@ features: `multireadrandom`, `prefixscan` and `prefixmiss` (with
 the filters answer). `--compaction_style=fifo` (with
 `--fifo_allow_compaction`), `--max_subcompactions`, `--column_families`,
 `--enable_blob_files` (with `--blob_gc_force_threshold`) and
-`--filter_type=ribbon` select the newer engine modes.
+`--filter_type=ribbon` select the newer engine modes; `--bottommost_compression`,
+`--zstd_dict_bytes`, `--file_checksums` and `--value_kind=json` (compressible
+records) the compression and checksum options.
 
 [docs/BENCHMARKS.md](docs/BENCHMARKS.md) has measured numbers and what they
 mean: MultiGet, prefix bloom filters (seeks to absent prefixes are 4.5x
 faster), merge throughput, how accurately the compaction rate limiter
 holds its rate, the three compaction styles side by side, what
 subcompactions do to a full compaction, blob files for 4 KiB values and
-their garbage collection settings, ribbon against Bloom filters, and FIFO
-with and without merging.
+their garbage collection settings, ribbon against Bloom filters, FIFO
+with and without merging, and compression per level and with dictionaries.
 
 ## License
 
