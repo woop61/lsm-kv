@@ -1002,6 +1002,11 @@ private:
     void ScheduleBackgroundWork();
     void BackgroundLoop(bool periodic);
     [[nodiscard]] uint64_t NowSeconds() const;
+    // cfd.table_options with the codec for a table written to `level`.
+    [[nodiscard]] sstable::Options TableOptionsForLevel(const ColumnFamilyData& cfd, int level, bool bottommost) const;
+    // Turns a trivial move into a rewrite when the table's codec differs
+    // from the one its new level uses.
+    void MarkRecompress(const ColumnFamilyData& cfd, const Version& version, Compaction& c) const;
     // One unit of background work: a flush pass or one compaction. Returns
     // false if there was nothing it could do.
     bool BackgroundWorkUnit();

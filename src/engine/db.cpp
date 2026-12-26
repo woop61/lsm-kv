@@ -127,6 +127,11 @@ void ValidateColumnFamily(const MutableColumnFamilyOptions& m) {
     Require(m.compaction.max_bytes_for_level_base > 0, "max_bytes_for_level_base must be > 0");
     Require(m.compaction.level_size_multiplier >= 1, "level_size_multiplier must be >= 1");
     Require(m.compaction.target_file_size > 0, "target_file_size must be > 0");
+    for (sstable::CompressionType codec : m.compaction.compression_per_level) {
+        Require(sstable::CompressionSupported(codec), "compression_per_level names a codec this build lacks");
+    }
+    Require(!m.compaction.bottommost_compression || sstable::CompressionSupported(*m.compaction.bottommost_compression),
+            "bottommost_compression names a codec this build lacks");
     const UniversalCompactionOptions& u = m.compaction.universal;
     Require(u.size_ratio >= 0, "universal size_ratio must be >= 0");
     Require(u.min_merge_width >= 2 && u.max_merge_width >= u.min_merge_width,
@@ -897,7 +902,7 @@ void DB::Recover() {
             const ColumnFamilyData& cfd = *cfs_.at(cf);
             const BlobSettings blob_settings = BlobSettingsFor(cfd, nullptr);
             BlobSeparator blobs(blob_settings.options.enable ? &blob_settings : nullptr);
-            if (auto meta = sstable::FlushMemTable(mem, dir_, next_file_number_++, cfd.table_options,
+            if (auto meta = sstable::FlushMemTable(mem, dir_, next_file_number_++, TableOptionsForLevel(cfd, 0, false),
                                                    [&](std::string_view key, ValueType& type, std::string& value) {
                                                        blobs.Process(key, type, value);
                                                    })) {
@@ -1305,7 +1310,7 @@ bool DB::FlushOldestMemTableLocked(ColumnFamilyData& cfd) {
     const BlobSettings blob_settings = BlobSettingsFor(cfd, nullptr);
     BlobSeparator blobs(blob_settings.options.enable ? &blob_settings : nullptr);
     try {
-        meta = sstable::FlushMemTable(*imm.mem, dir_, number, cfd.table_options,
+        meta = sstable::FlushMemTable(*imm.mem, dir_, number, TableOptionsForLevel(cfd, 0, false),
                                       [&](std::string_view key, ValueType& type, std::string& value) {
                                           blobs.Process(key, type, value);
                                       });
@@ -1916,6 +1921,34 @@ void DB::WaitForBackgroundWork() {
     }
 }
 
+void DB::MarkRecompress(const ColumnFamilyData& cfd, const Version& version, Compaction& c) const {
+    if (!c.IsTrivialMove()) return;
+    {
+        // Only when levels use different codecs: a plain change of
+        // table_options.compression doesn't rewrite old tables.
+        std::lock_guard lock(mutable_mutex_);
+        const CompactionOptions& co = cfd.mutable_options.compaction;
+        if (co.compression_per_level.empty() && !co.bottommost_compression) return;
+    }
+    const bool bottommost = c.output_level >= version.MaxLevelWithFiles();
+    const sstable::Options target = TableOptionsForLevel(cfd, c.output_level, bottommost);
+    const auto table = c.inputs[0][0]->table();
+    const auto& props = table->Properties();
+    auto codec = props.find(sstable::kPropCompression);
+    // Tables from builds that didn't record their codec are left as they
+    // are (moved), rather than rewriting every one of them.
+    if (codec != props.end() && codec->second != sstable::CompressionName(target.compression)) {
+        c.recompress = true;
+    }
+}
+
+sstable::Options DB::TableOptionsForLevel(const ColumnFamilyData& cfd, int level, bool bottommost) const {
+    sstable::Options out = cfd.table_options;
+    std::lock_guard lock(mutable_mutex_);
+    out.compression = CompressionForLevel(cfd.mutable_options.compaction, out.compression, level, bottommost);
+    return out;
+}
+
 uint64_t DB::NowSeconds() const {
     if (options_.now_seconds) return options_.now_seconds();
     return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(
@@ -2104,6 +2137,7 @@ std::optional<std::pair<ColumnFamilyData*, Compaction>> DB::PickCompactionLocked
         }
         if (c) {
             c->column_family = cfd->id;
+            MarkRecompress(*cfd, *version, *c);
             return std::pair{cfd, std::move(*c)};
         }
     }
@@ -2499,7 +2533,10 @@ void DB::RunCompactionLocked(std::unique_lock<std::mutex>& work, ColumnFamilyDat
         blob_settings.relocate_files = c.blob_gc_files;
         work.unlock();
         subcompactions = SubcompactionBoundaries(c, static_cast<size_t>(max_subcompactions), target_file_size);
-        result = RunSubcompactions(c, *base, snapshots, dir_, cfd.table_options, target_file_size,
+        // Nothing below the output: the bottommost codec applies.
+        const bool bottommost = c.output_level > 0 && c.output_level >= base->MaxLevelWithFiles();
+        result = RunSubcompactions(c, *base, snapshots, dir_, TableOptionsForLevel(cfd, c.output_level, bottommost),
+                                   target_file_size,
                                    [this] { return next_file_number_++; }, [this] { return ShuttingDown(); },
                                    CompactionHooks{cfd.options.merge_operator.get(),
                                                    cfd.options.compaction_filter.get(), options_.rate_limiter,
@@ -2993,6 +3030,7 @@ void DB::CompactLevel(int level, ColumnFamilyHandle* column_family) {
     const int base_level = co.style == CompactionStyle::kLevel ? ComputeLevelTargets(*cfd.current, co).base_level : 1;
     Compaction c = SetupCompaction(*cfd.current, level, files, base_level);
     c.column_family = cfd.id;
+    MarkRecompress(cfd, *cfd.current, c);
     RunCompactionLocked(work, cfd, c, /*manual=*/true);
 }
 
@@ -3067,6 +3105,7 @@ void DB::CompactRange(ColumnFamilyHandle* column_family, std::optional<std::stri
                 continue;
             }
             Compaction c = SetupCompaction(*cfd.current, level, std::move(inputs), base_level);
+            MarkRecompress(cfd, *cfd.current, c);
             max_level = std::max(max_level, c.output_level);
             run(std::move(c));
         }

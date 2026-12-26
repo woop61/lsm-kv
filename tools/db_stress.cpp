@@ -153,6 +153,14 @@ Options MakeOptions(const Config& c, sstable::CompressionType codec) {
         o.compaction.periodic_compaction_seconds = 3;
         o.periodic_work_interval = std::chrono::milliseconds(500);
     }
+    // Every seventh seed uses a codec per level (none, then snappy) with
+    // zstd and a dictionary at the bottom, when the build has them.
+    if (c.seed % 7 == 0 && sstable::CompressionSupported(sstable::CompressionType::kZstd) &&
+        sstable::CompressionSupported(sstable::CompressionType::kSnappy)) {
+        o.compaction.compression_per_level = {sstable::CompressionType::kNone, sstable::CompressionType::kSnappy};
+        o.compaction.bottommost_compression = sstable::CompressionType::kZstd;
+        o.table_options.zstd_dict_bytes = 4096;
+    }
     // A third of the seeds read compaction inputs 64 KiB at a time (the
     // rest read ahead automatically, like every scan).
     if (c.seed % 3 == 1) o.compaction_readahead_size = 64 * 1024;
