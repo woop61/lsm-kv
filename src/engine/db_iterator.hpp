@@ -77,8 +77,8 @@ private:
 // other tables are not touched until the scan reaches them.
 class LevelIterator final : public sstable::InternalIterator {
 public:
-    explicit LevelIterator(std::vector<FileRef> files, bool fill_cache = true)
-        : all_files_(std::move(files)), fill_cache_(fill_cache) {
+    explicit LevelIterator(std::vector<FileRef> files, bool fill_cache = true, size_t readahead_size = 0)
+        : all_files_(std::move(files)), fill_cache_(fill_cache), readahead_size_(readahead_size) {
         SetView(all_files_);
     }
 
@@ -153,7 +153,8 @@ private:
             return;
         }
         if (!table_ || index_ != index) {
-            table_ = std::make_unique<sstable::TableIterator>(files_[index]->table(), fill_cache_);
+            table_ = std::make_unique<sstable::TableIterator>(files_[index]->table(), fill_cache_, nullptr,
+                                                              readahead_size_);
             index_ = index;
         }
     }
@@ -189,6 +190,7 @@ private:
     std::vector<FileRef> files_;        // the tables in view (all, or the prefix's)
     std::vector<std::string> largest_;  // encoded largest key per table in view
     bool fill_cache_;
+    size_t readahead_size_;
     std::unique_ptr<sstable::TableIterator> table_;
     size_t index_ = 0;
 };
@@ -579,7 +581,8 @@ inline std::unique_ptr<DBIterator> NewDBIterator(const std::vector<std::shared_p
                                                  std::shared_ptr<const sstable::PrefixExtractor> prefix_extractor = nullptr,
                                                  bool prefix_same_as_start = false,
                                                  std::shared_ptr<const MergeOperator> merge_operator = nullptr,
-                                                 const LookupState::BlobResolver* resolve_blob = nullptr) {
+                                                 const LookupState::BlobResolver* resolve_blob = nullptr,
+                                                 size_t readahead_size = 0) {
     std::vector<std::unique_ptr<sstable::InternalIterator>> children;
     std::vector<sstable::RangeTombstone> tombstones;
     auto collect = [&](const std::vector<sstable::RangeTombstone>& from) {
@@ -608,7 +611,7 @@ inline std::unique_ptr<DBIterator> NewDBIterator(const std::vector<std::shared_p
     };
     for (const FileRef& f : version->levels[0]) {
         if (!in_bounds(f)) continue;
-        children.push_back(std::make_unique<sstable::TableIterator>(f->table(), fill_cache));
+        children.push_back(std::make_unique<sstable::TableIterator>(f->table(), fill_cache, nullptr, readahead_size));
         collect_table(f);
     }
     for (int level = 1; level < kNumLevels; ++level) {
@@ -618,7 +621,9 @@ inline std::unique_ptr<DBIterator> NewDBIterator(const std::vector<std::shared_p
             files.push_back(f);
             collect_table(f);
         }
-        if (!files.empty()) children.push_back(std::make_unique<LevelIterator>(std::move(files), fill_cache));
+        if (!files.empty()) {
+            children.push_back(std::make_unique<LevelIterator>(std::move(files), fill_cache, readahead_size));
+        }
     }
     auto it = std::make_unique<DBIterator>(std::make_unique<sstable::MergingIterator>(std::move(children)), sequence,
                                            std::move(lower_bound), std::move(upper_bound),

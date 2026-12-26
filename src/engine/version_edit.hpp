@@ -90,6 +90,11 @@ struct TableFileInfo {
     // for blob garbage accounting; empty if the build that wrote the table
     // didn't record them.
     std::vector<uint64_t> blob_bytes;
+    // When this table was written, in Unix seconds, if that differs from
+    // creation_time (a compaction output: creation_time is its oldest
+    // input's); 0 otherwise. Used by periodic compaction, and only recorded
+    // while that is on, so that manifests stay readable by older builds.
+    uint64_t write_time = 0;
 
     static TableFileInfo FromMeta(const sstable::FileMetaData& meta, int level = 0, uint32_t column_family = 0,
                                   uint64_t creation_time = 0) {
@@ -122,6 +127,9 @@ public:
         // then that many blob file numbers.
         kFileBlobReferences = 14,
         kFileBlobBytes = 15,
+        // Follows the new-file record it belongs to: file number, Unix
+        // seconds (TableFileInfo::write_time).
+        kFileWriteTime = 16,
     };
 
     // Levels a table may live in. Kept here because the manifest validates it.
@@ -206,6 +214,11 @@ public:
                 coding::PutVarint32(out, kFileCreationTime);
                 coding::PutVarint64(out, f.number);
                 coding::PutVarint64(out, f.creation_time);
+            }
+            if (f.write_time != 0) {
+                coding::PutVarint32(out, kFileWriteTime);
+                coding::PutVarint64(out, f.number);
+                coding::PutVarint64(out, f.write_time);
             }
             if (!f.blob_files.empty()) {
                 coding::PutVarint32(out, kFileBlobReferences);
@@ -330,6 +343,16 @@ public:
                         fail("creation time");
                     }
                     edit.new_files.back().creation_time = time;
+                    break;
+                }
+                case kFileWriteTime: {
+                    const uint64_t number = varint("write time file number");
+                    const uint64_t time = varint("write time");
+                    if (edit.new_files.empty() || edit.new_files.back().number != number || time == 0 ||
+                        edit.new_files.back().write_time != 0) {
+                        fail("write time");
+                    }
+                    edit.new_files.back().write_time = time;
                     break;
                 }
                 case kFileBlobReferences: {

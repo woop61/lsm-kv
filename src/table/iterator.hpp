@@ -55,9 +55,10 @@ public:
 // through the block cache without adding to it (compactions, bulk scans).
 class TableIterator final : public InternalIterator {
 public:
+    // `readahead_size`: see Table::Iterator.
     explicit TableIterator(std::shared_ptr<const Table> table, bool fill_cache = true,
-                           RateLimiter* limiter = nullptr)
-        : table_(std::move(table)), it_(table_->NewIterator(fill_cache, limiter)) {}
+                           RateLimiter* limiter = nullptr, size_t readahead_size = 0)
+        : table_(std::move(table)), it_(table_->NewIterator(fill_cache, limiter, readahead_size)) {}
 
     [[nodiscard]] bool Valid() const override { return !hidden_ && it_.Valid(); }
     void SeekToFirst() override {

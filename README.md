@@ -18,8 +18,11 @@ An embedded key-value store for C++20, built as a log-structured merge tree
 - **Leveled, universal or FIFO compaction on a thread pool.** Leveled keeps
   reads and space tight; universal (size-tiered) writes each byte fewer
   times; FIFO deletes the oldest tables past a size or age limit (logs,
-  metrics), optionally merging small tables so reads stay fast. The style is chosen per column family and
-  can change at runtime. Flushes never wait behind a compaction, several
+  metrics), optionally merging small tables so reads stay fast. Leveled
+  style can size its levels from the bottom up, so obsolete data takes at
+  most ~10% of the space however large the database grows, and can rewrite
+  tables past a given age so deletes and TTLs reach data nobody compacts.
+  The style is chosen per column family and can change at runtime. Flushes never wait behind a compaction, several
   compactions run at once on key ranges that don't overlap, and one large
   compaction can be split into subcompactions that run in parallel. Writes
   slow down, then stop, only when all of that falls behind.
@@ -50,7 +53,8 @@ An embedded key-value store for C++20, built as a log-structured merge tree
   tables can split their index and filter into partitions read on demand
   through the block cache, so open tables pin only a small top-level index;
   the cache keeps a high-priority share for those partitions, so data
-  blocks don't push them out.
+  blocks don't push them out. Scans and compactions read ahead in larger
+  chunks once they read a table front to back.
 - **Range deletes, batched reads and merges.** `DeleteRange` removes a key
   range with one tombstone; `DeleteFilesInRange` also gives the space back
   at once by dropping the tables inside the range. `MultiGet` reads many keys from one consistent
@@ -181,7 +185,7 @@ every option and method.
 | `Flush()`, `CompactRange(begin, end)` | Manual flush and compaction. |
 | `CreateCheckpoint(dir)` | Writes an openable copy of the DB: tables are hard-linked, the WALs copied. Writers pause only while the WALs are copied. |
 | `BackupEngine` | Incremental backups in a directory: `CreateNewBackup`, `VerifyBackup`, `RestoreDBFromBackup`, `PurgeOldBackups`. See [`backup_engine.hpp`](src/engine/backup_engine.hpp). |
-| `GetProperty(name)` | `"kv.stats"`, `"kv.levels"`, `"kv.sstables"`, `"kv.latency"`, `"kv.num-files-at-level<N>"`, `"kv.total-sst-size"`, `"kv.num-blob-files"`, `"kv.total-blob-file-size"`, `"kv.blob-garbage-size"`, `"kv.approximate-memory-usage"`, `"kv.estimate-table-readers-mem"`, `"kv.read-only"`, ... |
+| `GetProperty(name)` | `"kv.stats"`, `"kv.levels"`, `"kv.sstables"`, `"kv.latency"`, `"kv.num-files-at-level<N>"`, `"kv.total-sst-size"`, `"kv.num-blob-files"`, `"kv.total-blob-file-size"`, `"kv.blob-garbage-size"`, `"kv.approximate-memory-usage"`, `"kv.estimate-table-readers-mem"`, `"kv.base-level"`, `"kv.read-only"`, ... |
 | `GetLatency(type)` | p50/p95/p99/p99.9 of `Get`, `MultiGet`, writes, flushes and compactions. |
 | `VerifyChecksums()` | Reads every block of every table and checks it. |
 | `IsReadOnly()`, `ReadOnlyReason()` | See [errors](#errors-and-durability). |
@@ -200,12 +204,15 @@ every option and method.
 | `table_options.index_partition_size` | 0 (off) | Split each table's index into partitions of about this many bytes (4096 is a good start), and with `partition_filters` (default on) its filter too. Open tables then keep only a top-level index in memory; partitions go through the block cache. Older builds can't read such tables. |
 | `table_options.filter_type` | `kBloom` | `kRibbon`: the false positive rate of a Bloom filter with `bloom_bits_per_key` in about 25% less space, for more CPU while building tables. Both kinds are read whatever this says. |
 | `compaction.*` | | Style (`kLevel`, `kUniversal` or `kFifo`), L0 trigger (in universal style: the most sorted runs), level size budget and multiplier, target file size, `universal.*` (size ratio, merge width, size amplification limit) and `fifo.*` (`max_table_files_size`, `ttl_seconds`, `allow_compaction` to merge small level-0 tables); see [`column_family.hpp`](src/engine/column_family.hpp). |
+| `compaction.level_compaction_dynamic_level_bytes` | off | Leveled style: budget the levels from the last one up (each level 1/multiplier of the one below), and compact level 0 straight into the first level in use. About 90% of the data then sits in the last level; in the benchmark, 3M random overwrites took 240 MB on disk instead of 328 MB. Can be switched either way at any time. Recommended for new databases. |
+| `compaction.periodic_compaction_seconds` | 0 (off) | Leveled style: rewrite tables written longer ago than this, so tombstones, compaction filters (TTL) and blob GC reach data in levels nobody compacts. While on, compaction outputs record their write time in the manifest (older builds can't read such a manifest). |
+| `ReadOptions::readahead_size` / `compaction_readahead_size` | 0 (automatic) | Bytes read at a time while scanning a table. Automatic readahead starts after two back-to-back block reads, at 8 KiB doubling up to `table_options.max_auto_readahead_size` (256 KiB, 0 = off). On local disks the OS already reads ahead; set 1-2 MiB on network block storage. |
 | `max_subcompactions` | 1 | Split one large compaction into up to this many key ranges compacted in parallel. |
 | `compaction.max_concurrent_compactions` | 0 (no limit) | Per column family: at most this many of its compactions run at once, leaving the other threads to other families. |
 | `blob.*` | off | Key-value separation, per column family: `enable`, `min_blob_size` (4 KiB), `blob_file_size` (256 MiB), `compression`, `gc_age_cutoff` (0.25: compactions relocate the values of the oldest quarter of blob files), `gc_force_threshold` (1 = off: a blob file whose garbage reaches this fraction has its tables compacted ahead of need). See [`blob.hpp`](src/engine/blob.hpp). |
 | `max_total_wal_size` | 4 × the write buffers | Once the WALs add up to more, the column families that keep the oldest one alive are flushed, so a rarely written family doesn't pin old WALs forever. |
 | `level0_slowdown_writes_trigger` / `level0_stop_writes_trigger` | 8 / 12 | Write throttling when L0 piles up. Universal families count sorted runs, so set these above their compaction trigger; FIFO families never stall on them. |
-| `periodic_work_interval` | 60 s | How often an idle background thread checks for time-based work (FIFO TTL). |
+| `periodic_work_interval` | 60 s | How often an idle background thread checks for time-based work (FIFO TTL, periodic compaction). |
 | `info_log` | `dir/LOG` | Human-readable event log. The previous run's log is kept as `LOG.old`. Pass a `NullLogger` to turn it off. |
 | `paranoid_checks` | off | Verify every table on `Open`, and read back every new table before it is committed. |
 | `prefix_extractor` | none | E.g. `sstable::NewFixedPrefixExtractor(8)`. Adds key prefixes to the bloom filters. With `ReadOptions::prefix_same_as_start`, a seek stays within the target's prefix and skips tables without it. |
@@ -257,7 +264,7 @@ work is retried. If flushes keep failing, writers stall and then throw
 | `NNNNNN.log` | WAL shared by every column family's memtable. CRC32-framed records; a batch is one record, and its updates of non-default families carry the family's id. Two-phase commit adds named prepare, commit and rollback records, and `wal_compression` adds compressed records (older builds can't read a WAL that has either). |
 | `NNNNNN.sst` | Sorted table: data blocks, index, then meta blocks found through a metaindex (bloom filter, range tombstones, properties such as the prefix extractor's name), and a footer. Each block is checksummed; data blocks may be compressed. Format v3 tables have a partitioned index (and filter) under a top-level index; v1 tables (no metaindex) are still read. |
 | `NNNNNN.blob` | Blob file: large values, each record checksummed and optionally compressed, with its key. Tables point into it; it is deleted once no table does. |
-| `MANIFEST-NNNNNN` | Log of version edits: column families, live tables per family and level, the oldest WAL each family still needs, sequence. |
+| `MANIFEST-NNNNNN` | Log of version edits: column families, live tables per family and level (with creation time, blob references and, while periodic compaction is on, write time), the oldest WAL each family still needs, sequence. |
 | `CURRENT` | Name of the live manifest, replaced atomically. |
 | `LOCK`, `LOG`, `LOG.old` | Process lock, info log. |
 
@@ -294,7 +301,7 @@ data take `--cf=NAME` to work on a column family other than the default.
 ## Testing
 
 ```sh
-ctest --test-dir build -j                          # everything (about 740 tests)
+ctest --test-dir build -j                          # everything (about 770 tests)
 ./build/unit_tests --gtest_filter='DiskError*'     # one area
 ```
 
