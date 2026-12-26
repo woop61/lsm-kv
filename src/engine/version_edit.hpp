@@ -95,12 +95,15 @@ struct TableFileInfo {
     // input's); 0 otherwise. Used by periodic compaction, and only recorded
     // while that is on, so that manifests stay readable by older builds.
     uint64_t write_time = 0;
+    // CRC32C of the whole table file (DB::VerifyChecksums and BackupEngine
+    // compare it), recorded while Options::file_checksums is on.
+    std::optional<uint32_t> file_checksum;
 
     static TableFileInfo FromMeta(const sstable::FileMetaData& meta, int level = 0, uint32_t column_family = 0,
                                   uint64_t creation_time = 0) {
         return TableFileInfo{meta.number, meta.file_size, meta.num_entries, meta.max_sequence,
                              meta.smallest, meta.largest, level, column_family, meta.num_range_deletions,
-                             creation_time, {}, {}};
+                             creation_time, {}, {}, 0, std::nullopt};
     }
 
     bool operator==(const TableFileInfo&) const = default;
@@ -130,6 +133,9 @@ public:
         // Follows the new-file record it belongs to: file number, Unix
         // seconds (TableFileInfo::write_time).
         kFileWriteTime = 16,
+        // Follows the new-file record it belongs to: file number, CRC32C
+        // of the whole file (TableFileInfo::file_checksum).
+        kFileChecksum = 17,
     };
 
     // Levels a table may live in. Kept here because the manifest validates it.
@@ -214,6 +220,11 @@ public:
                 coding::PutVarint32(out, kFileCreationTime);
                 coding::PutVarint64(out, f.number);
                 coding::PutVarint64(out, f.creation_time);
+            }
+            if (f.file_checksum) {
+                coding::PutVarint32(out, kFileChecksum);
+                coding::PutVarint64(out, f.number);
+                coding::PutVarint64(out, *f.file_checksum);
             }
             if (f.write_time != 0) {
                 coding::PutVarint32(out, kFileWriteTime);
@@ -343,6 +354,16 @@ public:
                         fail("creation time");
                     }
                     edit.new_files.back().creation_time = time;
+                    break;
+                }
+                case kFileChecksum: {
+                    const uint64_t number = varint("file checksum file number");
+                    const uint64_t crc = varint("file checksum");
+                    if (edit.new_files.empty() || edit.new_files.back().number != number || crc > 0xffffffffu ||
+                        edit.new_files.back().file_checksum) {
+                        fail("file checksum");
+                    }
+                    edit.new_files.back().file_checksum = static_cast<uint32_t>(crc);
                     break;
                 }
                 case kFileWriteTime: {

@@ -131,6 +131,7 @@ if(KVSTORE_BUILD_TESTS)
             tests/test_level_sizing.cpp
             tests/test_readahead.cpp
             tests/test_compression_options.cpp
+            tests/test_file_checksums.cpp
             tests/test_internal_key_format.cpp
             tests/test_block.cpp
             tests/test_sstable.cpp

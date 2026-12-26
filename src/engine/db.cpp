@@ -908,6 +908,7 @@ void DB::Recover() {
                                                    })) {
                 blobs.Finish();
                 TableFileInfo info = TableFileInfo::FromMeta(*meta, 0, cf, NowSeconds());
+                if (options_.file_checksums) info.file_checksum = meta->file_checksum;
                 {
                     BlobTableRefs refs = blobs.TakeTableRefs();
                     info.blob_files = std::move(refs.files);
@@ -1114,6 +1115,7 @@ CheckpointInfo DB::CreateCheckpoint(const std::filesystem::path& target) {
             const auto from = sstable::TableFileName(dir_, number);
             if (fileutil::LinkOrCopyFile(from, tmp / from.filename())) ++info.linked_table_files;
             ++info.table_files;
+            if (table.file_checksum) info.table_checksums.emplace(number, *table.file_checksum);
             blob_numbers.insert(table.blob_files.begin(), table.blob_files.end());
         }
         // Blob files are immutable like tables (and pinned by the same
@@ -1318,6 +1320,7 @@ bool DB::FlushOldestMemTableLocked(ColumnFamilyData& cfd) {
         FaultPoint("flush:after_table_written");
         if (meta) {
             TableFileInfo info = TableFileInfo::FromMeta(*meta, 0, cfd.id, NowSeconds());
+            if (options_.file_checksums) info.file_checksum = meta->file_checksum;
             {
                 BlobTableRefs refs = blobs.TakeTableRefs();
                 info.blob_files = std::move(refs.files);
@@ -2563,6 +2566,7 @@ void DB::RunCompactionLocked(std::unique_lock<std::mutex>& work, ColumnFamilyDat
                 const auto& meta = result.outputs[i];
                 TableFileInfo out = TableFileInfo::FromMeta(meta, c.output_level, cfd.id, creation_time);
                 if (record_write_time && now != creation_time) out.write_time = now;
+                if (options_.file_checksums) out.file_checksum = meta.file_checksum;
                 out.blob_files = result.output_blob_refs.at(i).files;
                 out.blob_bytes = result.output_blob_refs.at(i).bytes;
                 added.push_back(OpenTable(out));
@@ -2830,7 +2834,9 @@ IngestInfo DB::IngestExternalFiles(ColumnFamilyHandle* column_family, const std:
             const int level = ingest_style == CompactionStyle::kFifo
                                       ? 0
                                       : PickIngestLevel(*cfd.current, inputs[i].smallest, inputs[i].largest);
-            added.push_back(OpenTable(TableFileInfo::FromMeta(written[i], level, cfd.id, NowSeconds())));
+            TableFileInfo info = TableFileInfo::FromMeta(written[i], level, cfd.id, NowSeconds());
+            if (options_.file_checksums) info.file_checksum = written[i].file_checksum;
+            added.push_back(OpenTable(info));
             edit.AddFile(added.back()->info);
         }
         (void)cfd.current->Apply({}, added);  // check the level invariants before committing
@@ -3368,6 +3374,15 @@ void DB::VerifyChecksums() const {
         for (const auto& level : version->levels) {
             for (const FileRef& f : level) {
                 f->table()->VerifyChecksums();
+                if (f->info.file_checksum) {
+                    const auto path = sstable::TableFileName(dir_, f->info.number);
+                    const auto sum = fileutil::FileChecksum(path);
+                    if (sum.bytes != f->info.file_size || sum.crc32c != *f->info.file_checksum) {
+                        throw sstable::CorruptionError(path.string() + ": file checksum mismatch (" +
+                                                       std::to_string(sum.bytes) + " bytes, expected " +
+                                                       std::to_string(f->info.file_size) + ")");
+                    }
+                }
                 for (const BlobFileRef& b : f->blob_files) blobs.emplace(b->number(), b);
             }
         }

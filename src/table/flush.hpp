@@ -36,6 +36,7 @@ struct FileMetaData {
     InternalKey largest;   // largest internal key in the table
     SequenceNumber max_sequence = 0;
     uint64_t num_range_deletions = 0;  // range tombstones (fragment x seq pairs)
+    uint32_t file_checksum = 0;        // CRC32C of the whole file as written
 };
 
 // The key range of a table covers its range tombstones too: smallest is at
@@ -128,6 +129,7 @@ public:
             meta_.num_range_deletions = range_tombstones_.NumTombstones();
         }
         meta_.file_size = builder_.Finish();
+        meta_.file_checksum = builder_.FileChecksum();
         finished_ = true;
         try {
             io::Rename(tmp_path_, final_path_);

@@ -13,6 +13,7 @@
 #include "table/prefix_extractor.hpp"
 #include "table/range_del.hpp"
 #include "engine/crc32.hpp"
+#include "engine/crc32c.hpp"
 
 #include <cstdint>
 #include <filesystem>
@@ -196,7 +197,7 @@ public:
 
         std::string footer_encoding;
         footer.EncodeTo(footer_encoding);
-        file_.Append(footer_encoding);
+        Append(footer_encoding);
         offset_ += footer_encoding.size();
 
         if (options_.sync) {
@@ -222,10 +223,18 @@ public:
     [[nodiscard]] uint64_t FileSize() const noexcept { return offset_ + buffered_bytes_; }
     [[nodiscard]] std::string_view SmallestKey() const noexcept { return smallest_key_; }
     [[nodiscard]] std::string_view LargestKey() const noexcept { return last_key_; }
+    // CRC32C of every byte written (of the whole file, once Finish() has
+    // returned): what fileutil::FileChecksum computes from the file.
+    [[nodiscard]] uint32_t FileChecksum() const noexcept { return file_crc_; }
     // Data blocks stored compressed (the rest were not worth it).
     [[nodiscard]] uint64_t CompressedBlocks() const noexcept { return compressed_blocks_; }
 
 private:
+    void Append(std::string_view data) {
+        file_.Append(data);
+        file_crc_ = crc32c::Extend(file_crc_, data.data(), data.size());
+    }
+
     void EnsureOpen() const {
         if (closed_) {
             throw std::logic_error("TableBuilder used after Finish() or Abandon()");
@@ -337,8 +346,8 @@ private:
         crc = crc32::Extend(crc, trailer.data(), 1);
         coding::PutFixed32(trailer, crc);
 
-        file_.Append(contents);
-        file_.Append(trailer);
+        Append(contents);
+        Append(trailer);
         offset_ += contents.size() + trailer.size();
         return handle;
     }
@@ -379,6 +388,7 @@ private:
     std::string last_key_;
     uint64_t num_entries_ = 0;
     uint64_t offset_ = 0;
+    uint32_t file_crc_ = 0;
     bool closed_ = false;
 };
 

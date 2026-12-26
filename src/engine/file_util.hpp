@@ -6,6 +6,7 @@
 // fault-injection hook sees it).
 
 #include "engine/crc32.hpp"
+#include "engine/crc32c.hpp"
 #include "engine/posix_io.hpp"
 
 #include <cerrno>
@@ -58,7 +59,8 @@ inline void SyncFile(const std::filesystem::path& path) {
 
 struct CopyResult {
     uint64_t bytes = 0;
-    uint32_t crc = 0;  // CRC32C of the bytes copied
+    uint32_t crc = 0;  // CRC32 (IEEE) of the bytes copied
+    uint32_t crc32c = 0;  // only FileChecksum() fills this in
 };
 
 // Copies the first `limit` bytes of `from` (all of it by default) into a new
@@ -99,7 +101,8 @@ inline CopyResult CopyFile(const std::filesystem::path& from, const std::filesys
     return result;
 }
 
-// CRC32C and size of a whole file.
+// CRC32 (as CopyFile computes it), CRC32C (as table builders compute it for
+// Options::file_checksums: see engine/crc32c.hpp) and size of a whole file.
 inline CopyResult FileChecksum(const std::filesystem::path& path) {
     Fd in(path, O_RDONLY | O_CLOEXEC);
     std::vector<char> buf(256 * 1024);
@@ -112,6 +115,7 @@ inline CopyResult FileChecksum(const std::filesystem::path& path) {
         }
         if (n == 0) break;
         result.crc = crc32::Extend(result.crc, buf.data(), static_cast<size_t>(n));
+        result.crc32c = crc32c::Extend(result.crc32c, buf.data(), static_cast<size_t>(n));
         result.bytes += static_cast<uint64_t>(n);
     }
     return result;

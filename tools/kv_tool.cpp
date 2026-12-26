@@ -265,6 +265,7 @@ int Run(const std::vector<std::string>& args, Flags& flags) {
                     table->HasPartitionedIndex() ? "partitioned (format v3)" : "one block",
                     table->HasPartitionedFilter() ? "partitioned" : table->HasFilter() ? "one block" : "none",
                     table->PinnedMetadataBytes());
+    if (table->DictionaryBytes() > 0) std::printf("  zstd dictionary: %zu bytes\n", table->DictionaryBytes());
         if (verify) {
             std::printf("  verified: %llu entries\n", static_cast<unsigned long long>(table->VerifyChecksums()));
         }

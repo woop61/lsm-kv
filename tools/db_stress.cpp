@@ -153,6 +153,9 @@ Options MakeOptions(const Config& c, sstable::CompressionType codec) {
         o.compaction.periodic_compaction_seconds = 3;
         o.periodic_work_interval = std::chrono::milliseconds(500);
     }
+    // Half the seeds record whole-file checksums; VerifyChecksums() at the
+    // end of each round then compares every table that has one.
+    o.file_checksums = c.seed % 2 == 1;
     // Every seventh seed uses a codec per level (none, then snappy) with
     // zstd and a dictionary at the bottom, when the build has them.
     if (c.seed % 7 == 0 && sstable::CompressionSupported(sstable::CompressionType::kZstd) &&
@@ -579,6 +582,11 @@ int RunStress(const Config& c) {
         for (auto& th : threads) th.join();
         db->WaitForBackgroundWork();
         VerifyAll(*db, cfs, models, failures, counters);
+        try {
+            db->VerifyChecksums();
+        } catch (const std::exception& e) {
+            failures.Add(std::string("VerifyChecksums: ") + e.what());
+        }
         const auto cs = db->GetCompactionStats();
         const auto ss = db->GetWriteStallStats();
         const auto bc = db->GetBlockCacheStats();
