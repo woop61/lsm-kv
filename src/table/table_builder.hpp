@@ -13,9 +13,11 @@
 #include "table/prefix_extractor.hpp"
 #include "table/range_del.hpp"
 #include "engine/crc32.hpp"
+#include "engine/crc32c.hpp"
 
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -33,7 +35,9 @@ public:
           data_block_(options.block_restart_interval),
           index_block_(1),
           partitioned_(options.index_partition_size > 0),
-          partition_filters_(partitioned_ && options.partition_filters && options.bloom_bits_per_key > 0) {
+          partition_filters_(partitioned_ && options.partition_filters && options.bloom_bits_per_key > 0),
+          buffering_(options.compression == CompressionType::kZstd && options.zstd_dict_bytes > 0 &&
+                     CompressionSupported(CompressionType::kZstd)) {
         if (options_.block_size == 0) {
             throw std::invalid_argument("block_size must be positive");
         }
@@ -113,6 +117,7 @@ public:
     uint64_t Finish() {
         EnsureOpen();
         FlushDataBlock();
+        if (buffering_) ReleaseBufferedBlocks();
 
         Footer footer;
         MetaMap metaindex;
@@ -177,7 +182,12 @@ public:
                                std::to_string(range_tombstones_.NumTombstones()));
         }
 
+        if (!dictionary_.empty()) {
+            add_meta(kCompressionDictBlockName, WriteRawBlock(dictionary_));
+            properties.emplace(std::string(kPropCompressionDictBytes), std::to_string(dictionary_.size()));
+        }
         properties.emplace(std::string(kPropNumEntries), std::to_string(num_entries_));
+        properties.emplace(std::string(kPropCompression), CompressionName(options_.compression));
         if (!options_.column_family_name.empty()) {
             properties.emplace(std::string(kPropColumnFamilyId), std::to_string(options_.column_family_id));
             properties.emplace(std::string(kPropColumnFamilyName), options_.column_family_name);
@@ -187,7 +197,7 @@ public:
 
         std::string footer_encoding;
         footer.EncodeTo(footer_encoding);
-        file_.Append(footer_encoding);
+        Append(footer_encoding);
         offset_ += footer_encoding.size();
 
         if (options_.sync) {
@@ -208,13 +218,23 @@ public:
 
     [[nodiscard]] uint64_t NumEntries() const noexcept { return num_entries_; }
     // Bytes written so far (the final size once Finish() has returned).
-    [[nodiscard]] uint64_t FileSize() const noexcept { return offset_; }
+    // While data blocks are held back for the dictionary, their raw size
+    // counts, so callers that cut files at a size still see them grow.
+    [[nodiscard]] uint64_t FileSize() const noexcept { return offset_ + buffered_bytes_; }
     [[nodiscard]] std::string_view SmallestKey() const noexcept { return smallest_key_; }
     [[nodiscard]] std::string_view LargestKey() const noexcept { return last_key_; }
+    // CRC32C of every byte written (of the whole file, once Finish() has
+    // returned): what fileutil::FileChecksum computes from the file.
+    [[nodiscard]] uint32_t FileChecksum() const noexcept { return file_crc_; }
     // Data blocks stored compressed (the rest were not worth it).
     [[nodiscard]] uint64_t CompressedBlocks() const noexcept { return compressed_blocks_; }
 
 private:
+    void Append(std::string_view data) {
+        file_.Append(data);
+        file_crc_ = crc32c::Extend(file_crc_, data.data(), data.size());
+    }
+
     void EnsureOpen() const {
         if (closed_) {
             throw std::logic_error("TableBuilder used after Finish() or Abandon()");
@@ -225,17 +245,55 @@ private:
         if (data_block_.empty()) {
             return;
         }
+        if (buffering_) {
+            // Held back until the dictionary is trained on them.
+            buffered_.push_back(Buffered{std::string(data_block_.Finish()), last_key_});
+            buffered_bytes_ += buffered_.back().raw.size();
+            data_block_.Reset();
+            const size_t limit = options_.zstd_max_train_bytes > 0 ? options_.zstd_max_train_bytes
+                                                                   : 10 * options_.zstd_dict_bytes;
+            if (buffered_bytes_ >= limit) ReleaseBufferedBlocks();
+            return;
+        }
         const BlockHandle handle = WriteBlock(data_block_.Finish());
         data_block_.Reset();
+        AddIndexEntry(last_key_, handle);
+        MaybeCutPartition();
+    }
 
-        // Index entry: last key of the block -> handle. Any key <= last key
-        // that is greater than the previous block's last key lives here.
+    // Index entry: last key of the block -> handle. Any key <= last key
+    // that is greater than the previous block's last key lives there.
+    void AddIndexEntry(std::string_view last_key, const BlockHandle& handle) {
         std::string handle_encoding;
         handle.EncodeTo(handle_encoding);
-        index_block_.Add(last_key_, handle_encoding);
+        index_block_.Add(last_key, handle_encoding);
+    }
+
+    void MaybeCutPartition() {
         if (partitioned_ && index_block_.CurrentSizeEstimate() >= options_.index_partition_size) {
             CutPartition();
         }
+    }
+
+    // Trains the dictionary on the held-back blocks (training can fail on
+    // too little or too uniform data: then there is none), then writes
+    // them. Their index entries go into one partition, cut only after the
+    // last of them: the filter keys collected meanwhile belong to all of
+    // them, so the partition must hold all of them.
+    void ReleaseBufferedBlocks() {
+        buffering_ = false;
+        std::vector<std::string_view> samples;
+        samples.reserve(buffered_.size());
+        for (const Buffered& b : buffered_) samples.push_back(b.raw);
+        dictionary_ = TrainZstdDictionary(samples, options_.zstd_dict_bytes);
+        if (!dictionary_.empty()) {
+            dict_compressor_ = std::make_unique<ZstdDictCompressor>(dictionary_, options_.zstd_level);
+        }
+        for (const Buffered& b : buffered_) AddIndexEntry(b.last_key, WriteBlock(b.raw));
+        buffered_.clear();
+        buffered_.shrink_to_fit();
+        buffered_bytes_ = 0;
+        MaybeCutPartition();
     }
 
     // Closes the current index partition (and its filter: the keys added
@@ -261,8 +319,13 @@ private:
     // Data blocks: compressed when that saves at least 1/8 of the block,
     // stored raw otherwise (incompressible data costs no decode time).
     BlockHandle WriteBlock(std::string_view raw) {
-        if (options_.compression != CompressionType::kNone &&
-            Compress(options_.compression, raw, options_.zstd_level, compressed_) &&
+        if (dict_compressor_ && dict_compressor_->Compress(raw, compressed_) &&
+            compressed_.size() < raw.size() - raw.size() / 8) {
+            ++compressed_blocks_;
+            return WriteRawBlock(compressed_, kBlockTypeZstdWithDictionary);
+        }
+        if (dict_compressor_) return WriteRawBlock(raw, CompressionType::kNone);
+        if (options_.compression != CompressionType::kNone && compressor_.Compress(raw, compressed_) &&
             compressed_.size() < raw.size() - raw.size() / 8) {
             ++compressed_blocks_;
             return WriteRawBlock(compressed_, options_.compression);
@@ -271,6 +334,10 @@ private:
     }
 
     BlockHandle WriteRawBlock(std::string_view contents, CompressionType type = CompressionType::kNone) {
+        return WriteRawBlock(contents, static_cast<uint8_t>(type));
+    }
+
+    BlockHandle WriteRawBlock(std::string_view contents, uint8_t type) {
         BlockHandle handle{offset_, contents.size()};
 
         std::string trailer;
@@ -279,8 +346,8 @@ private:
         crc = crc32::Extend(crc, trailer.data(), 1);
         coding::PutFixed32(trailer, crc);
 
-        file_.Append(contents);
-        file_.Append(trailer);
+        Append(contents);
+        Append(trailer);
         offset_ += contents.size() + trailer.size();
         return handle;
     }
@@ -302,13 +369,26 @@ private:
     std::string last_prefix_;
     bool has_last_prefix_ = false;
     FragmentedRangeTombstones range_tombstones_;
+    Compressor compressor_{options_.compression, options_.zstd_level};  // keeps one zstd context
     std::string compressed_;
     uint64_t compressed_blocks_ = 0;
+    // Dictionary compression: data blocks held back (with the last key of
+    // each) until the dictionary is trained.
+    struct Buffered {
+        std::string raw;
+        std::string last_key;
+    };
+    bool buffering_;
+    std::vector<Buffered> buffered_;
+    size_t buffered_bytes_ = 0;
+    std::string dictionary_;
+    std::unique_ptr<ZstdDictCompressor> dict_compressor_;
 
     std::string smallest_key_;
     std::string last_key_;
     uint64_t num_entries_ = 0;
     uint64_t offset_ = 0;
+    uint32_t file_crc_ = 0;
     bool closed_ = false;
 };
 

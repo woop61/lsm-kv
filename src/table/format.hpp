@@ -70,6 +70,12 @@ public:
 
 enum class CompressionType : uint8_t { kNone = 0, kSnappy = 1, kZstd = 2 };
 
+// Block trailer type of a zstd block compressed with the table's dictionary
+// (the "compression.dict" meta block). Not a CompressionType: a table gets
+// it from Options::zstd_dict_bytes. Builds older than dictionaries reject
+// the block as an unknown compression type instead of misreading it.
+inline constexpr uint8_t kBlockTypeZstdWithDictionary = 3;
+
 class BlockCache;       // table/block_cache.hpp
 class PrefixExtractor;  // table/prefix_extractor.hpp
 class RateLimiter;      // table/rate_limiter.hpp
@@ -117,6 +123,19 @@ struct Options {
     CompressionType compression = kDefaultCompression;
     // zstd compression level (1 = fastest .. 22 = smallest).
     int zstd_level = 3;
+    // With zstd: train a dictionary of up to this many bytes from each new
+    // table's first data blocks, store it in the table, and compress every
+    // data block with it. Blocks are compressed one at a time, so small
+    // values repeat field names, prefixes and formats a single block can't
+    // exploit; a dictionary gives every block that shared context (16 KiB
+    // is a good start). 0 turns it off. Older builds can't read such
+    // tables.
+    size_t zstd_dict_bytes = 0;
+    // Raw data the dictionary is trained on: the table's first blocks up to
+    // this many bytes are held in memory until it is ready. 0 means 10 x
+    // zstd_dict_bytes, which compressed as well as 100 x in the benchmarks
+    // (docs/BENCHMARKS.md) and keeps training nearly free.
+    size_t zstd_max_train_bytes = 0;
     // Shared cache of uncompressed data blocks; null disables caching.
     std::shared_ptr<BlockCache> block_cache;
     // When set, the bloom filter also holds the prefix of every key in the

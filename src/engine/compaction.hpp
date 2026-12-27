@@ -60,6 +60,16 @@ struct CompactionOptions {
     // data that sits untouched in a level nobody compacts. Checked on every
     // compaction pick and every Options::periodic_work_interval.
     uint64_t periodic_compaction_seconds = 0;
+    // Codec for tables written to each level: entry n for level n, the last
+    // entry for every level past the list. Empty: table_options.compression
+    // everywhere. Typically none or snappy for the upper levels, which are
+    // rewritten often, and zstd further down. Tables already written keep
+    // their codec until compaction rewrites them.
+    std::vector<sstable::CompressionType> compression_per_level;
+    // Codec for compaction outputs with no data below them (the last
+    // non-empty level, where most of the data ends up), overriding
+    // compression_per_level there. Not used for flushes.
+    std::optional<sstable::CompressionType> bottommost_compression;
     // Compaction output is cut into tables of about this size.
     uint64_t target_file_size = 2 * 1024 * 1024;
     // CompactionStyle::kUniversal only (see column_family.hpp).
@@ -77,6 +87,18 @@ inline uint64_t MaxBytesForLevel(const CompactionOptions& options, int level) {
     uint64_t bytes = options.max_bytes_for_level_base;
     for (int l = 1; l < level; ++l) bytes *= static_cast<uint64_t>(options.level_size_multiplier);
     return bytes;
+}
+
+// The codec for a table written to `level` (see
+// CompactionOptions::compression_per_level and bottommost_compression);
+// `bottommost`: nothing lies below it.
+inline sstable::CompressionType CompressionForLevel(const CompactionOptions& options,
+                                                    sstable::CompressionType default_codec, int level,
+                                                    bool bottommost) {
+    if (bottommost && options.bottommost_compression) return *options.bottommost_compression;
+    const auto& per_level = options.compression_per_level;
+    if (per_level.empty()) return default_codec;
+    return per_level[std::min(static_cast<size_t>(std::max(level, 0)), per_level.size() - 1)];
 }
 
 // Size budget of each level of a leveled-style version.
@@ -146,12 +168,15 @@ struct Compaction {
     // Picked because its input was older than periodic_compaction_seconds:
     // it must rewrite the data, never just move the table.
     bool periodic = false;
+    // The output level has another codec than the input table was written
+    // with (CompactionOptions::compression_per_level): rewrite it.
+    bool recompress = false;
 
     // A single table that overlaps nothing in the output level can simply
     // be re-labelled with that level: no data needs to be rewritten.
     [[nodiscard]] bool IsTrivialMove() const {
-        return !universal && !deletion && !periodic && output_level != level && inputs[0].size() == 1 &&
-               inputs[1].empty();
+        return !universal && !deletion && !periodic && !recompress && output_level != level &&
+               inputs[0].size() == 1 && inputs[1].empty();
     }
 
     [[nodiscard]] uint64_t InputBytes() const {

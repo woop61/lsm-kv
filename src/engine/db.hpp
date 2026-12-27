@@ -211,6 +211,16 @@ struct Options {
     // (default on).
     bool paranoid_checks = false;
 
+    // Record a CRC32C of every new table file in the manifest (computed
+    // while the file is written, so it costs no extra read). VerifyChecksums()
+    // and BackupEngine then also compare each whole file against it, which
+    // catches what per-block checksums cannot: a truncated, extended or
+    // swapped file whose blocks are each intact. Tables written while it was
+    // off have no recorded checksum and are checked block by block only.
+    // Once a table with a checksum is in the manifest, builds older than
+    // this option can no longer open the database.
+    bool file_checksums = false;
+
     // Called on flushes, compactions, background errors, write stalls and
     // ingestion. See engine/listener.hpp for what a callback may do.
     std::vector<std::shared_ptr<EventListener>> listeners;
@@ -377,6 +387,9 @@ struct CheckpointInfo {
     size_t blob_files = 0;          // linked or copied like the tables
     size_t wal_files = 0;
     uint64_t wal_bytes = 0;
+    // Table file number -> recorded whole-file CRC32 (Options::file_checksums),
+    // for the tables that have one.
+    std::map<uint64_t, uint32_t> table_checksums;
 };
 
 // Thrown when writes are rejected because an earlier WAL write failed and
@@ -903,7 +916,8 @@ public:
                                                          std::string_view name) const;
 
     // Reads every block of every live table, verifying checksums and key
-    // order (see Options::paranoid_checks). Throws sstable::CorruptionError
+    // order (see Options::paranoid_checks), and compares each table that has
+    // a recorded whole-file checksum (Options::file_checksums) against it. Throws sstable::CorruptionError
     // naming the first damaged table, or std::system_error on an I/O error.
     void VerifyChecksums() const;
 
@@ -1002,6 +1016,11 @@ private:
     void ScheduleBackgroundWork();
     void BackgroundLoop(bool periodic);
     [[nodiscard]] uint64_t NowSeconds() const;
+    // cfd.table_options with the codec for a table written to `level`.
+    [[nodiscard]] sstable::Options TableOptionsForLevel(const ColumnFamilyData& cfd, int level, bool bottommost) const;
+    // Turns a trivial move into a rewrite when the table's codec differs
+    // from the one its new level uses.
+    void MarkRecompress(const ColumnFamilyData& cfd, const Version& version, Compaction& c) const;
     // One unit of background work: a flush pass or one compaction. Returns
     // false if there was nothing it could do.
     bool BackgroundWorkUnit();

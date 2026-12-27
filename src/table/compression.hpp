@@ -10,13 +10,16 @@
 #include "table/format.hpp"
 
 #include <cstddef>
+#include <new>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #ifdef KVSTORE_HAVE_SNAPPY
 #include <snappy.h>
 #endif
 #ifdef KVSTORE_HAVE_ZSTD
+#include <zdict.h>
 #include <zstd.h>
 #endif
 
@@ -126,6 +129,116 @@ private:
 #endif
 };
 
+// ---------------------------------------------------------------------------
+// zstd dictionaries (Options::zstd_dict_bytes)
+// ---------------------------------------------------------------------------
+
+// Trains a zstd dictionary of at most `dict_bytes` from `samples` (raw data
+// blocks). Empty when the build has no zstd or training fails (too few or
+// too uniform samples): the caller then compresses without one.
+inline std::string TrainZstdDictionary(const std::vector<std::string_view>& samples, size_t dict_bytes) {
+#ifdef KVSTORE_HAVE_ZSTD
+    if (samples.empty() || dict_bytes == 0) return {};
+    std::string joined;
+    std::vector<size_t> sizes;
+    sizes.reserve(samples.size());
+    for (std::string_view s : samples) {
+        joined.append(s);
+        sizes.push_back(s.size());
+    }
+    std::string dict(dict_bytes, '\0');
+    const size_t n = ZDICT_trainFromBuffer(dict.data(), dict.size(), joined.data(), sizes.data(),
+                                           static_cast<unsigned>(sizes.size()));
+    if (ZDICT_isError(n)) return {};
+    dict.resize(n);
+    return dict;
+#else
+    (void)samples;
+    (void)dict_bytes;
+    return {};
+#endif
+}
+
+// Compresses blocks with a dictionary (one per table being built).
+class ZstdDictCompressor {
+public:
+    ZstdDictCompressor(std::string_view dict, int level) {
+#ifdef KVSTORE_HAVE_ZSTD
+        cdict_ = ZSTD_createCDict(dict.data(), dict.size(), level);
+        cctx_ = ZSTD_createCCtx();
+        if (cdict_ == nullptr || cctx_ == nullptr) {
+            Free();
+            throw std::bad_alloc();
+        }
+#else
+        (void)dict;
+        (void)level;
+#endif
+    }
+    ~ZstdDictCompressor() { Free(); }
+    ZstdDictCompressor(const ZstdDictCompressor&) = delete;
+    ZstdDictCompressor& operator=(const ZstdDictCompressor&) = delete;
+
+    bool Compress(std::string_view input, std::string& output) {
+#ifdef KVSTORE_HAVE_ZSTD
+        output.resize(ZSTD_compressBound(input.size()));
+        const size_t n = ZSTD_compress_usingCDict(cctx_, output.data(), output.size(), input.data(), input.size(),
+                                                  cdict_);
+        if (ZSTD_isError(n)) return false;
+        output.resize(n);
+        return true;
+#else
+        (void)input;
+        (void)output;
+        return false;
+#endif
+    }
+
+private:
+    void Free() noexcept {
+#ifdef KVSTORE_HAVE_ZSTD
+        if (cdict_ != nullptr) ZSTD_freeCDict(cdict_);
+        if (cctx_ != nullptr) ZSTD_freeCCtx(cctx_);
+        cdict_ = nullptr;
+        cctx_ = nullptr;
+#endif
+    }
+#ifdef KVSTORE_HAVE_ZSTD
+    ZSTD_CDict* cdict_ = nullptr;
+    ZSTD_CCtx* cctx_ = nullptr;
+#endif
+};
+
+// Decompresses blocks written with a dictionary; one per open table, safe
+// to use from several threads at once (each thread has its own context).
+class ZstdDictDecompressor {
+public:
+    explicit ZstdDictDecompressor(std::string_view dict) : bytes_(dict.size()) {
+#ifdef KVSTORE_HAVE_ZSTD
+        ddict_ = ZSTD_createDDict(dict.data(), dict.size());
+        if (ddict_ == nullptr) throw std::bad_alloc();
+#endif
+    }
+    ~ZstdDictDecompressor() {
+#ifdef KVSTORE_HAVE_ZSTD
+        if (ddict_ != nullptr) ZSTD_freeDDict(ddict_);
+#endif
+    }
+    ZstdDictDecompressor(const ZstdDictDecompressor&) = delete;
+    ZstdDictDecompressor& operator=(const ZstdDictDecompressor&) = delete;
+
+    [[nodiscard]] size_t dict_bytes() const noexcept { return bytes_; }
+
+    // Throws CorruptionError when `input` doesn't decode (or no zstd).
+    [[nodiscard]] std::string Uncompress(std::string_view input) const;
+
+private:
+    size_t bytes_;
+#ifdef KVSTORE_HAVE_ZSTD
+    ZSTD_DDict* ddict_ = nullptr;
+#endif
+};
+
 // Largest uncompressed block a table can hold: one entry with the largest
 // value a write accepts (256 MiB, the WAL record limit) plus its key. A
 // block header claiming more is corrupt, and is rejected before anything
@@ -165,8 +278,16 @@ inline std::string Uncompress(CompressionType type, std::string_view input) {
                 size > kMaxUncompressedBlockSize) {
                 throw CorruptionError("corrupt zstd block header");
             }
+            // One decompression context per thread: creating one per block
+            // cost more than decompressing a 4 KiB block.
+            struct Context {
+                ZSTD_DCtx* ctx = ZSTD_createDCtx();
+                ~Context() { ZSTD_freeDCtx(ctx); }
+            };
+            thread_local Context context;
+            if (context.ctx == nullptr) throw std::bad_alloc();
             std::string out(static_cast<size_t>(size), '\0');
-            const size_t n = ZSTD_decompress(out.data(), out.size(), input.data(), input.size());
+            const size_t n = ZSTD_decompressDCtx(context.ctx, out.data(), out.size(), input.data(), input.size());
             if (ZSTD_isError(n) || n != out.size()) {
                 throw CorruptionError("corrupt zstd block");
             }
@@ -177,6 +298,29 @@ inline std::string Uncompress(CompressionType type, std::string_view input) {
         }
     }
     throw CorruptionError("unknown block compression type " + std::to_string(static_cast<int>(type)));
+}
+
+inline std::string ZstdDictDecompressor::Uncompress(std::string_view input) const {
+#ifdef KVSTORE_HAVE_ZSTD
+    const unsigned long long size = ZSTD_getFrameContentSize(input.data(), input.size());
+    if (size == ZSTD_CONTENTSIZE_ERROR || size == ZSTD_CONTENTSIZE_UNKNOWN || size > kMaxUncompressedBlockSize) {
+        throw CorruptionError("corrupt zstd block header");
+    }
+    struct Context {
+        ZSTD_DCtx* ctx = ZSTD_createDCtx();
+        ~Context() { ZSTD_freeDCtx(ctx); }
+    };
+    thread_local Context context;
+    if (context.ctx == nullptr) throw std::bad_alloc();
+    std::string out(static_cast<size_t>(size), '\0');
+    const size_t n = ZSTD_decompress_usingDDict(context.ctx, out.data(), out.size(), input.data(), input.size(),
+                                                ddict_);
+    if (ZSTD_isError(n) || n != out.size()) throw CorruptionError("corrupt zstd block (with dictionary)");
+    return out;
+#else
+    (void)input;
+    throw CorruptionError("block is zstd-compressed but this build has no zstd support");
+#endif
 }
 
 }  // namespace sstable

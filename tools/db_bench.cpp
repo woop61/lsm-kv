@@ -13,6 +13,7 @@
 //            [--blob_gc_force_threshold=1.0] [--filter_type=bloom|ribbon] [--bloom_bits=10]
 //            [--index_partition_size=0] [--cache_high_priority_ratio=0.5] [--wal_compression=none|snappy|zstd]
 //            [--fifo_allow_compaction=false] [--dynamic_level_bytes=false] [--periodic_compaction_seconds=0]
+//            [--zstd_dict_bytes=0] [--zstd_max_train_bytes=0] [--bottommost_compression=none|snappy|zstd] [--value_kind=random|json] [--file_checksums=false]
 //            [--readahead_size=0] [--compaction_readahead_size=0] [--max_auto_readahead_size=262144]
 //
 // The write triggers default to 8 / 12, and for universal style to the
@@ -107,6 +108,11 @@ struct Config {
     size_t index_partition_size = 0;
     double cache_high_priority_ratio = 0.5;
     bool dynamic_level_bytes = false;
+    size_t zstd_dict_bytes = 0;
+    bool file_checksums = false;
+    size_t zstd_max_train_bytes = 0;
+    bool json_values = false;
+    std::optional<sstable::CompressionType> bottommost_compression;
     size_t readahead_size = 0;
     size_t compaction_readahead_size = 0;
     size_t max_auto_readahead_size = 256 * 1024;
@@ -121,12 +127,30 @@ std::string Key(uint64_t k) {
     return buf;
 }
 
-// A pool of half-compressible bytes values are cut from.
+// A pool of bytes values are cut from: half-compressible random bytes, or
+// (--value_kind=json) JSON records whose field names and formats repeat
+// across values, as in a typical document store.
 class ValueGenerator {
 public:
-    explicit ValueGenerator(size_t value_size) : value_size_(value_size) {
+    explicit ValueGenerator(size_t value_size, bool json = false) : value_size_(value_size) {
         std::mt19937 rng(301);
+        static constexpr const char* kCountries[] = {"DE", "US", "FR", "JP", "BR", "IN", "GB", "SE"};
+        static constexpr const char* kPlans[] = {"free", "pro", "team", "enterprise"};
         while (data_.size() < std::max<size_t>(1 << 20, value_size * 4)) {
+            if (json) {
+                auto next = [&rng](unsigned n) { return static_cast<unsigned>(rng() % n); };
+                const unsigned id = next(10000000);
+                char record[320];
+                std::snprintf(record, sizeof(record),
+                              "{\"user_id\":%u,\"name\":\"user_%u\",\"email\":\"user%u@example.com\","
+                              "\"country\":\"%s\",\"plan\":\"%s\",\"created_at\":\"2026-%02u-%02uT%02u:%02u:%02uZ\","
+                              "\"score\":%u.%03u,\"active\":%s}",
+                              id, id, id, kCountries[next(8)], kPlans[next(4)], 1 + next(12), 1 + next(28),
+                              next(24), next(60), next(60), next(100), next(1000),
+                              next(2) ? "true" : "false");
+                data_ += record;
+                continue;
+            }
             std::string piece(100, '\0');
             for (size_t i = 0; i < 50; ++i) piece[i] = static_cast<char>(' ' + rng() % 95);
             for (size_t i = 50; i < 100; ++i) piece[i] = piece[i % 10];
@@ -228,6 +252,10 @@ private:
         o.compaction.style = c_.compaction_style;
         o.compaction.level0_file_num_compaction_trigger = c_.level0_trigger;
         o.compaction.level_compaction_dynamic_level_bytes = c_.dynamic_level_bytes;
+        o.compaction.bottommost_compression = c_.bottommost_compression;
+        o.table_options.zstd_dict_bytes = c_.zstd_dict_bytes;
+        o.file_checksums = c_.file_checksums;
+        o.table_options.zstd_max_train_bytes = c_.zstd_max_train_bytes;
         o.compaction_readahead_size = c_.compaction_readahead_size;
         o.table_options.max_auto_readahead_size = c_.max_auto_readahead_size;
         o.compaction.periodic_compaction_seconds = c_.periodic_compaction_seconds;
@@ -263,7 +291,7 @@ private:
     ColumnFamilyHandle* CfOf(uint64_t k) const { return cfs_[k % cfs_.size()]; }
 
     Result Ingest() {
-        ValueGenerator gen(c_.value_size);
+        ValueGenerator gen(c_.value_size, c_.json_values);
         Result r;
         const fs::path staging = c_.db.string() + "-ingest";
         fs::remove_all(staging);
@@ -293,7 +321,7 @@ private:
 
     Result TxnRandom(int t) {
         std::mt19937_64 rng(4000 + static_cast<uint64_t>(t));
-        ValueGenerator gen(c_.value_size);
+        ValueGenerator gen(c_.value_size, c_.json_values);
         const WriteOptions wo{.sync = c_.sync};
         auto txn = db_->BeginTransaction(wo);
         Result r;
@@ -321,7 +349,7 @@ private:
 
     Result Fill(bool random, uint64_t n) {
         std::mt19937_64 rng(1000);
-        ValueGenerator gen(c_.value_size);
+        ValueGenerator gen(c_.value_size, c_.json_values);
         const WriteOptions wo{.sync = c_.sync};
         Result r;
         for (uint64_t i = 0; i < n; ++i) {
@@ -629,6 +657,7 @@ int main(int argc, char** argv) {
                     "         [--blob_gc_force_threshold=1.0] [--filter_type=bloom|ribbon] [--bloom_bits=10]\n"
                     "         [--index_partition_size=0] [--cache_high_priority_ratio=0.5] [--wal_compression=none|snappy|zstd]\n"
                     "         [--fifo_allow_compaction=false] [--dynamic_level_bytes=false] [--periodic_compaction_seconds=0]\n"
+                    "         [--zstd_dict_bytes=0] [--zstd_max_train_bytes=0] [--bottommost_compression=none|snappy|zstd] [--value_kind=random|json] [--file_checksums=false]\n"
                     "         [--readahead_size=0] [--compaction_readahead_size=0] [--max_auto_readahead_size=262144]\n"
                     "Other benchmark names: multireadrandom, readmissing, prefixscan, prefixmiss, mergerandom,\n"
                     "readwhilecompacting, compact, ingest, txnrandom (see the top of tools/db_bench.cpp).\n");
@@ -688,6 +717,17 @@ int main(int argc, char** argv) {
         c.cache_high_priority_ratio = std::stod(flags.Str("cache_high_priority_ratio", "0.5"));
         c.fifo_allow_compaction = flags.Bool("fifo_allow_compaction", false);
         c.dynamic_level_bytes = flags.Bool("dynamic_level_bytes", false);
+        c.zstd_dict_bytes = static_cast<size_t>(flags.Int("zstd_dict_bytes", 0));
+        c.file_checksums = flags.Bool("file_checksums", false);
+        c.zstd_max_train_bytes = static_cast<size_t>(flags.Int("zstd_max_train_bytes", 0));
+        if (const std::string kind = flags.Str("value_kind", "random"); kind == "json") {
+            c.json_values = true;
+        } else if (kind != "random") {
+            throw std::invalid_argument("unknown --value_kind " + kind);
+        }
+        if (const std::string b = flags.Str("bottommost_compression", ""); !b.empty()) {
+            c.bottommost_compression = ParseCompression(b);
+        }
         c.readahead_size = static_cast<size_t>(flags.Int("readahead_size", 0));
         c.compaction_readahead_size = static_cast<size_t>(flags.Int("compaction_readahead_size", 0));
         c.max_auto_readahead_size = static_cast<size_t>(flags.Int("max_auto_readahead_size", 256 * 1024));

@@ -239,6 +239,10 @@ BackupStats BackupEngine::CreateNewBackup(DB& db) {
             }
             const uint64_t size = fs::file_size(path);
             const auto sum = fileutil::FileChecksum(path);
+            if (auto it = cp.table_checksums.find(*number); it != cp.table_checksums.end() && it->second != sum.crc32c) {
+                throw BackupCorruptionError("table " + name +
+                                            " does not match the checksum the database recorded for it");
+            }
             const std::string shared_name = SharedName(*number, sum.crc, sum.bytes, SharedExtension(name));
             bool have = false;
             auto [lo, hi] = shared.equal_range({*number, size});

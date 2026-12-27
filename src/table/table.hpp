@@ -140,6 +140,9 @@ public:
         if (auto props = block(kPropertiesBlockName)) {
             table->properties_ = DecodeMetaBlock(*props);
         }
+        if (auto dict = block(kCompressionDictBlockName)) {
+            table->dictionary_ = std::make_unique<ZstdDictDecompressor>(*dict);
+        }
         auto partitioned_filter = table->properties_.find(kPropPartitionedFilter);
         table->partitioned_filter_ = table->partitioned_index_ && partitioned_filter != table->properties_.end() &&
                                      partitioned_filter->second == "1";
@@ -322,10 +325,14 @@ public:
         return filter::KeyMayMatch(prefix, filter_);
     }
 
-    // Index and filter bytes held in memory while the table is open (with a
-    // partitioned index, the top-level index only; partitions live in the
-    // block cache).
-    [[nodiscard]] size_t PinnedMetadataBytes() const noexcept { return index_block_->size() + filter_.size(); }
+    // Index, filter and dictionary bytes held in memory while the table is
+    // open (with a partitioned index, the top-level index only; partitions
+    // live in the block cache).
+    [[nodiscard]] size_t PinnedMetadataBytes() const noexcept {
+        return index_block_->size() + filter_.size() + (dictionary_ ? dictionary_->dict_bytes() : 0);
+    }
+    // Size of the zstd dictionary the table's blocks use (0: none).
+    [[nodiscard]] size_t DictionaryBytes() const noexcept { return dictionary_ ? dictionary_->dict_bytes() : 0; }
     [[nodiscard]] bool HasPartitionedIndex() const noexcept { return partitioned_index_; }
     [[nodiscard]] bool HasPartitionedFilter() const noexcept { return partitioned_filter_; }
     [[nodiscard]] bool HasFilter() const noexcept { return partitioned_filter_ || !filter_.empty(); }
@@ -575,6 +582,13 @@ private:
             data.resize(n);
             return data;
         }
+        if (raw_type == kBlockTypeZstdWithDictionary) {
+            if (!dictionary_) {
+                throw CorruptionError("block compressed with a dictionary the table lacks in " +
+                                      file_->path().string());
+            }
+            return dictionary_->Uncompress(std::string_view(data.data(), n));
+        }
         if (raw_type > static_cast<uint8_t>(CompressionType::kZstd)) {
             throw CorruptionError("unknown block compression type in " + file_->path().string());
         }
@@ -637,6 +651,7 @@ private:
     bool filter_whole_keys_ = true;        // v1 filters always hold whole keys
     bool prefix_filter_matches_ = false;   // filter holds the current extractor's prefixes
     MetaMap properties_;
+    std::unique_ptr<ZstdDictDecompressor> dictionary_;  // tables written with Options::zstd_dict_bytes
     RangeTombstonesRef range_tombstones_;
     uint64_t cache_id_ = 0;
 };
