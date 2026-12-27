@@ -58,7 +58,10 @@ An embedded key-value store for C++20, built as a log-structured merge tree
   the cache keeps a high-priority share for those partitions, so data
   blocks don't push them out. Scans and compactions read ahead in larger
   chunks once they read a table front to back.
-- **Range deletes, batched reads and merges.** `DeleteRange` removes a key
+- **Range deletes, single deletes, batched reads and merges.** `SingleDelete`
+  is for keys that are put once and deleted once (queues, index entries): the
+  tombstone and its put vanish together in the first compaction that sees
+  both, so scans don't keep stepping over tombstones. `DeleteRange` removes a key
   range with one tombstone; `DeleteFilesInRange` also gives the space back
   at once by dropping the tables inside the range. `MultiGet` reads many keys from one consistent
   view. `Merge` does read-modify-write (counters, appends) without reading
@@ -213,6 +216,7 @@ every option and method.
 | `table_options.filter_type` | `kBloom` | `kRibbon`: the false positive rate of a Bloom filter with `bloom_bits_per_key` in about 25% less space, for more CPU while building tables. Both kinds are read whatever this says. |
 | `compaction.*` | | Style (`kLevel`, `kUniversal` or `kFifo`), L0 trigger (in universal style: the most sorted runs), level size budget and multiplier, target file size, `universal.*` (size ratio, merge width, size amplification limit) and `fifo.*` (`max_table_files_size`, `ttl_seconds`, `allow_compaction` to merge small level-0 tables); see [`column_family.hpp`](src/engine/column_family.hpp). |
 | `compaction.level_compaction_dynamic_level_bytes` | off | Leveled style: budget the levels from the last one up (each level 1/multiplier of the one below), and compact level 0 straight into the first level in use. About 90% of the data then sits in the last level; in the benchmark, 3M random overwrites took 240 MB on disk instead of 328 MB. Can be switched either way at any time. Recommended for new databases. |
+| `compaction.priority` | `kRoundRobin` | Leveled style: which table of an over-budget level to compact. `kMinOverlappingRatio` takes the one that overlaps the least data in the next level relative to its size: compactions wrote 12-25% fewer bytes and random writes ran 8-16% faster in the benchmarks. Recommended for new databases; can change at any time. |
 | `compaction.periodic_compaction_seconds` | 0 (off) | Leveled style: rewrite tables written longer ago than this, so tombstones, compaction filters (TTL) and blob GC reach data in levels nobody compacts. While on, compaction outputs record their write time in the manifest (older builds can't read such a manifest). |
 | `ReadOptions::readahead_size` / `compaction_readahead_size` | 0 (automatic) | Bytes read at a time while scanning a table. Automatic readahead starts after two back-to-back block reads, at 8 KiB doubling up to `table_options.max_auto_readahead_size` (256 KiB, 0 = off). On local disks the OS already reads ahead; set 1-2 MiB on network block storage. |
 | `max_subcompactions` | 1 | Split one large compaction into up to this many key ranges compacted in parallel. |
@@ -231,7 +235,7 @@ every option and method.
 | `listeners` | none | [`EventListener`](src/engine/listener.hpp)s called on flushes, compactions, background errors, write stalls and ingestion. |
 | `enable_latency_stats` | on | Latency histograms (two clock reads per call). |
 | `WriteOptions::disable_wal` | off | Skip the WAL for a write: faster, but lost on a crash or close until the memtable is flushed. |
-| `rate_limiter` | none | `std::make_shared<sstable::RateLimiter>(bytes_per_sec)`. Charged for compaction reads and writes only. Adjustable at runtime, and can be shared between DBs. |
+| `rate_limiter` | none | `std::make_shared<sstable::RateLimiter>(bytes_per_sec)`. Charged for compaction reads and writes only. Adjustable at runtime, and can be shared between DBs. Pass `auto_tuned = true` (third argument) to make the rate a ceiling: the limiter then moves between 1/20 of it and all of it, by how often compaction runs the bucket dry. |
 
 ## Errors and durability
 
@@ -386,7 +390,10 @@ the filters answer). `--compaction_style=fifo` (with
 `--enable_blob_files` (with `--blob_gc_force_threshold`) and
 `--filter_type=ribbon` select the newer engine modes; `--bottommost_compression`,
 `--zstd_dict_bytes`, `--file_checksums` and `--value_kind=json` (compressible
-records) the compression and checksum options.
+records) the compression and checksum options; `--compaction_pri` and
+`--rate_limiter_auto_tuned` the compaction settings. `queue` pushes and pops
+a FIFO queue (`--queue_window`, `--single_delete`, `--queue_background` for
+other data below it) and reports how long finding its head takes.
 
 [docs/BENCHMARKS.md](docs/BENCHMARKS.md) has measured numbers and what they
 mean: MultiGet, prefix bloom filters (seeks to absent prefixes are 4.5x
@@ -394,7 +401,9 @@ faster), merge throughput, how accurately the compaction rate limiter
 holds its rate, the three compaction styles side by side, what
 subcompactions do to a full compaction, blob files for 4 KiB values and
 their garbage collection settings, ribbon against Bloom filters, FIFO
-with and without merging, and compression per level and with dictionaries.
+with and without merging, compression per level and with dictionaries,
+compaction priority, SingleDelete on a queue, and the auto-tuned rate
+limiter.
 
 ## License
 
