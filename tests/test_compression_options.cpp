@@ -38,11 +38,11 @@ std::string Key(int i) {
 std::string Record(int i) {
     static constexpr const char* kCountries[] = {"DE", "US", "FR", "JP", "BR", "IN"};
     std::mt19937 rng(static_cast<uint32_t>(i));
+    auto next = [&rng](unsigned n) { return static_cast<unsigned>(rng() % n); };
     char buf[256];
     std::snprintf(buf, sizeof(buf),
                   R"({"user_id":%d,"email":"user%u@example.com","country":"%s","created_at":"2026-%02u-%02uT%02u:00:00Z","score":%u})",
-                  i, rng() % 1000000, kCountries[rng() % 6], 1 + rng() % 12, 1 + rng() % 28, rng() % 24,
-                  rng() % 100000);
+                  i, next(1000000), kCountries[next(6)], 1 + next(12), 1 + next(28), next(24), next(100000));
     return buf;
 }
 
@@ -103,7 +103,9 @@ TEST(CompressionPerLevelTest, TablesGetTheCodecOfTheLevelTheyAreWrittenTo) {
     EXPECT_EQ(codecs[0], std::set<std::string>{"none"}) << "flushes use level 0's codec";
     EXPECT_EQ(codecs[deepest], std::set<std::string>{"zstd"});
     for (int level = 1; level < deepest; ++level) {
-        if (codecs.contains(level)) EXPECT_TRUE(codecs[level].contains("snappy")) << "level " << level;
+        if (codecs.contains(level)) {
+            EXPECT_TRUE(codecs[level].contains("snappy")) << "level " << level;
+        }
     }
 
     // Change at runtime: new tables follow (older level-0 tables keep

@@ -22,7 +22,19 @@ enum class ValueType : uint8_t {
     // blob::BlobIndex (see engine/blob.hpp). Only in tables, written by
     // flushes and compactions; never in a write batch, WAL or memtable.
     kTypeBlobIndex = 0x03,
+    // A tombstone for a key that is only ever Put and SingleDeleted, one put
+    // per tombstone (DB::SingleDelete): it and the put it deletes cancel out
+    // as soon as a compaction sees both in one snapshot stripe, instead of
+    // the tombstone travelling down to the last level (see KeyCompactor).
+    // Readers treat it like kTypeDeletion. Builds older than it reject WALs
+    // and tables holding it.
+    kTypeSingleDeletion = 0x07,
 };
+
+// Point tombstones: kTypeDeletion and kTypeSingleDeletion.
+inline constexpr bool IsPointDeletion(ValueType t) {
+    return t == ValueType::kTypeDeletion || t == ValueType::kTypeSingleDeletion;
+}
 
 // The type to seek with: among entries with the same user key and sequence
 // number the highest type sorts first, so (key, seq, kValueTypeForSeek) is
@@ -32,6 +44,7 @@ inline constexpr ValueType kValueTypeForSeek = ValueType::kTypeRangeDeletion;
 // Types a table entry may carry: the write types plus blob indexes.
 inline bool IsKnownTableValueType(uint8_t raw) {
     return raw <= static_cast<uint8_t>(ValueType::kTypeBlobIndex) ||
+           raw == static_cast<uint8_t>(ValueType::kTypeSingleDeletion) ||
            raw == static_cast<uint8_t>(ValueType::kTypeRangeDeletion);
 }
 
@@ -40,6 +53,7 @@ inline bool IsKnownValueType(uint8_t raw) {
     return raw == static_cast<uint8_t>(ValueType::kTypeDeletion) ||
            raw == static_cast<uint8_t>(ValueType::kTypeValue) ||
            raw == static_cast<uint8_t>(ValueType::kTypeMerge) ||
+           raw == static_cast<uint8_t>(ValueType::kTypeSingleDeletion) ||
            raw == static_cast<uint8_t>(ValueType::kTypeRangeDeletion);
 }
 

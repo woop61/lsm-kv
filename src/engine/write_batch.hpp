@@ -45,6 +45,8 @@ public:
 
     void Put(std::string_view key, std::string_view value) { Add(0, ValueType::kTypeValue, key, value); }
     void Delete(std::string_view key) { Add(0, ValueType::kTypeDeletion, key, {}); }
+    // See DB::SingleDelete.
+    void SingleDelete(std::string_view key) { Add(0, ValueType::kTypeSingleDeletion, key, {}); }
     // A merge operand for `key` (see DB::Merge).
     void Merge(std::string_view key, std::string_view operand) { Add(0, ValueType::kTypeMerge, key, operand); }
     // Deletes every key in [begin, end). Throws std::invalid_argument if
@@ -59,6 +61,9 @@ public:
         Add(Id(cf), ValueType::kTypeValue, key, value);
     }
     void Delete(const ColumnFamilyHandle* cf, std::string_view key) { Add(Id(cf), ValueType::kTypeDeletion, key, {}); }
+    void SingleDelete(const ColumnFamilyHandle* cf, std::string_view key) {
+        Add(Id(cf), ValueType::kTypeSingleDeletion, key, {});
+    }
     void Merge(const ColumnFamilyHandle* cf, std::string_view key, std::string_view operand) {
         Add(Id(cf), ValueType::kTypeMerge, key, operand);
     }

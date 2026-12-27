@@ -628,6 +628,20 @@ public:
     void Put(const WriteOptions& options, ColumnFamilyHandle* column_family, std::string_view key,
              std::string_view value);
     void Delete(const WriteOptions& options, ColumnFamilyHandle* column_family, std::string_view key);
+    // Deletes `key` like Delete, for keys used in strict put / delete
+    // cycles: queue entries, index entries, anything inserted once and
+    // removed once. The contract: the key is never written with Delete,
+    // DeleteRange or Merge, and gets at most one Put between SingleDeletes
+    // (Put, SingleDelete, Put, SingleDelete, ... is fine). In return, the
+    // tombstone and the put it deletes vanish together in the first
+    // compaction that sees both in one snapshot stripe, even with older
+    // data below, where a Delete would have to travel on to the last level;
+    // scans over recently emptied ranges stop paying for tombstones early.
+    // Reads treat it exactly like Delete. If the contract is broken, an
+    // older version of the key may reappear. Older builds can't read a WAL
+    // or table that holds a SingleDelete.
+    void SingleDelete(const WriteOptions& options, std::string_view key);
+    void SingleDelete(const WriteOptions& options, ColumnFamilyHandle* column_family, std::string_view key);
     void Merge(const WriteOptions& options, ColumnFamilyHandle* column_family, std::string_view key,
                std::string_view operand);
     void DeleteRange(const WriteOptions& options, ColumnFamilyHandle* column_family, std::string_view begin,

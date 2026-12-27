@@ -4,7 +4,7 @@
 //            [--num=200000] [--reads=N] [--value_size=100] [--compression=default|none|snappy|zstd]
 //            [--cache_size=8388608] [--write_buffer_size=4194304] [--threads=1] [--sync=false]
 //            [--db=DIR] [--use_existing_db=false] [--batch_size=32] [--prefix_len=0]
-//            [--prefix_bloom=true] [--compaction_rate=0] [--max_background_compactions=2]
+//            [--prefix_bloom=true] [--compaction_rate=0] [--rate_limiter_auto_tuned=false] [--max_background_compactions=2]
 //            [--compaction_style=level|universal|fifo] [--level0_file_num_compaction_trigger=4]
 //            [--level0_slowdown_writes_trigger=N] [--level0_stop_writes_trigger=N]
 //            [--fifo_max_table_files_size=1073741824] [--fifo_ttl=0]
@@ -12,8 +12,8 @@
 //            [--enable_blob_files=false] [--min_blob_size=4096] [--blob_gc_age_cutoff=0.25]
 //            [--blob_gc_force_threshold=1.0] [--filter_type=bloom|ribbon] [--bloom_bits=10]
 //            [--index_partition_size=0] [--cache_high_priority_ratio=0.5] [--wal_compression=none|snappy|zstd]
-//            [--fifo_allow_compaction=false] [--dynamic_level_bytes=false] [--periodic_compaction_seconds=0]
-//            [--zstd_dict_bytes=0] [--zstd_max_train_bytes=0] [--bottommost_compression=none|snappy|zstd] [--value_kind=random|json] [--file_checksums=false]
+//            [--fifo_allow_compaction=false] [--dynamic_level_bytes=false] [--compaction_pri=round_robin|min_overlapping_ratio] [--periodic_compaction_seconds=0]
+//            [--zstd_dict_bytes=0] [--zstd_max_train_bytes=0] [--bottommost_compression=none|snappy|zstd] [--value_kind=random|json] [--file_checksums=false] [--single_delete=false] [--queue_window=10000] [--queue_background=0]
 //            [--readahead_size=0] [--compaction_readahead_size=0] [--max_auto_readahead_size=262144]
 //
 // The write triggers default to 8 / 12, and for universal style to the
@@ -90,6 +90,7 @@ struct Config {
     size_t prefix_len = 0;          // 0 = no prefix extractor
     bool prefix_bloom = true;       // false: same prefix seeks, no extractor (baseline)
     uint64_t compaction_rate = 0;   // bytes/s; 0 = no limiter
+    bool rate_limiter_auto_tuned = false;  // --compaction_rate is then the ceiling
     int max_background_compactions = 2;
     CompactionStyle compaction_style = CompactionStyle::kLevel;
     int level0_trigger = 4;
@@ -108,8 +109,12 @@ struct Config {
     size_t index_partition_size = 0;
     double cache_high_priority_ratio = 0.5;
     bool dynamic_level_bytes = false;
+    CompactionPriority compaction_pri = CompactionPriority::kRoundRobin;
     size_t zstd_dict_bytes = 0;
     bool file_checksums = false;
+    bool single_delete = false;
+    uint64_t queue_window = 10000;
+    uint64_t queue_background = 0;
     size_t zstd_max_train_bytes = 0;
     bool json_values = false;
     std::optional<sstable::CompressionType> bottommost_compression;
@@ -215,6 +220,8 @@ public:
                 r = MergeRandom();
             } else if (name == "readwhilecompacting") {
                 r = ReadWhileCompacting();
+            } else if (name == "queue") {
+                r = Queue();
             } else if (name == "ingest") {
                 r = Ingest();
             } else if (name == "txnrandom") {
@@ -230,6 +237,14 @@ public:
             Report(name, r, secs, stats_before);
             if (name == "txnrandom") {
                 std::printf("    %llu conflicts retried\n", static_cast<unsigned long long>(conflicts_.load()));
+            }
+            if (limiter_ && limiter_->IsAutoTuned()) {
+                const auto ls = limiter_->GetStats();
+                std::printf("    rate limiter: now %llu KB/s (%llu steps up, %llu down so far), %.1f s waited\n",
+                            static_cast<unsigned long long>(limiter_->GetBytesPerSecond() / 1024),
+                            static_cast<unsigned long long>(ls.rate_increases),
+                            static_cast<unsigned long long>(ls.rate_decreases),
+                            std::chrono::duration<double>(ls.wait_time).count());
             }
         }
         db_.reset();
@@ -252,6 +267,7 @@ private:
         o.compaction.style = c_.compaction_style;
         o.compaction.level0_file_num_compaction_trigger = c_.level0_trigger;
         o.compaction.level_compaction_dynamic_level_bytes = c_.dynamic_level_bytes;
+        o.compaction.priority = c_.compaction_pri;
         o.compaction.bottommost_compression = c_.bottommost_compression;
         o.table_options.zstd_dict_bytes = c_.zstd_dict_bytes;
         o.file_checksums = c_.file_checksums;
@@ -274,7 +290,8 @@ private:
         o.create_missing_column_families = true;
         if (c_.prefix_len > 0 && c_.prefix_bloom) o.prefix_extractor = sstable::NewFixedPrefixExtractor(c_.prefix_len);
         if (c_.compaction_rate > 0) {
-            limiter_ = std::make_shared<sstable::RateLimiter>(c_.compaction_rate);
+            limiter_ = std::make_shared<sstable::RateLimiter>(c_.compaction_rate, std::chrono::milliseconds(100),
+                                                              c_.rate_limiter_auto_tuned);
             o.rate_limiter = limiter_;
         }
         std::vector<ColumnFamilyDescriptor> descriptors;
@@ -482,6 +499,66 @@ private:
         return r;
     }
 
+    // A FIFO queue under "q" keys: push the next key, pop (delete) the one
+    // --queue_window pushes older, and every 64 pushes look at the head
+    // with a fresh iterator, which has to step over the tombstones of
+    // everything popped that compaction hasn't removed yet.
+    Result Queue() {
+        const WriteOptions wo{.sync = c_.sync};
+        const uint64_t window = std::max<uint64_t>(c_.queue_window, 1);
+        ReadOptions ro;
+        ro.lower_bound = "q";
+        ro.upper_bound = "r";
+        ValueGenerator gen(c_.value_size, c_.json_values);
+        // Other rows around the queue ("p..." and "r..."), compacted into
+        // the levels below. In every level one table holds both the last
+        // "p" and the first "r" keys, so its key range spans the whole
+        // queue: compactions of the queue then always have data below them,
+        // as when a queue shares a keyspace with data that stays.
+        if (c_.queue_background > 0) {
+            std::mt19937_64 rng(7000);
+            for (uint64_t j = 0; j < c_.queue_background; ++j) {
+                const char* prefix = rng() % 2 == 0 ? "p" : "r";
+                db_->Put(wo, prefix + Key(rng() % std::max<uint64_t>(c_.num, 1)), gen.Next());
+            }
+            db_->CompactRange(std::nullopt, std::nullopt);
+        }
+        Result r;
+        double head_micros = 0;
+        uint64_t heads = 0;
+        for (uint64_t i = 0; i < c_.num; ++i) {
+            const std::string key = "q" + Key(i);
+            const std::string_view value = gen.Next();
+            db_->Put(wo, key, value);
+            r.bytes += key.size() + value.size();
+            if (i >= window) {
+                const std::string old = "q" + Key(i - window);
+                if (c_.single_delete) {
+                    db_->SingleDelete(wo, old);
+                } else {
+                    db_->Delete(wo, old);
+                }
+            }
+            if (i % 64 == 63) {
+                const auto t0 = std::chrono::steady_clock::now();
+                auto it = db_->NewIterator(ro);
+                it->SeekToFirst();
+                const std::string want = "q" + Key(i >= window ? i - window + 1 : 0);
+                if (!it->Valid() || it->key() != want) {
+                    std::fprintf(stderr, "queue head is %s, want %s\n",
+                                 it->Valid() ? std::string(it->key()).c_str() : "<none>", want.c_str());
+                    std::exit(1);
+                }
+                head_micros += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+                ++heads;
+            }
+        }
+        r.ops = c_.num;
+        user_bytes_ += r.bytes;
+        queue_head_micros_ = heads > 0 ? head_micros / static_cast<double>(heads) : 0;
+        return r;
+    }
+
     Result ReadWhileCompacting() {
         std::atomic<bool> done{false};
         const auto start = std::chrono::steady_clock::now();
@@ -541,7 +618,12 @@ private:
             name == "prefixmiss" || name == "readwhilecompacting") {
             extra << " (" << r.found << " of " << r.ops << " found)";
         }
-        if (name.rfind("fill", 0) == 0 || name == "overwrite" || name == "mergerandom") {
+        if (name == "queue") {
+            char head[64];
+            std::snprintf(head, sizeof(head), ", head lookup %.1f us on average", queue_head_micros_);
+            extra << head;
+        }
+        if (name.rfind("fill", 0) == 0 || name == "overwrite" || name == "mergerandom" || name == "queue") {
             const auto bg_start = std::chrono::steady_clock::now();
             db_->WaitForBackgroundWork();
             const double bg = std::chrono::duration<double>(std::chrono::steady_clock::now() - bg_start).count();
@@ -607,7 +689,7 @@ private:
                         c_.prefix_bloom ? "prefix extractor + prefix bloom filters" : "no extractor, checked by hand");
         }
         if (c_.compaction_rate > 0) {
-            std::printf("Rate limit:  compaction at %llu KB/s\n",
+            std::printf("Rate limit:  compaction at %s%llu KB/s\n", c_.rate_limiter_auto_tuned ? "auto-tuned, at most " : "",
                         static_cast<unsigned long long>(c_.compaction_rate / 1024));
         }
         std::printf("------------------------------------------------\n");
@@ -618,6 +700,7 @@ private:
     std::atomic<uint64_t> conflicts_{0};
     std::shared_ptr<sstable::RateLimiter> limiter_;
     std::vector<ColumnFamilyHandle*> cfs_;
+    double queue_head_micros_ = 0;
     uint64_t user_bytes_ = 0;  // written by fill benchmarks since Open (for write amplification)
 
 public:
@@ -648,7 +731,7 @@ int main(int argc, char** argv) {
                     "         [--compression=default|none|snappy|zstd] [--cache_size=8388608]\n"
                     "         [--write_buffer_size=4194304] [--threads=1] [--sync=false]\n"
                     "         [--db=DIR] [--use_existing_db=false] [--batch_size=32] [--prefix_len=0]\n"
-                    "         [--prefix_bloom=true] [--compaction_rate=0] [--max_background_compactions=2]\n"
+                    "         [--prefix_bloom=true] [--compaction_rate=0] [--rate_limiter_auto_tuned=false] [--max_background_compactions=2]\n"
                     "         [--compaction_style=level|universal|fifo] [--level0_file_num_compaction_trigger=4]\n"
                     "         [--level0_slowdown_writes_trigger=N] [--level0_stop_writes_trigger=N]\n"
                     "         [--fifo_max_table_files_size=1073741824] [--fifo_ttl=0]\n"
@@ -656,8 +739,8 @@ int main(int argc, char** argv) {
                     "         [--enable_blob_files=false] [--min_blob_size=4096] [--blob_gc_age_cutoff=0.25]\n"
                     "         [--blob_gc_force_threshold=1.0] [--filter_type=bloom|ribbon] [--bloom_bits=10]\n"
                     "         [--index_partition_size=0] [--cache_high_priority_ratio=0.5] [--wal_compression=none|snappy|zstd]\n"
-                    "         [--fifo_allow_compaction=false] [--dynamic_level_bytes=false] [--periodic_compaction_seconds=0]\n"
-                    "         [--zstd_dict_bytes=0] [--zstd_max_train_bytes=0] [--bottommost_compression=none|snappy|zstd] [--value_kind=random|json] [--file_checksums=false]\n"
+                    "         [--fifo_allow_compaction=false] [--dynamic_level_bytes=false] [--compaction_pri=round_robin|min_overlapping_ratio] [--periodic_compaction_seconds=0]\n"
+                    "         [--zstd_dict_bytes=0] [--zstd_max_train_bytes=0] [--bottommost_compression=none|snappy|zstd] [--value_kind=random|json] [--file_checksums=false] [--single_delete=false] [--queue_window=10000] [--queue_background=0]\n"
                     "         [--readahead_size=0] [--compaction_readahead_size=0] [--max_auto_readahead_size=262144]\n"
                     "Other benchmark names: multireadrandom, readmissing, prefixscan, prefixmiss, mergerandom,\n"
                     "readwhilecompacting, compact, ingest, txnrandom (see the top of tools/db_bench.cpp).\n");
@@ -683,6 +766,7 @@ int main(int argc, char** argv) {
         c.prefix_len = static_cast<size_t>(flags.Int("prefix_len", 0));
         c.prefix_bloom = flags.Bool("prefix_bloom", true);
         c.compaction_rate = static_cast<uint64_t>(flags.Int("compaction_rate", 0));
+        c.rate_limiter_auto_tuned = flags.Bool("rate_limiter_auto_tuned", false);
         c.max_background_compactions = static_cast<int>(flags.Int("max_background_compactions", 2));
         const std::string style = flags.Str("compaction_style", "level");
         if (style == "universal") {
@@ -717,8 +801,17 @@ int main(int argc, char** argv) {
         c.cache_high_priority_ratio = std::stod(flags.Str("cache_high_priority_ratio", "0.5"));
         c.fifo_allow_compaction = flags.Bool("fifo_allow_compaction", false);
         c.dynamic_level_bytes = flags.Bool("dynamic_level_bytes", false);
+        if (const std::string pri = flags.Str("compaction_pri", "round_robin"); pri == "min_overlapping_ratio") {
+            c.compaction_pri = CompactionPriority::kMinOverlappingRatio;
+        } else if (pri != "round_robin") {
+            std::fprintf(stderr, "unknown --compaction_pri=%s\n", pri.c_str());
+            return 1;
+        }
         c.zstd_dict_bytes = static_cast<size_t>(flags.Int("zstd_dict_bytes", 0));
         c.file_checksums = flags.Bool("file_checksums", false);
+        c.single_delete = flags.Bool("single_delete", false);
+        c.queue_window = static_cast<uint64_t>(flags.Int("queue_window", 10000));
+        c.queue_background = static_cast<uint64_t>(flags.Int("queue_background", 0));
         c.zstd_max_train_bytes = static_cast<size_t>(flags.Int("zstd_max_train_bytes", 0));
         if (const std::string kind = flags.Str("value_kind", "random"); kind == "json") {
             c.json_values = true;

@@ -553,4 +553,4 @@ TEST_P(LevelSizingDbTest, PeriodicCompactionLetsAFilterReachUntouchedData) {
 }
 
 INSTANTIATE_TEST_SUITE_P(Threading, LevelSizingDbTest, ::testing::Bool(),
-                         [](const auto& info) { return info.param ? "Background" : "Synchronous"; });
+                         [](const auto& p) { return p.param ? "Background" : "Synchronous"; });

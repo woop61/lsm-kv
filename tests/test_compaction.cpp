@@ -453,6 +453,34 @@ TEST(PickCompactionTest, OverBudgetLevelRotatesThroughFiles) {
     EXPECT_EQ(picked, (std::vector<uint64_t>{1, 2, 3, 1}));
 }
 
+TEST(PickCompactionTest, MinOverlappingRatioTakesTheCheapestTable) {
+    CompactionOptions o;
+    o.max_bytes_for_level_base = 100;
+    o.priority = CompactionPriority::kMinOverlappingRatio;
+    Version v;
+    v.levels[1] = {Fake(1, 1, "a", "b", 60), Fake(2, 1, "c", "f", 60), Fake(3, 1, "g", "h", 30),
+                   Fake(4, 1, "i", "k", 60)};
+    // Overlap below: table 1 -> 300 bytes (ratio 5), table 2 -> 120 (2),
+    // table 3 -> 90 (3), table 4 -> nothing (0).
+    v.levels[2] = {Fake(10, 2, "a", "a", 100), Fake(11, 2, "b", "b", 200), Fake(12, 2, "d", "e", 120),
+                   Fake(13, 2, "g", "g", 90)};
+    v.SortAndCheck();
+    EXPECT_EQ(Numbers(ByOverlappingRatio(v, 1)), (std::vector<uint64_t>{4, 2, 3, 1}));
+    CompactPointers p{};
+    auto c = PickCompaction(v, o, p);
+    ASSERT_TRUE(c.has_value());
+    EXPECT_EQ(c->inputs[0][0]->info.number, 4u);
+    EXPECT_TRUE(c->IsTrivialMove());
+
+    // A busy table is skipped for the next cheapest one.
+    CompactionsInProgress busy;
+    busy.Add(*c);
+    auto next = PickCompaction(v, o, p, &busy);
+    ASSERT_TRUE(next.has_value());
+    EXPECT_EQ(next->inputs[0][0]->info.number, 2u);
+    EXPECT_EQ(Numbers(next->inputs[1]), (std::vector<uint64_t>{12}));
+}
+
 TEST(PickCompactionTest, MostOverBudgetLevelGoesFirst) {
     CompactionOptions o;
     o.max_bytes_for_level_base = 100;

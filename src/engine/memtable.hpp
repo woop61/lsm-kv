@@ -39,7 +39,7 @@ public:
             AddRangeTombstone(seq, key, value);
             return;
         }
-        if (type == ValueType::kTypeDeletion) {
+        if (IsPointDeletion(type)) {
             value = {};  // tombstones never carry a value
         }
         const size_t key_heap = HeapBytes(key.size());
@@ -127,7 +127,7 @@ public:
 
         auto it = table_.lower_bound(lookup_key);
         if (it.Valid() && it.key().user_key() == key) {
-            if (it.key().type() == ValueType::kTypeDeletion) {
+            if (IsPointDeletion(it.key().type())) {
                 return GetResult{.found = true, .is_deleted = true, .value = {}};
             }
             return GetResult{.found = true, .is_deleted = false, .value = it.value()};

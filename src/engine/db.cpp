@@ -2155,6 +2155,18 @@ void DB::Delete(const WriteOptions& options, std::string_view key) {
     Delete(options, nullptr, key);
 }
 
+void DB::SingleDelete(const WriteOptions& options, std::string_view key) {
+    SingleDelete(options, nullptr, key);
+}
+
+void DB::SingleDelete(const WriteOptions& options, ColumnFamilyHandle* column_family, std::string_view key) {
+    const ColumnFamilyData* cfd = Cfd(column_family);
+    CheckSizes(key, {});
+    WriteBatch batch;
+    batch.SingleDelete(&cfd->handle, key);
+    Write(options, batch);
+}
+
 void DB::Merge(const WriteOptions& options, std::string_view key, std::string_view operand) {
     Merge(options, nullptr, key, operand);
 }
@@ -2834,9 +2846,9 @@ IngestInfo DB::IngestExternalFiles(ColumnFamilyHandle* column_family, const std:
             const int level = ingest_style == CompactionStyle::kFifo
                                       ? 0
                                       : PickIngestLevel(*cfd.current, inputs[i].smallest, inputs[i].largest);
-            TableFileInfo info = TableFileInfo::FromMeta(written[i], level, cfd.id, NowSeconds());
-            if (options_.file_checksums) info.file_checksum = written[i].file_checksum;
-            added.push_back(OpenTable(info));
+            TableFileInfo table = TableFileInfo::FromMeta(written[i], level, cfd.id, NowSeconds());
+            if (options_.file_checksums) table.file_checksum = written[i].file_checksum;
+            added.push_back(OpenTable(table));
             edit.AddFile(added.back()->info);
         }
         (void)cfd.current->Apply({}, added);  // check the level invariants before committing

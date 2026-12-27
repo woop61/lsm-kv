@@ -134,6 +134,53 @@ void Fill(DB& db, int n, size_t value_size) {
 
 }  // namespace
 
+TEST(RateLimiterTest, TunedRateStepsWithinItsBounds) {
+    const uint64_t max = 100'000'000;
+    EXPECT_EQ(RateLimiter::TunedRate(10'000'000, max, 1.0), 12'000'000u);
+    EXPECT_EQ(RateLimiter::TunedRate(10'000'000, max, 0.9), 12'000'000u);
+    EXPECT_EQ(RateLimiter::TunedRate(10'000'000, max, 0.7), 10'000'000u);  // in between: unchanged
+    EXPECT_EQ(RateLimiter::TunedRate(12'000'000, max, 0.2), 10'000'000u);
+    EXPECT_EQ(RateLimiter::TunedRate(95'000'000, max, 1.0), max);         // capped at the ceiling
+    EXPECT_EQ(RateLimiter::TunedRate(5'000'000, max, 0.0), 5'000'000u);    // and at 1/20 of it
+}
+
+// Constant demand at the ceiling drains every period: the rate climbs from
+// half the ceiling to all of it. Counted in tuning steps, not wall time.
+TEST(RateLimiterTest, AutoTuningRisesUnderConstantDemand) {
+    RateLimiter limiter(50'000'000, 20ms, /*auto_tuned=*/true);
+    EXPECT_TRUE(limiter.IsAutoTuned());
+    EXPECT_EQ(limiter.GetMaxBytesPerSecond(), 50'000'000u);
+    EXPECT_EQ(limiter.GetBytesPerSecond(), 25'000'000u);
+    for (int i = 0; i < 200'000 && limiter.GetBytesPerSecond() < 50'000'000u; ++i) limiter.Request(64 * 1024);
+    EXPECT_EQ(limiter.GetBytesPerSecond(), 50'000'000u);
+    EXPECT_GE(limiter.GetStats().rate_increases, 3u);
+}
+
+// A trickle far below the rate never drains the bucket: the rate falls to
+// the floor (1/20 of the ceiling).
+TEST(RateLimiterTest, AutoTuningFallsUnderLightDemand) {
+    RateLimiter limiter(1'000'000'000, 1ms, /*auto_tuned=*/true);
+    for (int i = 0; i < 100'000 && limiter.GetBytesPerSecond() > 50'000'000u; ++i) {
+        limiter.Request(100);
+        std::this_thread::sleep_for(2ms);
+    }
+    EXPECT_EQ(limiter.GetBytesPerSecond(), 50'000'000u);
+    EXPECT_GE(limiter.GetStats().rate_decreases, 3u);
+    EXPECT_EQ(limiter.GetStats().rate_increases, 0u);
+}
+
+TEST(RateLimiterTest, SettingTheCeilingOfATunedLimiter) {
+    RateLimiter limiter(100'000'000, 100ms, /*auto_tuned=*/true);
+    limiter.SetBytesPerSecond(20'000'000);  // below the tuned rate: the rate follows
+    EXPECT_EQ(limiter.GetMaxBytesPerSecond(), 20'000'000u);
+    EXPECT_EQ(limiter.GetBytesPerSecond(), 20'000'000u);
+    EXPECT_TRUE(limiter.IsAutoTuned());
+    limiter.SetBytesPerSecond(0);  // unlimited ends tuning
+    EXPECT_FALSE(limiter.IsAutoTuned());
+    EXPECT_EQ(limiter.GetBytesPerSecond(), 0u);
+    limiter.Request(1 << 30);  // no wait
+}
+
 TEST(DbRateLimiterTest, FlushesAreNotCharged) {
     ScopedTempDir dir;
     Options o = SmallOptions();

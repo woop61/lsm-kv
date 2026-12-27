@@ -43,6 +43,7 @@ public:
 
     void Put(std::string_view key, std::string_view value) { Put(nullptr, key, value); }
     void Delete(std::string_view key) { Delete(nullptr, key); }
+    void SingleDelete(std::string_view key) { SingleDelete(nullptr, key); }
     void Merge(std::string_view key, std::string_view operand) { Merge(nullptr, key, operand); }
 
     void Put(const ColumnFamilyHandle* cf, std::string_view key, std::string_view value) {
@@ -55,6 +56,15 @@ public:
 
     void Delete(const ColumnFamilyHandle* cf, std::string_view key) {
         batch_.Delete(cf, key);
+        Entry& e = indexes_[Id(cf)][std::string(key)];
+        e.kind = Entry::Kind::kDelete;
+        e.value.clear();
+        e.operands.clear();
+    }
+
+    // Reads through the index see it as a Delete (see DB::SingleDelete).
+    void SingleDelete(const ColumnFamilyHandle* cf, std::string_view key) {
+        batch_.SingleDelete(cf, key);
         Entry& e = indexes_[Id(cf)][std::string(key)];
         e.kind = Entry::Kind::kDelete;
         e.value.clear();

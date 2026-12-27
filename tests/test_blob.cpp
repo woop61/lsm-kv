@@ -337,7 +337,9 @@ TEST_P(BlobDbTest, ForcedGcReclaimsAFileThatIsMostlyGarbage) {
         db.reset();
         db = DB::Open(o, tmp.path() / "db");  // the bytes survive in the manifest
         for (int i = 0; i < 400; i += 13) ASSERT_EQ(db->Get({}, Key(i)), Big(i, i < 300 ? 1 : 0)) << i;
-        if (force) EXPECT_EQ(*db->GetProperty("kv.blob-garbage-size"), "0");
+        if (force) {
+            EXPECT_EQ(*db->GetProperty("kv.blob-garbage-size"), "0");
+        }
     }
 }
 

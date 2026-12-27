@@ -100,7 +100,9 @@ std::vector<fs::path> TwoTablesOfTheSameSize(const Options& o, const fs::path& d
         if (entry.path().extension() == ".sst") tables.push_back(entry.path());
     }
     EXPECT_EQ(tables.size(), 2u);
-    if (tables.size() == 2) EXPECT_EQ(fs::file_size(tables[0]), fs::file_size(tables[1]));
+    if (tables.size() == 2) {
+        EXPECT_EQ(fs::file_size(tables[0]), fs::file_size(tables[1]));
+    }
     return tables;
 }
 
