@@ -60,7 +60,8 @@ An embedded key-value store for C++20, built as a log-structured merge tree
   chunks once they read a table front to back.
 - **Wide columns.** `PutEntity` stores several named columns under one key
   as one entry; `GetEntity` and iterators return them, and plain reads see
-  the default column, so plain values and entities mix freely.
+  the default column, so plain values and entities mix freely. Transactions,
+  `SstFileWriter` and compaction filters (`FilterEntity`) handle them too.
 - **Range deletes, single deletes, batched reads and merges.** `SingleDelete`
   is for keys that are put once and deleted once (queues, index entries): the
   tombstone and its put vanish together in the first compaction that sees
@@ -186,7 +187,7 @@ every option and method.
 | `PutEntity(key, columns)` / `GetEntity(key)` | Wide-column entities: several named columns under one key, written and read as one entry. `Get` and iterators' `value()` return the default column (`""`), iterators' `columns()` all of them. See [`wide_columns.hpp`](src/engine/wide_columns.hpp). |
 | `Get(read_options, key)` | Point lookup. Returns `std::nullopt` if the key is missing or deleted. |
 | `MultiGet(read_options, keys)` | Many lookups from one consistent view, in one call. |
-| `NewIterator(read_options)` | Ordered iterator: `Seek`, `SeekForPrev`, `Next`, `Prev`, optional `[lower_bound, upper_bound)`. |
+| `NewIterator(read_options)` | Ordered iterator: `Seek`, `SeekForPrev`, `Next`, `Prev`, optional `[lower_bound, upper_bound)`. `Refresh()` moves it to the newest data in place (not for snapshot iterators). |
 | `GetSnapshot()` | Pins a consistent view. Read it with `ReadOptions::snapshot = s->sequence()`. |
 | `BeginTransaction()` | Optimistic transaction: `Get`, `GetForUpdate`, `Put`, `Delete`, `Merge`, `NewIterator`, `Commit`, `Rollback`. See [`transaction.hpp`](src/engine/transaction.hpp). |
 | `TransactionDB::Open(options, txn_db_options, dir)` | Pessimistic transactions: each write or `GetForUpdate` locks its key until commit or rollback. A lock waits up to `lock_timeout` (`TransactionLockTimeout`), and a wait that would close a cycle throws `TransactionDeadlock` at once. Savepoints, snapshots (`set_snapshot` turns a write after a concurrent change into `TransactionConflict`), column families. Two-phase commit: `SetName`, `Prepare`, then `Commit` or `Rollback`; after a crash, `GetPreparedTransactionNames` and `ResumePreparedTransaction` pick prepared transactions up again, locks included. See [`transaction_db.hpp`](src/engine/transaction_db.hpp). |
@@ -209,6 +210,7 @@ every option and method.
 | Option | Default | Notes |
 |---|---|---|
 | `write_buffer_size` | 4 MiB | Memtable size. Larger means fewer, bigger flushes. |
+| `memtable_bloom_size_ratio` | 0 (off) | Gives each memtable a Bloom filter of this share of `write_buffer_size` (0.02 is about 16 bits per key at 100-byte entries), so point lookups skip memtables that don't hold the key: 8x faster lookups of missing keys in a full memtable, 22% faster random reads over tables. Per column family. |
 | `block_cache_size` | 8 MiB | Cache of uncompressed data blocks. Several DBs can share one through `table_options.block_cache`. |
 | `block_cache_high_priority_ratio` | 0.5 | Share of the cache that index and filter partitions keep against data blocks (only partitioned tables use it). |
 | `wal_compression` | `kNone` | Compress WAL records: `kSnappy` costs little and cut the WAL by ~40% in the benchmarks; `kZstd` saves a bit more for more CPU per write. Older builds, and builds without the codec, can't read such a WAL. |
@@ -397,7 +399,8 @@ the filters answer). `--compaction_style=fifo` (with
 `--filter_type=ribbon` select the newer engine modes; `--bottommost_compression`,
 `--zstd_dict_bytes`, `--file_checksums` and `--value_kind=json` (compressible
 records) the compression and checksum options; `--compaction_pri` and
-`--rate_limiter_auto_tuned` and `--deletion_trigger_ratio` the compaction settings. `queue` pushes and pops
+`--rate_limiter_auto_tuned` and `--deletion_trigger_ratio` the compaction settings,
+`--memtable_bloom_size_ratio` the memtable filter. `queue` pushes and pops
 a FIFO queue (`--queue_window`, `--single_delete`, `--queue_background` for
 other data below it) and reports how long finding its head takes.
 
@@ -409,7 +412,7 @@ subcompactions do to a full compaction, blob files for 4 KiB values and
 their garbage collection settings, ribbon against Bloom filters, FIFO
 with and without merging, compression per level and with dictionaries,
 compaction priority, SingleDelete and deletion-triggered compaction on a
-queue, and the auto-tuned rate limiter.
+queue, the auto-tuned rate limiter, and memtable Bloom filters.
 
 ## License
 

@@ -165,6 +165,7 @@ Options MakeOptions(const Config& c, sstable::CompressionType codec) {
         o.compaction.deletion_trigger_ratio = 0.3;
         o.compaction.deletion_trigger_min_entries = 64;
     }
+    if (c.seed % 2 == 1) o.memtable_bloom_size_ratio = 0.05;
     if (c.seed % 5 == 0) {
         o.compaction.periodic_compaction_seconds = 3;
         o.periodic_work_interval = std::chrono::milliseconds(500);
