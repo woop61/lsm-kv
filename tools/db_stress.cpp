@@ -161,6 +161,10 @@ Options MakeOptions(const Config& c, sstable::CompressionType codec) {
     // adds in-place and forced compactions beside the usual ones.
     o.compaction.level_compaction_dynamic_level_bytes = c.seed % 4 >= 2;
     if (c.seed % 3 == 1) o.compaction.priority = CompactionPriority::kMinOverlappingRatio;
+    if (c.seed % 5 == 2) {
+        o.compaction.deletion_trigger_ratio = 0.3;
+        o.compaction.deletion_trigger_min_entries = 64;
+    }
     if (c.seed % 5 == 0) {
         o.compaction.periodic_compaction_seconds = 3;
         o.periodic_work_interval = std::chrono::milliseconds(500);

@@ -43,6 +43,19 @@ enum class CompactionPriority : uint8_t {
 
 struct CompactionOptions {
     CompactionStyle style = CompactionStyle::kLevel;
+    // Leveled style, 0 = off: a table in level 1 or deeper, above the last
+    // level, at least this fraction of whose entries are point tombstones
+    // (and at least deletion_trigger_min_entries of them) is compacted into
+    // the next level even when no level is over budget. Tombstones can only
+    // be dropped once nothing below can hold their keys, so a range that was
+    // just deleted can sit in the upper levels as thousands of tombstones
+    // that every scan over it steps through; this moves them down, where
+    // they are dropped. Each such compaction moves them one level, so it
+    // costs rewrites of the overlapping tables below. While on, new tables
+    // record their tombstone count in the manifest (older builds can't read
+    // such a manifest). 0.5 is a reasonable value.
+    double deletion_trigger_ratio = 0;
+    uint64_t deletion_trigger_min_entries = 1024;
     // Compact level 0 once it has this many tables (universal style: once
     // there are this many sorted runs).
     int level0_file_num_compaction_trigger = 4;
@@ -187,6 +200,8 @@ struct Compaction {
     // Picked because its input was older than periodic_compaction_seconds:
     // it must rewrite the data, never just move the table.
     bool periodic = false;
+    // Picked for its share of tombstones (deletion_trigger_ratio).
+    bool deletion_triggered = false;
     // The output level has another codec than the input table was written
     // with (CompactionOptions::compression_per_level): rewrite it.
     bool recompress = false;
@@ -194,7 +209,7 @@ struct Compaction {
     // A single table that overlaps nothing in the output level can simply
     // be re-labelled with that level: no data needs to be rewritten.
     [[nodiscard]] bool IsTrivialMove() const {
-        return !universal && !deletion && !periodic && !recompress && output_level != level &&
+        return !universal && !deletion && !periodic && !deletion_triggered && !recompress && output_level != level &&
                inputs[0].size() == 1 && inputs[1].empty();
     }
 
@@ -518,6 +533,39 @@ inline std::optional<Compaction> PickPeriodicCompaction(const Version& version, 
                        : level == deepest      ? SetupInPlaceCompaction(level, {f})
                                                : SetupCompaction(version, level, {f});
         c.periodic = true;
+        if (busy == nullptr || !busy->Conflicts(c)) return c;
+    }
+    return std::nullopt;
+}
+
+// Deletion-triggered compaction (CompactionOptions::deletion_trigger_ratio):
+// the table of level 1 .. (deepest - 1) with the largest share of point
+// tombstones at or above the ratio, compacted into the next level (always a
+// rewrite, so the tombstones that nothing below needs are dropped), or
+// nullopt. Tables in the deepest level are left alone: a tombstone there is
+// kept only for a snapshot. Tables without a recorded count are skipped.
+inline std::optional<Compaction> PickDeletionTriggeredCompaction(const Version& version,
+                                                                 const CompactionOptions& options,
+                                                                 const CompactionsInProgress* busy = nullptr) {
+    if (options.deletion_trigger_ratio <= 0 || options.style != CompactionStyle::kLevel) return std::nullopt;
+    const int deepest = version.MaxLevelWithFiles();
+    std::vector<std::pair<double, std::pair<int, FileRef>>> due;
+    for (int level = 1; level < deepest; ++level) {
+        for (const FileRef& f : version.levels[static_cast<size_t>(level)]) {
+            const TableFileInfo& info = f->info;
+            if (info.num_deletions == 0 || info.num_deletions < options.deletion_trigger_min_entries) continue;
+            const double ratio = static_cast<double>(info.num_deletions) /
+                                 static_cast<double>(std::max<uint64_t>(info.num_entries, 1));
+            if (ratio < options.deletion_trigger_ratio) continue;
+            if (busy != nullptr && busy->IsBusy(info.number)) continue;
+            due.emplace_back(ratio, std::pair{level, f});
+        }
+    }
+    std::stable_sort(due.begin(), due.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    for (const auto& [ratio, where] : due) {
+        const auto& [level, f] = where;
+        Compaction c = SetupCompaction(version, level, {f});
+        c.deletion_triggered = true;
         if (busy == nullptr || !busy->Conflicts(c)) return c;
     }
     return std::nullopt;

@@ -909,6 +909,7 @@ void DB::Recover() {
                 blobs.Finish();
                 TableFileInfo info = TableFileInfo::FromMeta(*meta, 0, cf, NowSeconds());
                 if (options_.file_checksums) info.file_checksum = meta->file_checksum;
+                if (cfd.mutable_options.compaction.deletion_trigger_ratio > 0) info.num_deletions = meta->num_deletions;
                 {
                     BlobTableRefs refs = blobs.TakeTableRefs();
                     info.blob_files = std::move(refs.files);
@@ -1321,6 +1322,7 @@ bool DB::FlushOldestMemTableLocked(ColumnFamilyData& cfd) {
         if (meta) {
             TableFileInfo info = TableFileInfo::FromMeta(*meta, 0, cfd.id, NowSeconds());
             if (options_.file_checksums) info.file_checksum = meta->file_checksum;
+            if (cfd.mutable_options.compaction.deletion_trigger_ratio > 0) info.num_deletions = meta->num_deletions;
             {
                 BlobTableRefs refs = blobs.TakeTableRefs();
                 info.blob_files = std::move(refs.files);
@@ -2131,6 +2133,10 @@ std::optional<std::pair<ColumnFamilyData*, Compaction>> DB::PickCompactionLocked
             if (!c && cm->compaction.periodic_compaction_seconds > 0) {
                 c = PickPeriodicCompaction(*version, cm->compaction, NowSeconds(), &cfd->compactions);
             }
+            // Or move down tables that are mostly tombstones.
+            if (!c && cm->compaction.deletion_trigger_ratio > 0) {
+                c = PickDeletionTriggeredCompaction(*version, cm->compaction, &cfd->compactions);
+            }
         }
         // Nothing is due: collect blob files that are mostly garbage.
         const bool universal = cm->compaction.style == CompactionStyle::kUniversal;
@@ -2579,6 +2585,7 @@ void DB::RunCompactionLocked(std::unique_lock<std::mutex>& work, ColumnFamilyDat
                 TableFileInfo out = TableFileInfo::FromMeta(meta, c.output_level, cfd.id, creation_time);
                 if (record_write_time && now != creation_time) out.write_time = now;
                 if (options_.file_checksums) out.file_checksum = meta.file_checksum;
+                if (cfd.mutable_options.compaction.deletion_trigger_ratio > 0) out.num_deletions = meta.num_deletions;
                 out.blob_files = result.output_blob_refs.at(i).files;
                 out.blob_bytes = result.output_blob_refs.at(i).bytes;
                 added.push_back(OpenTable(out));
@@ -2848,6 +2855,7 @@ IngestInfo DB::IngestExternalFiles(ColumnFamilyHandle* column_family, const std:
                                       : PickIngestLevel(*cfd.current, inputs[i].smallest, inputs[i].largest);
             TableFileInfo table = TableFileInfo::FromMeta(written[i], level, cfd.id, NowSeconds());
             if (options_.file_checksums) table.file_checksum = written[i].file_checksum;
+            if (cfd.mutable_options.compaction.deletion_trigger_ratio > 0) table.num_deletions = written[i].num_deletions;
             added.push_back(OpenTable(table));
             edit.AddFile(added.back()->info);
         }
