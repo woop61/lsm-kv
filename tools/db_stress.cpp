@@ -6,7 +6,7 @@
 // Stress mode: keys come in blocks of kBlock consecutive keys, and each
 // thread owns the blocks b with b % threads == thread, so a thread's private
 // model of its keys is exact even while other threads write. Threads mix
-// puts, merges (string append), deletes, range deletes (inside one owned block), point reads,
+// puts, merges (string append), deletes (some followed by one put and a SingleDelete), range deletes (inside one owned block), point reads,
 // MultiGets, scans (in both directions), snapshot reads and transactions,
 // and verify every result they get. Transactions are of two kinds: a
 // read-modify-write of keys in one owned block (which must always commit,
@@ -98,7 +98,7 @@ std::string Show(const std::optional<std::string>& v) {
 }
 
 struct Counters {
-    std::atomic<uint64_t> puts{0}, merges{0}, deletes{0}, range_deletes{0}, gets{0}, multi_gets{0}, scans{0},
+    std::atomic<uint64_t> puts{0}, merges{0}, deletes{0}, single_deletes{0}, range_deletes{0}, gets{0}, multi_gets{0}, scans{0},
             snapshot_reads{0}, compactions{0}, transactions{0}, increments{0}, conflicts{0}, cross_cf_batches{0},
             cf_churn{0};
 };
@@ -111,6 +111,17 @@ int Owner(int k, int threads) { return (k / kBlock) % threads; }
 // Shared counters, incremented by transactions from every thread.
 constexpr int kCounters = 8;
 std::string CounterKey(int i) { return "zc" + std::to_string(i); }
+
+// SingleDelete keys ("s<thread>_<n>", default column family): each thread
+// alternates Put and SingleDelete on its own, so the contract holds (no
+// Delete, no Merge, one put per SingleDelete). Index: thread.
+constexpr int kSingleDeleteKeys = 256;
+std::string SingleDeleteKey(int t, int n) {
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "s%02d_%04d", t, n);
+    return buf;
+}
+std::vector<std::map<int, std::string>> g_single_delete_models;
 
 // Iterators over the owned keys only ("k..."), not the counters.
 ReadOptions OwnedKeysOnly() {
@@ -149,6 +160,7 @@ Options MakeOptions(const Config& c, sstable::CompressionType codec) {
     // unused levels), and every fifth rewrites tables older than 3 s, which
     // adds in-place and forced compactions beside the usual ones.
     o.compaction.level_compaction_dynamic_level_bytes = c.seed % 4 >= 2;
+    if (c.seed % 3 == 1) o.compaction.priority = CompactionPriority::kMinOverlappingRatio;
     if (c.seed % 5 == 0) {
         o.compaction.periodic_compaction_seconds = 3;
         o.periodic_work_interval = std::chrono::milliseconds(500);
@@ -285,6 +297,27 @@ void Worker(DB& db, const Config& c, int t, const std::vector<ColumnFamilyHandle
                 db.Delete(wo, cf, Key(k));
                 model[static_cast<size_t>(k)].reset();
                 ++counters.deletes;
+                if (rng() % 2 == 0) {
+                    // A SingleDelete key: put it if it is gone, else
+                    // single-delete it.
+                    auto& live = g_single_delete_models[static_cast<size_t>(t)];
+                    const int n = static_cast<int>(rng() % kSingleDeleteKeys);
+                    const std::string sk = SingleDeleteKey(t, n);
+                    std::optional<std::string> want;
+                    if (auto it = live.find(n); it != live.end()) {
+                        db.SingleDelete(wo, sk);
+                        live.erase(it);
+                        ++counters.single_deletes;
+                    } else {
+                        want = new_value(n);
+                        db.Put(wo, sk, *want);
+                        live.emplace(n, *want);
+                        ++counters.puts;
+                    }
+                    if (const auto got = db.Get({}, sk); got != want) {
+                        failures.Add("Get(" + sk + ") = " + Show(got) + ", want " + Show(want));
+                    }
+                }
             } else if (dice < 60) {
                 // [begin, end) inside one owned block (end may be the next
                 // block's first key: it is exclusive).
@@ -500,6 +533,31 @@ void VerifyColumnFamily(DB& db, ColumnFamilyHandle* cf, const Model& model, Fail
 void VerifyAll(DB& db, const std::vector<ColumnFamilyHandle*>& cfs, const std::vector<Model>& models,
                Failures& failures, const Counters& counters) {
     for (size_t i = 0; i < cfs.size(); ++i) VerifyColumnFamily(db, cfs[i], models[i], failures);
+    // SingleDelete keys: point reads and one scan over all of them.
+    std::map<std::string, std::string> single_deletes;
+    for (size_t t = 0; t < g_single_delete_models.size(); ++t) {
+        for (int n = 0; n < kSingleDeleteKeys; ++n) {
+            const std::string sk = SingleDeleteKey(static_cast<int>(t), n);
+            const auto& live = g_single_delete_models[t];
+            const auto it = live.find(n);
+            const std::optional<std::string> want =
+                    it == live.end() ? std::nullopt : std::optional<std::string>(it->second);
+            if (want) single_deletes.emplace(sk, *want);
+            if (const auto got = db.Get({}, sk); got != want) {
+                failures.Add("verify Get(" + sk + ") = " + Show(got) + ", want " + Show(want));
+            }
+        }
+    }
+    ReadOptions sd_range;
+    sd_range.lower_bound = "s";
+    sd_range.upper_bound = "t";
+    std::map<std::string, std::string> scanned;
+    auto sd_it = db.NewIterator(sd_range);
+    for (sd_it->SeekToFirst(); sd_it->Valid(); sd_it->Next()) scanned.emplace(sd_it->key(), sd_it->value());
+    if (scanned != single_deletes) {
+        failures.Add("scan of SingleDelete keys: " + std::to_string(scanned.size()) + " keys, want " +
+                     std::to_string(single_deletes.size()));
+    }
     uint64_t sum = 0;
     for (int i = 0; i < kCounters; ++i) {
         if (auto v = db.Get({}, CounterKey(i))) sum += std::stoull(*v);
@@ -554,6 +612,7 @@ int RunStress(const Config& c) {
     fs::remove_all(dir);
 
     std::vector<Model> models(static_cast<size_t>(c.column_families), Model(static_cast<size_t>(c.keys)));
+    g_single_delete_models.assign(static_cast<size_t>(c.threads), {});
     Failures failures;
     Counters counters;
     const auto round_time = std::chrono::duration<double>(c.seconds / c.rounds);
@@ -605,7 +664,7 @@ int RunStress(const Config& c) {
     const uint64_t total = counters.puts + counters.merges + counters.deletes + counters.range_deletes + counters.gets +
                            counters.multi_gets + counters.scans + counters.snapshot_reads + counters.transactions +
                            counters.increments + counters.cross_cf_batches + counters.cf_churn;
-    std::printf("%s: %llu ops in %.1fs (%.0f ops/s): %llu puts, %llu merges, %llu deletes, %llu range deletes, %llu gets, "
+    std::printf("%s: %llu ops in %.1fs (%.0f ops/s): %llu puts, %llu merges, %llu deletes (%llu single), %llu range deletes, %llu gets, "
                 "%llu multigets, %llu scans, %llu snapshot checks, %llu transactions, %llu counter increments "
                 "(%llu conflicts retried), %llu compact ranges, %llu cross-column-family batches, %llu column families "
                 "created and dropped\n",
@@ -613,6 +672,7 @@ int RunStress(const Config& c) {
                 static_cast<double>(total) / secs, static_cast<unsigned long long>(counters.puts.load()),
                 static_cast<unsigned long long>(counters.merges.load()),
                 static_cast<unsigned long long>(counters.deletes.load()),
+                static_cast<unsigned long long>(counters.single_deletes.load()),
                 static_cast<unsigned long long>(counters.range_deletes.load()),
                 static_cast<unsigned long long>(counters.gets.load()),
                 static_cast<unsigned long long>(counters.multi_gets.load()),

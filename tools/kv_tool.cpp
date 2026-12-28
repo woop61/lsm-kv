@@ -84,6 +84,8 @@ const char* TypeName(ValueType type) {
             return "PUT";
         case ValueType::kTypeDeletion:
             return "DEL";
+        case ValueType::kTypeSingleDeletion:
+            return "SINGLE_DEL";
         case ValueType::kTypeMerge:
             return "MERGE";
         case ValueType::kTypeRangeDeletion:

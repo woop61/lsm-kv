@@ -582,3 +582,69 @@ Whole-file checksums (`--file_checksums`) made no measurable difference to
 runs each), since the CRC32C is computed over bytes already in memory.
 `kv_tool verify` of the resulting 70 MB took 0.30 s instead of 0.27 s, from
 the page cache: one extra pass over each file.
+
+## Compaction priority
+
+`fillrandom` then `overwrite` of 2,000,000 keys with 100-byte values,
+uncompressed, default level budgets. Compaction bytes for `overwrite` are
+the running total since the start of `fillrandom`:
+
+| levels | `--compaction_pri` | phase | ops/s | compaction MB written | write amp | tables |
+|---|---|---|---:|---:|---:|---:|
+| static | `round_robin` | fillrandom | 212,400 | 1,404 | 6.35 | 149.7 MB |
+| | | overwrite | 191,000 | 3,042 | 6.88 | 217.3 MB |
+| static | `min_overlapping_ratio` | fillrandom | 246,700 | 1,047 | 4.73 | 156.7 MB |
+| | | overwrite | 206,700 | 2,385 | 5.39 | 235.2 MB |
+| dynamic | `round_robin` | fillrandom | 246,500 | 1,344 | 6.07 | 150.5 MB |
+| | | overwrite | 219,400 | 3,091 | 6.99 | 157.3 MB |
+| dynamic | `min_overlapping_ratio` | fillrandom | 267,800 | 1,183 | 5.35 | 150.9 MB |
+| | | overwrite | 249,000 | 2,720 | 6.15 | 156.2 MB |
+
+Round robin walks through a level's key space whatever each step costs;
+some of its picks overlap ten tables below, others one. Taking the table
+with the least overlap per byte moves the same data down with 12-25% less
+rewriting, and the time saved shows up as fewer write stalls. With static
+budgets the database ended 8% larger: a table that overlaps a lot waits
+longer for its turn, and so do the overwritten versions in it. With dynamic
+level sizing, where 90% of the data is in the last level anyway, the size
+was the same.
+
+## SingleDelete on a queue
+
+`queue`: 300,000 pushes of 100-byte values under increasing keys. Each push
+pops the key pushed 10,000 earlier, and every 64 pushes a fresh iterator
+looks for the head. `--queue_background=2000000` first writes 2,000,000
+other rows on both sides of the queue's key range and compacts them, so
+every level below holds a table whose key range spans the queue:
+
+| pops with | ops/s | head lookup |
+|---|---:|---:|
+| `Delete` | 4,370 | 12.6 ms |
+| `SingleDelete` | 12,000 | 3.2 ms |
+
+A Delete may only disappear once no level below can hold its key. Key
+ranges are all a compaction can check, and here every level below seems to
+hold the key, so the tombstones of popped entries pile up in the upper
+levels and every head lookup steps over them. A SingleDelete disappears
+together with its put in the first compaction that sees both. The remaining
+3.2 ms are the tombstones still in the memtable and level 0, which are the
+same either way. With no other data in the database (no
+`--queue_background`), both took 3.2-3.4 ms, because Deletes are also
+dropped once nothing lies below them.
+
+## Auto-tuned rate limiter
+
+`fillrandom` of 1,500,000 keys (100-byte values, uncompressed):
+
+| limiter | ops/s | writers stalled | rate at the end |
+|---|---:|---:|---:|
+| none | 229,600 | 2.5 s | - |
+| fixed, 20 MB/s | 20,200 | 69.4 s | 20 MB/s |
+| auto-tuned, ceiling 200 MB/s | 166,300 | 5.2 s | 195 MB/s |
+
+A fixed rate has to be guessed. At 20 MB/s compaction stays gentle, but it
+cannot keep up with these writes, and level 0 stalls writers for over a
+minute. The auto-tuned limiter started at half its ceiling and stepped up
+four times as compaction kept draining it. Under a light load it walks down
+to 1/20 of the ceiling instead (covered by a unit test), so a compaction
+burst starts gently and gets only the bandwidth it turns out to need.

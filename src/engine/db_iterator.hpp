@@ -467,7 +467,7 @@ private:
             if (hi_ && e.user_key >= *hi_) break;
             if (e.sequence > sequence_) continue;  // newer than our snapshot
             if (skipping && e.user_key <= skip_key_) continue;  // older version of a handled key
-            if (e.type == ValueType::kTypeDeletion || RangeDeleted(e)) {
+            if (IsPointDeletion(e.type) || RangeDeleted(e)) {
                 // Hide this key's older versions too.
                 skip_key_.assign(e.user_key);
                 skipping = true;
@@ -512,7 +512,7 @@ private:
                 if (live && e.user_key < saved_key_) {
                     break;  // saved_key_ is live; e belongs to an earlier key
                 }
-                if (e.type == ValueType::kTypeDeletion || RangeDeleted(e)) {
+                if (IsPointDeletion(e.type) || RangeDeleted(e)) {
                     live = false;
                     has_base = false;
                     base_is_blob = false;

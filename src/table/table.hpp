@@ -197,7 +197,7 @@ public:
         if (parsed.user_key != user_key) {
             return {};
         }
-        if (parsed.type == ValueType::kTypeDeletion) {
+        if (IsPointDeletion(parsed.type)) {
             return GetResult{.found = true, .is_deleted = true, .value = ""};
         }
         return GetResult{.found = true, .is_deleted = false, .value = std::string(it.value())};
