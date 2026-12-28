@@ -37,6 +37,7 @@ struct FileMetaData {
     SequenceNumber max_sequence = 0;
     uint64_t num_range_deletions = 0;  // range tombstones (fragment x seq pairs)
     uint32_t file_checksum = 0;        // CRC32C of the whole file as written
+    uint64_t num_deletions = 0;        // point tombstones (Delete and SingleDelete)
 };
 
 // The key range of a table covers its range tombstones too: smallest is at
@@ -99,6 +100,7 @@ public:
         }
         meta_.largest = key;
         meta_.max_sequence = std::max(meta_.max_sequence, parsed.sequence);
+        if (IsPointDeletion(parsed.type)) ++meta_.num_deletions;
     }
 
     // Range tombstones for the table's range deletion block (replaces any

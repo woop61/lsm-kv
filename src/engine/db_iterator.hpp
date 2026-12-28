@@ -24,6 +24,7 @@
 #include "engine/memtable.hpp"
 #include "engine/merge_operator.hpp"
 #include "engine/version.hpp"
+#include "engine/wide_columns.hpp"
 #include "table/format.hpp"
 #include "table/iterator.hpp"
 #include "table/prefix_extractor.hpp"
@@ -248,6 +249,12 @@ public:
     [[nodiscard]] std::string_view value() const {
         return OnIterEntry() ? iter_->value() : std::string_view(saved_value_);
     }
+    // Every column of the entry (see DB::PutEntity): a wide-column entity's
+    // columns, or a plain value as one default column.
+    [[nodiscard]] WideColumns columns() const {
+        if (entity_) return DecodeWideColumns(*entity_);
+        return WideColumns{{kDefaultWideColumnName, std::string(value())}};
+    }
 
     // The sequence number the iterator reads at.
     [[nodiscard]] SequenceNumber sequence() const noexcept { return sequence_; }
@@ -417,12 +424,21 @@ private:
         if (resolve_blob_ == nullptr || !*resolve_blob_) throw std::logic_error("blob index without a blob resolver");
         return (*resolve_blob_)(user_key, index);
     }
-    static bool IsValue(ValueType t) { return t == ValueType::kTypeValue || t == ValueType::kTypeBlobIndex; }
+    static bool IsValue(ValueType t) {
+        return t == ValueType::kTypeValue || t == ValueType::kTypeBlobIndex || t == ValueType::kTypeWideColumnEntity;
+    }
+    // What a value-like entry stands for as one value.
+    std::string BaseValue(ValueType t, std::string_view user_key, std::string_view raw) const {
+        if (t == ValueType::kTypeBlobIndex) return ResolveBlob(user_key, raw);
+        if (t == ValueType::kTypeWideColumnEntity) return DefaultColumnOf(raw);
+        return std::string(raw);
+    }
 
     void ClearSaved() {
         saved_key_.clear();
         saved_value_.clear();
         merged_ = false;
+        entity_.reset();
     }
 
     void Invalidate() {
@@ -447,8 +463,7 @@ private:
                 continue;
             }
             if (IsValue(e.type) && !RangeDeleted(e)) {
-                base.emplace(e.type == ValueType::kTypeBlobIndex ? ResolveBlob(e.user_key, iter_->value())
-                                                                 : std::string(iter_->value()));
+                base.emplace(BaseValue(e.type, e.user_key, iter_->value()));
             }
             iter_->Next();
             break;
@@ -462,6 +477,7 @@ private:
     // Forward: from the current internal entry, find the first visible live
     // entry. With `skipping`, entries of user keys <= skip_key_ are hidden.
     void FindNextUserEntry(bool skipping) {
+        entity_.reset();
         for (; iter_->Valid(); iter_->Next()) {
             const sstable::ParsedInternalKey e = sstable::ParseInternalKey(iter_->key());
             if (hi_ && e.user_key >= *hi_) break;
@@ -475,6 +491,16 @@ private:
             }
             if (e.type == ValueType::kTypeMerge) {
                 MergeForward();
+                return;
+            }
+            if (e.type == ValueType::kTypeWideColumnEntity) {
+                // Shown from saved_* (the default column), like a merge result.
+                saved_key_.assign(e.user_key);
+                entity_.emplace(iter_->value());
+                saved_value_ = DefaultColumnOf(*entity_);
+                iter_->Next();
+                merged_ = true;
+                valid_ = true;
                 return;
             }
             if (e.type == ValueType::kTypeBlobIndex) {
@@ -503,6 +529,7 @@ private:
         bool live = false;
         bool has_base = false;
         bool base_is_blob = false;  // saved_value_ is still a blob index
+        bool base_is_entity = false;  // saved_value_ is still an encoded entity
         operands_.clear();  // oldest first
         ClearSaved();
         while (iter_->Valid()) {
@@ -516,11 +543,13 @@ private:
                     live = false;
                     has_base = false;
                     base_is_blob = false;
+                    base_is_entity = false;
                     operands_.clear();
                 } else if (e.type == ValueType::kTypeMerge) {
                     if (!live) {
                         saved_value_.clear();
                         base_is_blob = false;
+                        base_is_entity = false;
                     }
                     live = true;
                     saved_key_.assign(e.user_key);
@@ -532,6 +561,7 @@ private:
                     saved_key_.assign(e.user_key);
                     saved_value_.assign(iter_->value());
                     base_is_blob = e.type == ValueType::kTypeBlobIndex;
+                    base_is_entity = e.type == ValueType::kTypeWideColumnEntity;
                 }
             }
             iter_->Prev();
@@ -541,6 +571,10 @@ private:
             return;
         }
         if (has_base && base_is_blob) saved_value_ = ResolveBlob(saved_key_, saved_value_);
+        if (has_base && base_is_entity) {
+            if (operands_.empty()) entity_.emplace(saved_value_);  // shown whole
+            saved_value_ = DefaultColumnOf(saved_value_);
+        }
         if (!operands_.empty()) {
             const std::string base = saved_value_;
             saved_value_ = ApplyMerge(merge_operator_.get(), saved_key_, has_base ? &base : nullptr, operands_);
@@ -567,6 +601,7 @@ private:
     bool merged_ = false;      // forward: the shown entry is a merge result (in saved_*)
     std::string saved_key_;    // reverse / merged: shown key; forward (in Next): key to skip
     std::string saved_value_;  // reverse / merged: shown value
+    std::optional<std::string> entity_;  // the shown entry's encoded entity, if it is one
     std::string skip_key_;
     std::vector<std::string> operands_;  // reverse: merge operands of the key being assembled
 };

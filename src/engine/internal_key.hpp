@@ -29,6 +29,10 @@ enum class ValueType : uint8_t {
     // Readers treat it like kTypeDeletion. Builds older than it reject WALs
     // and tables holding it.
     kTypeSingleDeletion = 0x07,
+    // A wide-column entity (DB::PutEntity): the value encodes named columns
+    // (engine/wide_columns.hpp). Reads that want one value see its default
+    // column. Builds older than it reject WALs and tables holding it.
+    kTypeWideColumnEntity = 0x08,  // below kValueTypeForSeek, like every type
 };
 
 // Point tombstones: kTypeDeletion and kTypeSingleDeletion.
@@ -45,6 +49,7 @@ inline constexpr ValueType kValueTypeForSeek = ValueType::kTypeRangeDeletion;
 inline bool IsKnownTableValueType(uint8_t raw) {
     return raw <= static_cast<uint8_t>(ValueType::kTypeBlobIndex) ||
            raw == static_cast<uint8_t>(ValueType::kTypeSingleDeletion) ||
+           raw == static_cast<uint8_t>(ValueType::kTypeWideColumnEntity) ||
            raw == static_cast<uint8_t>(ValueType::kTypeRangeDeletion);
 }
 
@@ -54,6 +59,7 @@ inline bool IsKnownValueType(uint8_t raw) {
            raw == static_cast<uint8_t>(ValueType::kTypeValue) ||
            raw == static_cast<uint8_t>(ValueType::kTypeMerge) ||
            raw == static_cast<uint8_t>(ValueType::kTypeSingleDeletion) ||
+           raw == static_cast<uint8_t>(ValueType::kTypeWideColumnEntity) ||
            raw == static_cast<uint8_t>(ValueType::kTypeRangeDeletion);
 }
 

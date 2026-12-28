@@ -16,6 +16,7 @@
 #include "engine/table_cache.hpp"
 #include "engine/wal_recovery.hpp"
 #include "engine/wal_writer.hpp"
+#include "engine/wide_columns.hpp"
 #include "engine/write_batch.hpp"
 #include "table/format.hpp"
 #include "table/prefix_extractor.hpp"
@@ -654,6 +655,37 @@ public:
     [[nodiscard]] std::unique_ptr<DBIterator> NewIterator(const ReadOptions& options,
                                                           ColumnFamilyHandle* column_family) const;
 
+    // Wide-column entities (engine/wide_columns.hpp): `columns` (any order,
+    // unique names; "" is the default column) replace the key's value as one
+    // entry. Get(), MultiGet() and iterators' value() return the default
+    // column (empty if there is none); GetEntity() and iterators' columns()
+    // return every column, and a plain value as one default column. A Merge
+    // on an entity applies to its default column, and the result is a plain
+    // value. Compaction filters don't see entities. Transactions don't
+    // support PutEntity yet. Older builds can't read a WAL or table that
+    // holds an entity. Throws std::invalid_argument on duplicate names.
+    void PutEntity(const WriteOptions& options, std::string_view key, const WideColumns& columns);
+    void PutEntity(const WriteOptions& options, ColumnFamilyHandle* column_family, std::string_view key,
+                   const WideColumns& columns);
+    [[nodiscard]] std::optional<WideColumns> GetEntity(const ReadOptions& options, std::string_view key) const;
+    [[nodiscard]] std::optional<WideColumns> GetEntity(const ReadOptions& options, ColumnFamilyHandle* column_family,
+                                                       std::string_view key) const;
+
+    // A key's merge operands as stored, oldest first, and the value they
+    // apply to, without merging them (no merge operator needed): for
+    // operands that are expensive to merge, or to merge them yourself.
+    // nullopt if the key has neither (absent or deleted). `base` is the
+    // newest value under the operands (an entity's default column), or
+    // nullopt if they apply to "no value".
+    struct MergeOperands {
+        std::optional<std::string> base;
+        std::vector<std::string> operands;  // oldest first
+    };
+    [[nodiscard]] std::optional<MergeOperands> GetMergeOperands(const ReadOptions& options, std::string_view key) const;
+    [[nodiscard]] std::optional<MergeOperands> GetMergeOperands(const ReadOptions& options,
+                                                                ColumnFamilyHandle* column_family,
+                                                                std::string_view key) const;
+
     // Stores `operand` as a merge operand for `key` without reading it:
     // reads return Options::merge_operator's FullMerge of the key's value
     // (or no value) with every operand written since, oldest first.
@@ -970,6 +1002,8 @@ private:
     ReadView GetReadView(const ReadOptions& options, const ColumnFamilyData& cfd) const;
     std::optional<std::string> LookupKey(const ColumnFamilyData& cfd, const ReadView& view, std::string_view key,
                                          bool fill_cache) const;
+    // Feeds `state` from every source of `view` and finalizes it.
+    void RunLookup(const ReadView& view, LookupState& state, bool fill_cache) const;
 
     friend class Transaction;
     friend class PessimisticTransaction;

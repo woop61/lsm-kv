@@ -58,6 +58,9 @@ An embedded key-value store for C++20, built as a log-structured merge tree
   the cache keeps a high-priority share for those partitions, so data
   blocks don't push them out. Scans and compactions read ahead in larger
   chunks once they read a table front to back.
+- **Wide columns.** `PutEntity` stores several named columns under one key
+  as one entry; `GetEntity` and iterators return them, and plain reads see
+  the default column, so plain values and entities mix freely.
 - **Range deletes, single deletes, batched reads and merges.** `SingleDelete`
   is for keys that are put once and deleted once (queues, index entries): the
   tombstone and its put vanish together in the first compaction that sees
@@ -178,7 +181,9 @@ every option and method.
 | `Put` / `Delete` / `Write(batch)` | Writes. `WriteOptions::sync` waits for `fdatasync`. |
 | `DeleteRange(begin, end)` | Deletes every key in `[begin, end)` with one range tombstone, whatever the range's size. |
 | `DeleteFilesInRange(begin, end)` | Same, then drops every level 1+ table that lies inside the range in one manifest edit, without reading it. `delete_range = false` only drops tables (older values in kept tables can show again; see `db.hpp`). |
-| `Merge(key, operand)` | Stores an operand. Readers and compaction combine operands through `Options::merge_operator`. See [`merge_operator.hpp`](src/engine/merge_operator.hpp). |
+| `Merge(key, operand)` | Stores an operand. Readers and compaction combine operands through `Options::merge_operator`. See [`merge_operator.hpp`](src/engine/merge_operator.hpp). `GetMergeOperands(key)` returns the operands as stored (oldest first) and the value under them, without merging. |
+| `SingleDelete(key)` | Delete for keys that are only ever put and deleted, one put per delete: the tombstone and its put vanish together in the first compaction that sees both. See `db.hpp` for the contract. |
+| `PutEntity(key, columns)` / `GetEntity(key)` | Wide-column entities: several named columns under one key, written and read as one entry. `Get` and iterators' `value()` return the default column (`""`), iterators' `columns()` all of them. See [`wide_columns.hpp`](src/engine/wide_columns.hpp). |
 | `Get(read_options, key)` | Point lookup. Returns `std::nullopt` if the key is missing or deleted. |
 | `MultiGet(read_options, keys)` | Many lookups from one consistent view, in one call. |
 | `NewIterator(read_options)` | Ordered iterator: `Seek`, `SeekForPrev`, `Next`, `Prev`, optional `[lower_bound, upper_bound)`. |
@@ -217,6 +222,7 @@ every option and method.
 | `compaction.*` | | Style (`kLevel`, `kUniversal` or `kFifo`), L0 trigger (in universal style: the most sorted runs), level size budget and multiplier, target file size, `universal.*` (size ratio, merge width, size amplification limit) and `fifo.*` (`max_table_files_size`, `ttl_seconds`, `allow_compaction` to merge small level-0 tables); see [`column_family.hpp`](src/engine/column_family.hpp). |
 | `compaction.level_compaction_dynamic_level_bytes` | off | Leveled style: budget the levels from the last one up (each level 1/multiplier of the one below), and compact level 0 straight into the first level in use. About 90% of the data then sits in the last level; in the benchmark, 3M random overwrites took 240 MB on disk instead of 328 MB. Can be switched either way at any time. Recommended for new databases. |
 | `compaction.priority` | `kRoundRobin` | Leveled style: which table of an over-budget level to compact. `kMinOverlappingRatio` takes the one that overlaps the least data in the next level relative to its size: compactions wrote 12-25% fewer bytes and random writes ran 8-16% faster in the benchmarks. Recommended for new databases; can change at any time. |
+| `compaction.deletion_trigger_ratio` | 0 (off) | Leveled style: compact a table above the last level once this share of its entries (and at least `deletion_trigger_min_entries`, 1024) are point tombstones, even if no level is over budget. Gets tombstones of mass deletes down to where they are dropped; on a queue that shares its key range with other data, head lookups got 4x faster. While on, tables record their tombstone count in the manifest (older builds can't read it). |
 | `compaction.periodic_compaction_seconds` | 0 (off) | Leveled style: rewrite tables written longer ago than this, so tombstones, compaction filters (TTL) and blob GC reach data in levels nobody compacts. While on, compaction outputs record their write time in the manifest (older builds can't read such a manifest). |
 | `ReadOptions::readahead_size` / `compaction_readahead_size` | 0 (automatic) | Bytes read at a time while scanning a table. Automatic readahead starts after two back-to-back block reads, at 8 KiB doubling up to `table_options.max_auto_readahead_size` (256 KiB, 0 = off). On local disks the OS already reads ahead; set 1-2 MiB on network block storage. |
 | `max_subcompactions` | 1 | Split one large compaction into up to this many key ranges compacted in parallel. |
@@ -391,7 +397,7 @@ the filters answer). `--compaction_style=fifo` (with
 `--filter_type=ribbon` select the newer engine modes; `--bottommost_compression`,
 `--zstd_dict_bytes`, `--file_checksums` and `--value_kind=json` (compressible
 records) the compression and checksum options; `--compaction_pri` and
-`--rate_limiter_auto_tuned` the compaction settings. `queue` pushes and pops
+`--rate_limiter_auto_tuned` and `--deletion_trigger_ratio` the compaction settings. `queue` pushes and pops
 a FIFO queue (`--queue_window`, `--single_delete`, `--queue_background` for
 other data below it) and reports how long finding its head takes.
 
@@ -402,8 +408,8 @@ holds its rate, the three compaction styles side by side, what
 subcompactions do to a full compaction, blob files for 4 KiB values and
 their garbage collection settings, ribbon against Bloom filters, FIFO
 with and without merging, compression per level and with dictionaries,
-compaction priority, SingleDelete on a queue, and the auto-tuned rate
-limiter.
+compaction priority, SingleDelete and deletion-triggered compaction on a
+queue, and the auto-tuned rate limiter.
 
 ## License
 

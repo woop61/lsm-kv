@@ -6,7 +6,7 @@
 // Stress mode: keys come in blocks of kBlock consecutive keys, and each
 // thread owns the blocks b with b % threads == thread, so a thread's private
 // model of its keys is exact even while other threads write. Threads mix
-// puts, merges (string append), deletes (some followed by one put and a SingleDelete), range deletes (inside one owned block), point reads,
+// puts (a quarter as wide-column entities), merges (string append), deletes (some followed by one put and a SingleDelete), range deletes (inside one owned block), point reads,
 // MultiGets, scans (in both directions), snapshot reads and transactions,
 // and verify every result they get. Transactions are of two kinds: a
 // read-modify-write of keys in one owned block (which must always commit,
@@ -161,6 +161,10 @@ Options MakeOptions(const Config& c, sstable::CompressionType codec) {
     // adds in-place and forced compactions beside the usual ones.
     o.compaction.level_compaction_dynamic_level_bytes = c.seed % 4 >= 2;
     if (c.seed % 3 == 1) o.compaction.priority = CompactionPriority::kMinOverlappingRatio;
+    if (c.seed % 5 == 2) {
+        o.compaction.deletion_trigger_ratio = 0.3;
+        o.compaction.deletion_trigger_min_entries = 64;
+    }
     if (c.seed % 5 == 0) {
         o.compaction.periodic_compaction_seconds = 3;
         o.periodic_work_interval = std::chrono::milliseconds(500);
@@ -280,7 +284,17 @@ void Worker(DB& db, const Config& c, int t, const std::vector<ColumnFamilyHandle
             } else if (dice < 37) {
                 const int k = own_key();
                 std::string v = new_value(k);
-                db.Put(wo, cf, Key(k), v);
+                if (rng() % 4 == 0) {
+                    // An entity whose default column is the value.
+                    const WideColumns cols = {{"", v}, {"len", std::to_string(v.size())}};
+                    db.PutEntity(wo, cf, Key(k), cols);
+                    if (const auto got = db.GetEntity({}, cf, Key(k)); got != cols) {
+                        failures.Add("GetEntity(" + Key(k) + ") after PutEntity: " +
+                                     (got ? std::to_string(got->size()) + " columns" : std::string("none")));
+                    }
+                } else {
+                    db.Put(wo, cf, Key(k), v);
+                }
                 model[static_cast<size_t>(k)] = std::move(v);
                 ++counters.puts;
             } else if (dice < 45) {

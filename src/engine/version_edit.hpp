@@ -98,12 +98,16 @@ struct TableFileInfo {
     // CRC32C of the whole table file (DB::VerifyChecksums and BackupEngine
     // compare it), recorded while Options::file_checksums is on.
     std::optional<uint32_t> file_checksum;
+    // Point tombstones in the table, recorded while deletion-triggered
+    // compaction is on (CompactionOptions::deletion_trigger_ratio); 0 when
+    // unknown.
+    uint64_t num_deletions = 0;
 
     static TableFileInfo FromMeta(const sstable::FileMetaData& meta, int level = 0, uint32_t column_family = 0,
                                   uint64_t creation_time = 0) {
         return TableFileInfo{meta.number, meta.file_size, meta.num_entries, meta.max_sequence,
                              meta.smallest, meta.largest, level, column_family, meta.num_range_deletions,
-                             creation_time, {}, {}, 0, std::nullopt};
+                             creation_time, {}, {}, 0, std::nullopt, 0};
     }
 
     bool operator==(const TableFileInfo&) const = default;
@@ -136,6 +140,9 @@ public:
         // Follows the new-file record it belongs to: file number, CRC32C
         // of the whole file (TableFileInfo::file_checksum).
         kFileChecksum = 17,
+        // Follows the new-file record it belongs to: file number, point
+        // tombstones in it (TableFileInfo::num_deletions).
+        kFileDeletions = 18,
     };
 
     // Levels a table may live in. Kept here because the manifest validates it.
@@ -220,6 +227,11 @@ public:
                 coding::PutVarint32(out, kFileCreationTime);
                 coding::PutVarint64(out, f.number);
                 coding::PutVarint64(out, f.creation_time);
+            }
+            if (f.num_deletions != 0) {
+                coding::PutVarint32(out, kFileDeletions);
+                coding::PutVarint64(out, f.number);
+                coding::PutVarint64(out, f.num_deletions);
             }
             if (f.file_checksum) {
                 coding::PutVarint32(out, kFileChecksum);
@@ -354,6 +366,16 @@ public:
                         fail("creation time");
                     }
                     edit.new_files.back().creation_time = time;
+                    break;
+                }
+                case kFileDeletions: {
+                    const uint64_t number = varint("file deletions file number");
+                    const uint64_t count = varint("file deletions");
+                    if (edit.new_files.empty() || edit.new_files.back().number != number || count == 0 ||
+                        edit.new_files.back().num_deletions != 0) {
+                        fail("file deletions");
+                    }
+                    edit.new_files.back().num_deletions = count;
                     break;
                 }
                 case kFileChecksum: {
