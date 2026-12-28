@@ -261,6 +261,7 @@ void DB::SetOptions(const MutableOptions& options) {
 
 
 DB::~DB() {
+    alive_.reset();  // iterators can no longer refresh
     StopBackgroundThread();
     *blob_may_delete_ = false;  // the versions are torn down, not the data
     Logf(log(), "Closing database");
@@ -2364,9 +2365,17 @@ std::unique_ptr<DBIterator> DB::NewIterator(const ReadOptions& options) const {
 std::unique_ptr<DBIterator> DB::NewIterator(const ReadOptions& options, ColumnFamilyHandle* column_family) const {
     const ColumnFamilyData& cfd = *Cfd(column_family);
     ReadView view = GetReadView(options, cfd);
-    return NewDBIterator(view.memtables, view.version, view.snapshot, options.lower_bound, options.upper_bound,
-                         options.fill_cache, options_.table_options.prefix_extractor, options.prefix_same_as_start,
-                         cfd.options.merge_operator, &blob_resolver_, options.readahead_size);
+    auto it = NewDBIterator(view.memtables, view.version, view.snapshot, options.lower_bound, options.upper_bound,
+                            options.fill_cache, options_.table_options.prefix_extractor, options.prefix_same_as_start,
+                            cfd.options.merge_operator, &blob_resolver_, options.readahead_size);
+    if (!options.snapshot) {
+        it->SetRefresher([alive = std::weak_ptr<const DB* const>(alive_), options, column_family] {
+            const auto db = alive.lock();
+            if (!db) throw std::logic_error("DBIterator::Refresh after its DB was closed");
+            return (*db)->NewIterator(options, column_family);
+        });
+    }
+    return it;
 }
 
 SequenceNumber DB::LastSequence() const {

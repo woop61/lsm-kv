@@ -744,7 +744,10 @@ public:
     // pins the memtables and tables it reads, so don't keep iterators
     // around longer than needed. May be used while other threads write; a
     // single iterator is not thread-safe. It holds no reference to the DB
-    // object and may outlive it.
+    // object and may outlive it (but can't Refresh() after the DB closes,
+    // and must not Refresh() while it is closing). Without
+    // ReadOptions::snapshot, DBIterator::Refresh() moves it to the newest
+    // data.
     [[nodiscard]] std::unique_ptr<DBIterator> NewIterator(const ReadOptions& options) const;
 
     // Bulk load: adds tables built by SstFileWriter (engine/sst_file_writer.hpp)
@@ -1149,6 +1152,8 @@ private:
     const std::shared_ptr<std::atomic<bool>> blob_may_delete_ = std::make_shared<std::atomic<bool>>(false);
     mutable std::mutex blob_mutex_;  // leaf lock: blob_registry_
     mutable std::map<uint64_t, std::weak_ptr<const BlobFile>> blob_registry_;
+    // Points at this DB until it closes; iterators' Refresh() checks it.
+    std::shared_ptr<const DB* const> alive_ = std::make_shared<const DB* const>(this);
     const LookupState::BlobResolver blob_resolver_ = [this](std::string_view key, std::string_view index) {
         return ResolveBlob(key, index);
     };

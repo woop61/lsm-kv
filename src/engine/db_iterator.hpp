@@ -31,6 +31,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -255,6 +256,29 @@ public:
         if (entity_) return DecodeWideColumns(*entity_);
         return WideColumns{{kDefaultWideColumnName, std::string(value())}};
     }
+
+    // Moves the iterator to the newest data, as if created again with the
+    // same options: it reads at the current last sequence number, sees the
+    // current memtables and tables, and lets go of the ones it pinned. The
+    // iterator is left invalid; seek it again. Cheaper than a new iterator
+    // only in that the object and its options are reused. Throws
+    // std::logic_error for an iterator that can't refresh (one created with
+    // ReadOptions::snapshot, or not by DB::NewIterator), and if its DB has
+    // been closed.
+    void Refresh() {
+        if (!refresher_) throw std::logic_error("this iterator can't be refreshed");
+        std::unique_ptr<DBIterator> fresh = refresher_();
+        // The old internal iterator first, then what it reads from.
+        iter_ = std::move(fresh->iter_);
+        range_tombstones_ = std::move(fresh->range_tombstones_);
+        version_ = std::move(fresh->version_);
+        sequence_ = fresh->sequence_;
+        SetPrefix(std::nullopt);
+        Invalidate();
+    }
+    [[nodiscard]] bool CanRefresh() const noexcept { return static_cast<bool>(refresher_); }
+    // Used by DB::NewIterator.
+    void SetRefresher(std::function<std::unique_ptr<DBIterator>()> refresher) { refresher_ = std::move(refresher); }
 
     // The sequence number the iterator reads at.
     [[nodiscard]] SequenceNumber sequence() const noexcept { return sequence_; }
@@ -584,11 +608,12 @@ private:
     }
 
     std::shared_ptr<const Version> version_;  // declared first: destroyed after iter_
-    const sstable::RangeTombstonesRef range_tombstones_;  // of every source, merged
+    sstable::RangeTombstonesRef range_tombstones_;  // of every source, merged
     const std::shared_ptr<const MergeOperator> merge_operator_;
     const LookupState::BlobResolver* resolve_blob_;  // owned by the DB
     std::unique_ptr<sstable::InternalIterator> iter_;
-    const SequenceNumber sequence_;
+    SequenceNumber sequence_;
+    std::function<std::unique_ptr<DBIterator>()> refresher_;  // see Refresh()
     const std::optional<std::string> lower_;  // the user's bounds
     const std::optional<std::string> upper_;
     const std::shared_ptr<const sstable::PrefixExtractor> prefix_extractor_;  // null unless prefix mode
