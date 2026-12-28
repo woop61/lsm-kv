@@ -8,10 +8,10 @@
 // scan. Transactions (engine/transaction.hpp) are built on it.
 //
 // Per key the index keeps what the batch's updates add up to:
-//   * the last Put or Delete of the key, if any, and
+//   * the last Put, PutEntity or Delete of the key, if any, and
 //   * the Merge operands that came after it (oldest first).
 // Reading a key resolves that against the database only when it has to: a
-// Put or Delete is the whole answer; operands with nothing under them in
+// Put, PutEntity or Delete is the whole answer; operands with nothing under them in
 // the batch are applied to the database's value with the merge operator.
 //
 // Range deletes can't be indexed per key, so the batch doesn't take them.
@@ -36,7 +36,8 @@ public:
     struct Entry {
         enum class Kind { kPut, kDelete, kMergeOnly };
         Kind kind = Kind::kMergeOnly;
-        std::string value;                  // kPut
+        std::string value;                  // kPut (an entity's default column)
+        std::optional<std::string> entity;  // kPut by PutEntity: the encoded columns
         std::vector<std::string> operands;  // after the Put/Delete, oldest first
     };
     using Index = std::map<std::string, Entry, std::less<>>;
@@ -45,12 +46,27 @@ public:
     void Delete(std::string_view key) { Delete(nullptr, key); }
     void SingleDelete(std::string_view key) { SingleDelete(nullptr, key); }
     void Merge(std::string_view key, std::string_view operand) { Merge(nullptr, key, operand); }
+    void PutEntity(std::string_view key, const WideColumns& columns) { PutEntity(nullptr, key, columns); }
 
     void Put(const ColumnFamilyHandle* cf, std::string_view key, std::string_view value) {
         batch_.Put(cf, key, value);
         Entry& e = indexes_[Id(cf)][std::string(key)];
         e.kind = Entry::Kind::kPut;
         e.value.assign(value);
+        e.entity.reset();
+        e.operands.clear();
+    }
+
+    // Reads through the index see the default column; GetEntityFromBatchAndDB
+    // and the iterator's columns() see them all. Throws invalid_argument like
+    // WriteBatch::PutEntity.
+    void PutEntity(const ColumnFamilyHandle* cf, std::string_view key, const WideColumns& columns) {
+        std::string encoded = EncodeWideColumns(columns);
+        batch_.PutEntity(cf, key, columns);
+        Entry& e = indexes_[Id(cf)][std::string(key)];
+        e.kind = Entry::Kind::kPut;
+        e.value.assign(DefaultColumnOf(encoded));
+        e.entity = std::move(encoded);
         e.operands.clear();
     }
 
@@ -59,6 +75,7 @@ public:
         Entry& e = indexes_[Id(cf)][std::string(key)];
         e.kind = Entry::Kind::kDelete;
         e.value.clear();
+        e.entity.reset();
         e.operands.clear();
     }
 
@@ -68,6 +85,7 @@ public:
         Entry& e = indexes_[Id(cf)][std::string(key)];
         e.kind = Entry::Kind::kDelete;
         e.value.clear();
+        e.entity.reset();
         e.operands.clear();
     }
 
@@ -135,6 +153,20 @@ public:
         return Resolve(*e, base, db.MergeOperatorOf(cf).get(), key);
     }
 
+    // The columns of `key` once this batch is written on top of what
+    // `options` reads (see DB::GetEntity). A merge applies to the default
+    // column and leaves a plain value, which reads as one default column.
+    [[nodiscard]] std::optional<WideColumns> GetEntityFromBatchAndDB(const DB& db, const ReadOptions& options,
+                                                                     ColumnFamilyHandle* cf,
+                                                                     std::string_view key) const {
+        const Entry* e = Find(cf, key);
+        if (e == nullptr) return db.GetEntity(options, cf, key);
+        if (e->kind == Entry::Kind::kPut && e->operands.empty() && e->entity) return DecodeWideColumns(*e->entity);
+        std::optional<std::string> v = GetFromBatchAndDB(db, options, cf, key);
+        if (!v) return std::nullopt;
+        return WideColumns{{std::string(kDefaultWideColumnName), std::move(*v)}};
+    }
+
     class Iterator;
 
     // An iterator over `base` with this batch's updates applied, within
@@ -163,6 +195,12 @@ public:
     [[nodiscard]] bool Valid() const noexcept { return valid_; }
     [[nodiscard]] std::string_view key() const { return key_; }
     [[nodiscard]] std::string_view value() const { return value_; }
+    // All columns of the current entry (see DBIterator::columns()).
+    [[nodiscard]] WideColumns columns() const {
+        if (from_base_) return base_->columns();
+        if (entity_) return DecodeWideColumns(*entity_);
+        return {{std::string(kDefaultWideColumnName), value_}};
+    }
 
     void SeekToFirst() {
         base_->SeekToFirst();
@@ -275,6 +313,13 @@ private:
         if (!v) return false;
         key_ = entry.first;
         value_ = std::move(*v);
+        const Entry& e = entry.second;
+        if (e.kind == Entry::Kind::kPut && e.operands.empty() && e.entity) {
+            entity_ = e.entity;
+        } else {
+            entity_.reset();
+        }
+        from_base_ = false;
         valid_ = true;
         return true;
     }
@@ -282,6 +327,8 @@ private:
     void TakeBase() {
         key_.assign(base_->key());
         value_.assign(base_->value());
+        entity_.reset();
+        from_base_ = true;
         valid_ = true;
     }
 
@@ -294,6 +341,8 @@ private:
     bool valid_ = false;
     std::string key_;
     std::string value_;
+    std::optional<std::string> entity_;  // the batch's entity at the current key
+    bool from_base_ = false;             // the current entry is base_'s
 };
 
 inline std::unique_ptr<WriteBatchWithIndex::Iterator> WriteBatchWithIndex::NewIteratorWithBase(

@@ -1227,9 +1227,18 @@ public:
 
             // The compaction filter: newest stripe, beyond every snapshot.
             if (g == 0 && stripe == num_snapshots_ && hooks_.compaction_filter != nullptr && out.size() == 1 &&
-                out[0].type == ValueType::kTypeValue) {
+                (out[0].type == ValueType::kTypeValue || out[0].type == ValueType::kTypeWideColumnEntity)) {
+                const bool entity = out[0].type == ValueType::kTypeWideColumnEntity;
                 std::string new_value;
-                switch (hooks_.compaction_filter->Filter(output_level_, key, out[0].value, &new_value)) {
+                WideColumns new_columns;
+                const CompactionFilter::Decision decision =
+                        entity ? hooks_.compaction_filter->FilterEntity(output_level_, key,
+                                                                        DecodeWideColumns(out[0].value), &new_columns)
+                               : hooks_.compaction_filter->Filter(output_level_, key, out[0].value, &new_value);
+                if (entity && decision == CompactionFilter::Decision::kChangeValue) {
+                    new_value = EncodeWideColumns(new_columns);  // throws invalid_argument for bad columns
+                }
+                switch (decision) {
                     case CompactionFilter::Decision::kKeep:
                         break;
                     case CompactionFilter::Decision::kRemove:

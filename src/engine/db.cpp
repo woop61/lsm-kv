@@ -2835,7 +2835,8 @@ IngestInfo DB::IngestExternalFiles(ColumnFamilyHandle* column_family, const std:
         sstable::Table::Iterator it(in.table.get(), /*fill_cache=*/false);
         for (it.SeekToFirst(); it.Valid(); it.Next()) {
             const sstable::ParsedInternalKey k = sstable::ParseInternalKey(it.key());
-            if (k.sequence != 0 || (k.type != ValueType::kTypeValue && k.type != ValueType::kTypeDeletion)) {
+            if (k.sequence != 0 || (k.type != ValueType::kTypeValue && k.type != ValueType::kTypeDeletion &&
+                                     k.type != ValueType::kTypeWideColumnEntity)) {
                 throw std::invalid_argument("cannot ingest " + files[i].string() +
                                             ": not an SstFileWriter file (sequence numbers or entry types)");
             }

@@ -203,6 +203,13 @@ void TransactionDB::Merge(const WriteOptions& options, ColumnFamilyHandle* colum
     txn.Commit();
 }
 
+void TransactionDB::PutEntity(const WriteOptions& options, ColumnFamilyHandle* column_family, std::string_view key,
+                              const WideColumns& columns) {
+    PessimisticTransaction txn(*this, options, {});
+    txn.PutEntity(column_family, key, columns);
+    txn.Commit();
+}
+
 void TransactionDB::Write(const WriteOptions& options, const WriteBatch& batch) {
     PessimisticTransaction txn(*this, options, {});
     std::vector<std::pair<uint32_t, std::string>> keys;
@@ -260,6 +267,7 @@ PessimisticTransaction::PessimisticTransaction(TransactionDB& db, const std::str
             case ValueType::kTypeValue: batch_.Put(handle, key, value); break;
             case ValueType::kTypeDeletion: batch_.Delete(handle, key); break;
             case ValueType::kTypeMerge: batch_.Merge(handle, key, value); break;
+            case ValueType::kTypeWideColumnEntity: batch_.PutEntity(handle, key, DecodeWideColumns(value)); break;
             default: throw std::logic_error("unexpected value type in a prepared transaction");
         }
         ops_.push_back(Op{handle, type, std::string(key), std::string(value)});
@@ -336,6 +344,9 @@ void PessimisticTransaction::Buffer(ColumnFamilyHandle* column_family, ValueType
         case ValueType::kTypeMerge:
             batch_.Merge(handle, key, value);
             break;
+        case ValueType::kTypeWideColumnEntity:
+            batch_.PutEntity(handle, key, DecodeWideColumns(value));
+            break;
         default:
             throw std::logic_error("unexpected value type");
     }
@@ -364,6 +375,14 @@ void PessimisticTransaction::Merge(ColumnFamilyHandle* column_family, std::strin
     Buffer(column_family, ValueType::kTypeMerge, key, operand);
 }
 
+void PessimisticTransaction::PutEntity(ColumnFamilyHandle* column_family, std::string_view key,
+                                       const WideColumns& columns) {
+    ThrowIfPrepared("PutEntity");
+    std::string encoded = EncodeWideColumns(columns);  // validate before locking
+    LockKey(column_family, key);
+    Buffer(column_family, ValueType::kTypeWideColumnEntity, key, encoded);
+}
+
 ReadOptions PessimisticTransaction::WithSnapshot(const ReadOptions& options) const {
     ReadOptions out = options;
     if (!out.snapshot && snapshot_) out.snapshot = snapshot_->sequence();
@@ -373,6 +392,12 @@ ReadOptions PessimisticTransaction::WithSnapshot(const ReadOptions& options) con
 std::optional<std::string> PessimisticTransaction::Get(const ReadOptions& options, ColumnFamilyHandle* column_family,
                                                        std::string_view key) const {
     return batch_.GetFromBatchAndDB(db_, WithSnapshot(options), column_family, key);
+}
+
+std::optional<WideColumns> PessimisticTransaction::GetEntity(const ReadOptions& options,
+                                                             ColumnFamilyHandle* column_family,
+                                                             std::string_view key) const {
+    return batch_.GetEntityFromBatchAndDB(db_, WithSnapshot(options), column_family, key);
 }
 
 std::optional<std::string> PessimisticTransaction::GetForUpdate(const ReadOptions& options,

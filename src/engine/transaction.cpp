@@ -28,6 +28,12 @@ void Transaction::Merge(ColumnFamilyHandle* column_family, std::string_view key,
     batch_.Merge(&db_.Cfd(column_family)->handle, key, operand);
 }
 
+void Transaction::PutEntity(ColumnFamilyHandle* column_family, std::string_view key, const WideColumns& columns) {
+    EncodeWideColumns(columns);  // validate before tracking
+    Track(column_family, key);
+    batch_.PutEntity(&db_.Cfd(column_family)->handle, key, columns);
+}
+
 ReadOptions Transaction::WithSnapshot(const ReadOptions& options) const {
     ReadOptions out = options;
     if (!out.snapshot) out.snapshot = snapshot_->sequence();
@@ -37,6 +43,11 @@ ReadOptions Transaction::WithSnapshot(const ReadOptions& options) const {
 std::optional<std::string> Transaction::Get(const ReadOptions& options, ColumnFamilyHandle* column_family,
                                             std::string_view key) const {
     return batch_.GetFromBatchAndDB(db_, WithSnapshot(options), column_family, key);
+}
+
+std::optional<WideColumns> Transaction::GetEntity(const ReadOptions& options, ColumnFamilyHandle* column_family,
+                                                  std::string_view key) const {
+    return batch_.GetEntityFromBatchAndDB(db_, WithSnapshot(options), column_family, key);
 }
 
 std::optional<std::string> Transaction::GetForUpdate(const ReadOptions& options, ColumnFamilyHandle* column_family,
