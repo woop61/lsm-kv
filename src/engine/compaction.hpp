@@ -11,6 +11,7 @@
 #include "engine/column_family.hpp"
 #include "engine/compaction_filter.hpp"
 #include "engine/merge_operator.hpp"
+#include "engine/wide_columns.hpp"
 #include "engine/version.hpp"
 #include "table/flush.hpp"
 #include "table/iterator.hpp"
@@ -1140,7 +1141,8 @@ public:
             if (b == first && !base_covered && versions[b].type == ValueType::kTypeSingleDeletion) {
                 auto is_put = [&](size_t j) {
                     const KeyVersion& v = versions[j];
-                    return (v.type == ValueType::kTypeValue || v.type == ValueType::kTypeBlobIndex) &&
+                    return (v.type == ValueType::kTypeValue || v.type == ValueType::kTypeBlobIndex ||
+                            v.type == ValueType::kTypeWideColumnEntity) &&
                            !(tombstone_seqs != nullptr && dropper_.CoveredInSameStripe(*tombstone_seqs, v.seq));
                 };
                 size_t i = b;
@@ -1164,7 +1166,11 @@ public:
             }
             if (b < end) {
                 const KeyVersion& base = versions[b];
-                const bool base_is_value = !base_covered && base.type == ValueType::kTypeValue;
+                const bool base_is_entity = !base_covered && base.type == ValueType::kTypeWideColumnEntity;
+                const bool base_is_value = (!base_covered && base.type == ValueType::kTypeValue) || base_is_entity;
+                // As one value, an entity is its default column.
+                const std::string base_value = base_is_entity ? DefaultColumnOf(base.value) : std::string();
+                const std::string& base_as_value = base_is_entity ? base_value : base.value;
                 if (b == first) {
                     if (!base_covered) out.push_back(base);
                     // A put shadows the SingleDelete of the key's previous
@@ -1172,15 +1178,17 @@ public:
                     // below. Should this put later cancel with its own
                     // SingleDelete, the older put it deleted must not come
                     // back.
-                    if (!base_covered && (base.type == ValueType::kTypeValue || base.type == ValueType::kTypeBlobIndex) &&
+                    if (!base_covered &&
+                        (base.type == ValueType::kTypeValue || base.type == ValueType::kTypeBlobIndex ||
+                         base.type == ValueType::kTypeWideColumnEntity) &&
                         b + 1 < end && versions[b + 1].type == ValueType::kTypeSingleDeletion &&
                         (g + 1 < groups.size() || exists_below())) {
                         out.push_back(versions[b + 1]);
                     }
                     state = base_is_value ? State::kValue : State::kNone;
-                    if (base_is_value) state_value = base.value;
+                    if (base_is_value) state_value = base_as_value;
                 } else if (op != nullptr) {
-                    std::string merged = ApplyMerge(op, key, base_is_value ? &base.value : nullptr,
+                    std::string merged = ApplyMerge(op, key, base_is_value ? &base_as_value : nullptr,
                                                     operands_oldest_first(b));
                     out.push_back(KeyVersion{versions[first].seq, ValueType::kTypeValue, merged});
                     state = State::kValue;

@@ -632,6 +632,23 @@ same either way. With no other data in the database (no
 `--queue_background`), both took 3.2-3.4 ms, because Deletes are also
 dropped once nothing lies below them.
 
+### Deletion-triggered compaction
+
+The same queue with plain `Delete`, without and with
+`--deletion_trigger_ratio=0.5`:
+
+| pops with | ops/s | head lookup | compaction MB written |
+|---|---:|---:|---:|
+| `Delete` | 3,990 | 13.9 ms | 580 |
+| `Delete`, deletion-triggered compaction | 11,350 | 3.4 ms | 601 |
+| `SingleDelete` (above) | 12,000 | 3.2 ms | 567 |
+
+Tables that are mostly tombstones are compacted down even though no level
+is over budget, until the tombstones reach the level where nothing lies
+below them and are dropped. That costs rewriting the overlapping tables on
+the way (4% more compaction writes here) but gets nearly all of
+SingleDelete's gain for ordinary deletes, with no contract to keep.
+
 ## Auto-tuned rate limiter
 
 `fillrandom` of 1,500,000 keys (100-byte values, uncompressed):

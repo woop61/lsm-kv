@@ -134,6 +134,7 @@ if(KVSTORE_BUILD_TESTS)
             tests/test_file_checksums.cpp
             tests/test_single_delete.cpp
             tests/test_deletion_compaction.cpp
+            tests/test_wide_columns.cpp
             tests/test_internal_key_format.cpp
             tests/test_block.cpp
             tests/test_sstable.cpp

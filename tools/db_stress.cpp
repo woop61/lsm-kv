@@ -6,7 +6,7 @@
 // Stress mode: keys come in blocks of kBlock consecutive keys, and each
 // thread owns the blocks b with b % threads == thread, so a thread's private
 // model of its keys is exact even while other threads write. Threads mix
-// puts, merges (string append), deletes (some followed by one put and a SingleDelete), range deletes (inside one owned block), point reads,
+// puts (a quarter as wide-column entities), merges (string append), deletes (some followed by one put and a SingleDelete), range deletes (inside one owned block), point reads,
 // MultiGets, scans (in both directions), snapshot reads and transactions,
 // and verify every result they get. Transactions are of two kinds: a
 // read-modify-write of keys in one owned block (which must always commit,
@@ -284,7 +284,17 @@ void Worker(DB& db, const Config& c, int t, const std::vector<ColumnFamilyHandle
             } else if (dice < 37) {
                 const int k = own_key();
                 std::string v = new_value(k);
-                db.Put(wo, cf, Key(k), v);
+                if (rng() % 4 == 0) {
+                    // An entity whose default column is the value.
+                    const WideColumns cols = {{"", v}, {"len", std::to_string(v.size())}};
+                    db.PutEntity(wo, cf, Key(k), cols);
+                    if (const auto got = db.GetEntity({}, cf, Key(k)); got != cols) {
+                        failures.Add("GetEntity(" + Key(k) + ") after PutEntity: " +
+                                     (got ? std::to_string(got->size()) + " columns" : std::string("none")));
+                    }
+                } else {
+                    db.Put(wo, cf, Key(k), v);
+                }
                 model[static_cast<size_t>(k)] = std::move(v);
                 ++counters.puts;
             } else if (dice < 45) {

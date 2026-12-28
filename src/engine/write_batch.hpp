@@ -24,6 +24,7 @@
 #include "engine/coding.hpp"
 #include "engine/column_family.hpp"
 #include "engine/internal_key.hpp"
+#include "engine/wide_columns.hpp"
 
 #include <algorithm>
 #include <vector>
@@ -45,6 +46,11 @@ public:
 
     void Put(std::string_view key, std::string_view value) { Add(0, ValueType::kTypeValue, key, value); }
     void Delete(std::string_view key) { Add(0, ValueType::kTypeDeletion, key, {}); }
+    // See DB::PutEntity.
+    void PutEntity(std::string_view key, const WideColumns& columns) { PutEntity(nullptr, key, columns); }
+    void PutEntity(const ColumnFamilyHandle* cf, std::string_view key, const WideColumns& columns) {
+        Add(Id(cf), ValueType::kTypeWideColumnEntity, key, EncodeWideColumns(columns));
+    }
     // See DB::SingleDelete.
     void SingleDelete(std::string_view key) { Add(0, ValueType::kTypeSingleDeletion, key, {}); }
     // A merge operand for `key` (see DB::Merge).

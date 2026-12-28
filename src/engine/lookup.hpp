@@ -22,6 +22,7 @@
 
 #include "engine/internal_key.hpp"
 #include "engine/merge_operator.hpp"
+#include "engine/wide_columns.hpp"
 
 #include <functional>
 #include <stdexcept>
@@ -64,6 +65,11 @@ public:
                     throw std::logic_error("blob index without a blob resolver");
                 }
                 return Finish((*resolve_blob_)(key_, value));
+            case ValueType::kTypeWideColumnEntity:
+                // Merge operands apply to the default column (and the
+                // result is a plain value); alone, the whole entity is kept.
+                if (operands_.empty()) entity_.emplace(value);
+                return Finish(DefaultColumnOf(value));
             case ValueType::kTypeMerge:
                 operands_.emplace_back(value);
                 return false;
@@ -89,10 +95,25 @@ public:
     // The value, or nullopt if the key does not exist (or is deleted).
     [[nodiscard]] std::optional<std::string> Result() const { return result_; }
 
+    // The encoded entity, when the result is a wide-column entity's default
+    // column (no merge operands on top of it).
+    [[nodiscard]] const std::optional<std::string>& Entity() const { return entity_; }
+
+    // Keep merge operands as they are instead of merging them (for
+    // DB::GetMergeOperands): Result() is then the base value alone.
+    void KeepOperands() { keep_operands_ = true; }
+    // The operands found, oldest first (with KeepOperands()).
+    [[nodiscard]] const std::vector<std::string>& Operands() const { return operands_; }
+    // Whether anything was found: a value, an entity or operands.
+    [[nodiscard]] bool Found() const { return result_.has_value() || !operands_.empty(); }
+
 private:
     // `base`: the value the collected merge operands (if any) apply to.
     bool Finish(std::optional<std::string> base) {
         if (operands_.empty()) {
+            result_ = std::move(base);
+        } else if (keep_operands_) {
+            std::reverse(operands_.begin(), operands_.end());  // oldest first
             result_ = std::move(base);
         } else {
             std::reverse(operands_.begin(), operands_.end());  // oldest first
@@ -109,5 +130,7 @@ private:
     std::vector<std::string> operands_;  // newest first
     SequenceNumber covering_ = 0;
     bool done_ = false;
+    bool keep_operands_ = false;
     std::optional<std::string> result_;
+    std::optional<std::string> entity_;
 };

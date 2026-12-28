@@ -86,6 +86,8 @@ const char* TypeName(ValueType type) {
             return "DEL";
         case ValueType::kTypeSingleDeletion:
             return "SINGLE_DEL";
+        case ValueType::kTypeWideColumnEntity:
+            return "ENTITY";
         case ValueType::kTypeMerge:
             return "MERGE";
         case ValueType::kTypeRangeDeletion:

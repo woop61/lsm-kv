@@ -2238,16 +2238,66 @@ DB::ReadView DB::GetReadView(const ReadOptions& options, const ColumnFamilyData&
 std::optional<std::string> DB::LookupKey(const ColumnFamilyData& cfd, const ReadView& view, std::string_view key,
                                          bool fill_cache) const {
     LookupState state(key, view.snapshot, cfd.options.merge_operator.get(), &blob_resolver_);
+    RunLookup(view, state, fill_cache);
+    return state.Result();
+}
+
+void DB::RunLookup(const ReadView& view, LookupState& state, bool fill_cache) const {
+    const std::string_view key = state.key();
     for (const auto& mem : view.memtables) {
         state.AddCoveringTombstone(mem->MaxCoveringTombstone(key, view.snapshot));
         mem->ForEachVersion(key, view.snapshot, [&](ValueType type, SequenceNumber seq, std::string_view value) {
             return state.AddVersion(type, seq, value);
         });
-        if (state.EndSource()) return state.Result();
+        if (state.EndSource()) return;
     }
     view.version->Lookup(state, fill_cache);
     state.Finalize();
-    return state.Result();
+}
+
+void DB::PutEntity(const WriteOptions& options, std::string_view key, const WideColumns& columns) {
+    PutEntity(options, nullptr, key, columns);
+}
+
+void DB::PutEntity(const WriteOptions& options, ColumnFamilyHandle* column_family, std::string_view key,
+                   const WideColumns& columns) {
+    const ColumnFamilyData* cfd = Cfd(column_family);
+    WriteBatch batch;
+    batch.PutEntity(&cfd->handle, key, columns);
+    CheckSizes(key, {});
+    Write(options, batch);
+}
+
+std::optional<WideColumns> DB::GetEntity(const ReadOptions& options, std::string_view key) const {
+    return GetEntity(options, nullptr, key);
+}
+
+std::optional<WideColumns> DB::GetEntity(const ReadOptions& options, ColumnFamilyHandle* column_family,
+                                         std::string_view key) const {
+    const ColumnFamilyData& cfd = *Cfd(column_family);
+    const auto start = std::chrono::steady_clock::now();
+    ScopeExit record{[&] { RecordLatency(LatencyType::kGet, start); }};
+    const ReadView view = GetReadView(options, cfd);
+    LookupState state(key, view.snapshot, cfd.options.merge_operator.get(), &blob_resolver_);
+    RunLookup(view, state, options.fill_cache);
+    if (state.Entity()) return DecodeWideColumns(*state.Entity());
+    if (auto value = state.Result()) return WideColumns{{kDefaultWideColumnName, std::move(*value)}};
+    return std::nullopt;
+}
+
+std::optional<DB::MergeOperands> DB::GetMergeOperands(const ReadOptions& options, std::string_view key) const {
+    return GetMergeOperands(options, nullptr, key);
+}
+
+std::optional<DB::MergeOperands> DB::GetMergeOperands(const ReadOptions& options, ColumnFamilyHandle* column_family,
+                                                      std::string_view key) const {
+    const ColumnFamilyData& cfd = *Cfd(column_family);
+    const ReadView view = GetReadView(options, cfd);
+    LookupState state(key, view.snapshot, nullptr, &blob_resolver_);
+    state.KeepOperands();
+    RunLookup(view, state, options.fill_cache);
+    if (!state.Found()) return std::nullopt;
+    return MergeOperands{state.Result(), state.Operands()};
 }
 
 SequenceNumber DB::NewestSequenceForKey(const ColumnFamilyData& cfd, std::string_view key) const {
