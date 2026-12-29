@@ -265,7 +265,7 @@ public:
     bool ForEachVersion(std::string_view user_key, SequenceNumber snapshot, bool fill_cache, Fn&& fn) const {
         if (!KeyMayMatch(user_key)) return false;
         Iterator it(this, fill_cache);
-        it.Seek(EncodeInternalKey(user_key, std::min(snapshot, kMaxSequenceNumber), kValueTypeForSeek));
+        it.SeekForGet(EncodeInternalKey(user_key, std::min(snapshot, kMaxSequenceNumber), kValueTypeForSeek));
         for (; it.Valid(); it.Next()) {
             const ParsedInternalKey parsed = ParseInternalKey(it.key());
             if (parsed.user_key != user_key) return false;
@@ -458,6 +458,20 @@ public:
             index_iter_.Seek(internal_key);
             InitDataBlock();
             if (data_iter_) data_iter_->Seek(internal_key);
+            SkipEmptyDataBlocksForward();
+        }
+
+        // Seek() for a point lookup of the key's user key: may leave the
+        // iterator invalid instead when the data block's hash index shows
+        // that no version of that user key is at or after internal_key
+        // (Block::Iterator::SeekForGet). Next() works as after Seek().
+        void SeekForGet(std::string_view internal_key) {
+            index_iter_.Seek(internal_key);
+            InitDataBlock();
+            if (data_iter_ && !data_iter_->SeekForGet(internal_key)) {
+                data_iter_.reset();
+                return;
+            }
             SkipEmptyDataBlocksForward();
         }
 

@@ -12,7 +12,7 @@
 //            [--enable_blob_files=false] [--min_blob_size=4096] [--blob_gc_age_cutoff=0.25]
 //            [--blob_gc_force_threshold=1.0] [--filter_type=bloom|ribbon] [--bloom_bits=10]
 //            [--index_partition_size=0] [--cache_high_priority_ratio=0.5] [--wal_compression=none|snappy|zstd]
-//            [--fifo_allow_compaction=false] [--dynamic_level_bytes=false] [--compaction_pri=round_robin|min_overlapping_ratio] [--deletion_trigger_ratio=0] [--memtable_bloom_size_ratio=0] [--row_cache_size=0] [--periodic_compaction_seconds=0]
+//            [--fifo_allow_compaction=false] [--dynamic_level_bytes=false] [--compaction_pri=round_robin|min_overlapping_ratio] [--deletion_trigger_ratio=0] [--memtable_bloom_size_ratio=0] [--row_cache_size=0] [--data_block_hash_index=false] [--block_size=4096] [--periodic_compaction_seconds=0]
 //            [--zstd_dict_bytes=0] [--zstd_max_train_bytes=0] [--bottommost_compression=none|snappy|zstd] [--value_kind=random|json] [--file_checksums=false] [--single_delete=false] [--queue_window=10000] [--queue_background=0]
 //            [--readahead_size=0] [--compaction_readahead_size=0] [--max_auto_readahead_size=262144]
 //
@@ -114,6 +114,8 @@ struct Config {
     double deletion_trigger_ratio = 0;
     double memtable_bloom_size_ratio = 0;
     size_t row_cache_size = 0;
+    bool data_block_hash_index = false;
+    size_t block_size = 4096;
     size_t zstd_dict_bytes = 0;
     bool file_checksums = false;
     bool single_delete = false;
@@ -276,6 +278,8 @@ private:
         o.compaction.priority = c_.compaction_pri;
         o.compaction.deletion_trigger_ratio = c_.deletion_trigger_ratio;
         o.memtable_bloom_size_ratio = c_.memtable_bloom_size_ratio;
+        o.table_options.data_block_hash_index = c_.data_block_hash_index;
+        o.table_options.block_size = c_.block_size;
         if (c_.row_cache_size > 0) o.row_cache = std::make_shared<RowCache>(c_.row_cache_size);
         o.compaction.bottommost_compression = c_.bottommost_compression;
         o.table_options.zstd_dict_bytes = c_.zstd_dict_bytes;
@@ -750,7 +754,7 @@ int main(int argc, char** argv) {
                     "         [--enable_blob_files=false] [--min_blob_size=4096] [--blob_gc_age_cutoff=0.25]\n"
                     "         [--blob_gc_force_threshold=1.0] [--filter_type=bloom|ribbon] [--bloom_bits=10]\n"
                     "         [--index_partition_size=0] [--cache_high_priority_ratio=0.5] [--wal_compression=none|snappy|zstd]\n"
-                    "         [--fifo_allow_compaction=false] [--dynamic_level_bytes=false] [--compaction_pri=round_robin|min_overlapping_ratio] [--deletion_trigger_ratio=0] [--memtable_bloom_size_ratio=0] [--row_cache_size=0] [--periodic_compaction_seconds=0]\n"
+                    "         [--fifo_allow_compaction=false] [--dynamic_level_bytes=false] [--compaction_pri=round_robin|min_overlapping_ratio] [--deletion_trigger_ratio=0] [--memtable_bloom_size_ratio=0] [--row_cache_size=0] [--data_block_hash_index=false] [--block_size=4096] [--periodic_compaction_seconds=0]\n"
                     "         [--zstd_dict_bytes=0] [--zstd_max_train_bytes=0] [--bottommost_compression=none|snappy|zstd] [--value_kind=random|json] [--file_checksums=false] [--single_delete=false] [--queue_window=10000] [--queue_background=0]\n"
                     "         [--readahead_size=0] [--compaction_readahead_size=0] [--max_auto_readahead_size=262144]\n"
                     "Other benchmark names: multireadrandom, readmissing, prefixscan, prefixmiss, mergerandom,\n"
@@ -815,6 +819,8 @@ int main(int argc, char** argv) {
         c.deletion_trigger_ratio = std::stod(flags.Str("deletion_trigger_ratio", "0"));
         c.memtable_bloom_size_ratio = std::stod(flags.Str("memtable_bloom_size_ratio", "0"));
         c.row_cache_size = static_cast<size_t>(flags.Int("row_cache_size", 0));
+        c.data_block_hash_index = flags.Bool("data_block_hash_index", false);
+        c.block_size = static_cast<size_t>(flags.Int("block_size", 4096));
         if (const std::string pri = flags.Str("compaction_pri", "round_robin"); pri == "min_overlapping_ratio") {
             c.compaction_pri = CompactionPriority::kMinOverlappingRatio;
         } else if (pri != "round_robin") {
