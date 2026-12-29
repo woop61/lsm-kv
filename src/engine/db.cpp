@@ -2387,7 +2387,7 @@ void DB::RunLookup(const ReadView& view, LookupState& state, bool fill_cache) co
         });
         if (state.EndSource()) return;
     }
-    view.version->Lookup(state, fill_cache);
+    view.version->Lookup(state, fill_cache, row_cache_ref_.cache != nullptr ? &row_cache_ref_ : nullptr);
     state.Finalize();
 }
 

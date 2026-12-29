@@ -138,6 +138,7 @@ if(KVSTORE_BUILD_TESTS)
             tests/test_iterator_refresh.cpp
             tests/test_memtable_bloom.cpp
             tests/test_change_feed.cpp
+            tests/test_row_cache.cpp
             tests/test_internal_key_format.cpp
             tests/test_block.cpp
             tests/test_sstable.cpp

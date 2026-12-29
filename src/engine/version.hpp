@@ -20,6 +20,7 @@
 #include "engine/blob.hpp"
 #include "engine/internal_key.hpp"
 #include "engine/lookup.hpp"
+#include "engine/row_cache.hpp"
 #include "engine/table_cache.hpp"
 #include "engine/version_edit.hpp"
 #include "table/table.hpp"
@@ -76,6 +77,12 @@ private:
 // The DB fills in table_cache and lifetime: table() then opens the file on
 // demand through the cache (which bounds the number of open files). Tests
 // and tools may instead pass an already open table as pinned_table.
+// A database's view of a shared row cache (Options::row_cache).
+struct RowCacheRef {
+    RowCache* cache;
+    uint64_t db_id;  // RowCache::NewId(), once per DB
+};
+
 struct FileMeta {
     TableFileInfo info;
     std::shared_ptr<const sstable::Table> pinned_table{};
@@ -123,16 +130,18 @@ public:
     // Feeds `state` from the tables that may hold its key: level 0 newest
     // first, then the one candidate table of each deeper level, until it has
     // its answer (see engine/lookup.hpp).
-    void Lookup(LookupState& state, bool fill_cache = true) const {
+    // With `row_cache`, each table's versions of the key come from (or go
+    // into) the row cache.
+    void Lookup(LookupState& state, bool fill_cache = true, const RowCacheRef* row_cache = nullptr) const {
         const std::string_view key = state.key();
         for (const FileRef& f : levels[0]) {
             if (key < f->smallest_user_key() || f->EndsBefore(key)) continue;
-            if (Probe(*f, state, fill_cache)) return;
+            if (Probe(*f, state, fill_cache, row_cache)) return;
         }
         for (int level = 1; level < kNumLevels; ++level) {
             const FileRef* f = FindFile(level, key);
             if (f == nullptr) continue;
-            if (Probe(**f, state, fill_cache)) return;
+            if (Probe(**f, state, fill_cache, row_cache)) return;
         }
     }
 
@@ -282,15 +291,36 @@ public:
     }
 
 private:
-    static bool Probe(const FileMeta& f, LookupState& state, bool fill_cache) {
+    static bool Probe(const FileMeta& f, LookupState& state, bool fill_cache, const RowCacheRef* row_cache) {
         const std::shared_ptr<const sstable::Table> table = f.table();
         if (const auto& tombstones = table->RangeTombstones()) {
             state.AddCoveringTombstone(tombstones->MaxCoveringSeq(state.key(), state.snapshot()));
         }
-        table->ForEachVersion(state.key(), state.snapshot(), fill_cache,
-                              [&](ValueType type, SequenceNumber seq, std::string_view value) {
-                                  return state.AddVersion(type, seq, value);
-                              });
+        auto add = [&](ValueType type, SequenceNumber seq, std::string_view value) {
+            return state.AddVersion(type, seq, value);
+        };
+        if (row_cache == nullptr) {
+            table->ForEachVersion(state.key(), state.snapshot(), fill_cache, add);
+            return state.EndSource();
+        }
+        const std::string cache_key = RowCache::MakeKey(row_cache->db_id, f.info.number, state.key());
+        std::shared_ptr<const std::string> versions = row_cache->cache->Lookup(cache_key);
+        if (versions == nullptr) {
+            // Every version, whatever the snapshot: the entry serves them all.
+            std::string encoded;
+            table->ForEachVersion(state.key(), kMaxSequenceNumber, fill_cache,
+                                  [&](ValueType type, SequenceNumber seq, std::string_view value) {
+                                      RowCache::AppendVersion(encoded, type, seq, value);
+                                      return false;
+                                  });
+            auto owned = std::make_shared<const std::string>(encoded);
+            if (fill_cache) row_cache->cache->Insert(cache_key, std::move(encoded));
+            versions = std::move(owned);
+        }
+        const SequenceNumber snapshot = state.snapshot();
+        RowCache::ForEachVersion(*versions, [&](ValueType type, SequenceNumber seq, std::string_view value) {
+            return seq <= snapshot && add(type, seq, value);
+        });
         return state.EndSource();
     }
 };

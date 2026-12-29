@@ -12,7 +12,7 @@
 //            [--enable_blob_files=false] [--min_blob_size=4096] [--blob_gc_age_cutoff=0.25]
 //            [--blob_gc_force_threshold=1.0] [--filter_type=bloom|ribbon] [--bloom_bits=10]
 //            [--index_partition_size=0] [--cache_high_priority_ratio=0.5] [--wal_compression=none|snappy|zstd]
-//            [--fifo_allow_compaction=false] [--dynamic_level_bytes=false] [--compaction_pri=round_robin|min_overlapping_ratio] [--deletion_trigger_ratio=0] [--memtable_bloom_size_ratio=0] [--periodic_compaction_seconds=0]
+//            [--fifo_allow_compaction=false] [--dynamic_level_bytes=false] [--compaction_pri=round_robin|min_overlapping_ratio] [--deletion_trigger_ratio=0] [--memtable_bloom_size_ratio=0] [--row_cache_size=0] [--periodic_compaction_seconds=0]
 //            [--zstd_dict_bytes=0] [--zstd_max_train_bytes=0] [--bottommost_compression=none|snappy|zstd] [--value_kind=random|json] [--file_checksums=false] [--single_delete=false] [--queue_window=10000] [--queue_background=0]
 //            [--readahead_size=0] [--compaction_readahead_size=0] [--max_auto_readahead_size=262144]
 //
@@ -32,6 +32,7 @@
 //                        key with it (ReadOptions::prefix_same_as_start)
 //   prefixmiss           Seek to prefixes that fall between existing keys
 //                        and so match nothing: what prefix bloom filters skip
+//   readhot              readrandom over a fixed random 1% of the keys
 //   readmissing          Get keys that sort between existing ones and are
 //                        absent: what the bloom or ribbon filter answers
 //   mergerandom          Merge (uint64 add) into num/10 random counters
@@ -112,6 +113,7 @@ struct Config {
     CompactionPriority compaction_pri = CompactionPriority::kRoundRobin;
     double deletion_trigger_ratio = 0;
     double memtable_bloom_size_ratio = 0;
+    size_t row_cache_size = 0;
     size_t zstd_dict_bytes = 0;
     bool file_checksums = false;
     bool single_delete = false;
@@ -206,6 +208,8 @@ public:
                 r = Parallel([&](int t) { return ReadRandom(t); });
             } else if (name == "readmissing") {
                 r = Parallel([&](int t) { return ReadRandom(t, /*missing=*/true); });
+            } else if (name == "readhot") {
+                r = Parallel([&](int t) { return ReadRandom(t, /*missing=*/false, /*hot=*/true); });
             } else if (name == "readseq") {
                 r = Scan(/*forward=*/true);
             } else if (name == "readreverse") {
@@ -272,6 +276,7 @@ private:
         o.compaction.priority = c_.compaction_pri;
         o.compaction.deletion_trigger_ratio = c_.deletion_trigger_ratio;
         o.memtable_bloom_size_ratio = c_.memtable_bloom_size_ratio;
+        if (c_.row_cache_size > 0) o.row_cache = std::make_shared<RowCache>(c_.row_cache_size);
         o.compaction.bottommost_compression = c_.bottommost_compression;
         o.table_options.zstd_dict_bytes = c_.zstd_dict_bytes;
         o.file_checksums = c_.file_checksums;
@@ -402,12 +407,14 @@ private:
         return total;
     }
 
-    Result ReadRandom(int t, bool missing = false) {
+    // hot: reads only a random 1% of the keys (the same 1% every run).
+    Result ReadRandom(int t, bool missing = false, bool hot = false) {
         std::mt19937_64 rng(2000 + static_cast<uint64_t>(t));
         Result r;
         const uint64_t n = (c_.reads ? c_.reads : c_.num) / static_cast<uint64_t>(c_.threads);
+        const uint64_t hot_keys = std::max<uint64_t>(1, c_.num / 100);
         for (uint64_t i = 0; i < n; ++i) {
-            const uint64_t k = rng() % c_.num;
+            const uint64_t k = hot ? (((rng() % hot_keys) * 0x9E3779B97F4A7C15ULL) >> 1) % c_.num : rng() % c_.num;
             const std::string key = missing ? Key(k) + "." : Key(k);  // "." sorts right after Key(k)
             if (auto v = db_->Get({}, CfOf(k), key)) {
                 ++r.found;
@@ -743,7 +750,7 @@ int main(int argc, char** argv) {
                     "         [--enable_blob_files=false] [--min_blob_size=4096] [--blob_gc_age_cutoff=0.25]\n"
                     "         [--blob_gc_force_threshold=1.0] [--filter_type=bloom|ribbon] [--bloom_bits=10]\n"
                     "         [--index_partition_size=0] [--cache_high_priority_ratio=0.5] [--wal_compression=none|snappy|zstd]\n"
-                    "         [--fifo_allow_compaction=false] [--dynamic_level_bytes=false] [--compaction_pri=round_robin|min_overlapping_ratio] [--deletion_trigger_ratio=0] [--memtable_bloom_size_ratio=0] [--periodic_compaction_seconds=0]\n"
+                    "         [--fifo_allow_compaction=false] [--dynamic_level_bytes=false] [--compaction_pri=round_robin|min_overlapping_ratio] [--deletion_trigger_ratio=0] [--memtable_bloom_size_ratio=0] [--row_cache_size=0] [--periodic_compaction_seconds=0]\n"
                     "         [--zstd_dict_bytes=0] [--zstd_max_train_bytes=0] [--bottommost_compression=none|snappy|zstd] [--value_kind=random|json] [--file_checksums=false] [--single_delete=false] [--queue_window=10000] [--queue_background=0]\n"
                     "         [--readahead_size=0] [--compaction_readahead_size=0] [--max_auto_readahead_size=262144]\n"
                     "Other benchmark names: multireadrandom, readmissing, prefixscan, prefixmiss, mergerandom,\n"
@@ -807,6 +814,7 @@ int main(int argc, char** argv) {
         c.dynamic_level_bytes = flags.Bool("dynamic_level_bytes", false);
         c.deletion_trigger_ratio = std::stod(flags.Str("deletion_trigger_ratio", "0"));
         c.memtable_bloom_size_ratio = std::stod(flags.Str("memtable_bloom_size_ratio", "0"));
+        c.row_cache_size = static_cast<size_t>(flags.Int("row_cache_size", 0));
         if (const std::string pri = flags.Str("compaction_pri", "round_robin"); pri == "min_overlapping_ratio") {
             c.compaction_pri = CompactionPriority::kMinOverlappingRatio;
         } else if (pri != "round_robin") {

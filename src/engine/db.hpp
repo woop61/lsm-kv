@@ -168,6 +168,12 @@ struct Options {
     // deletes them at once. The clock is Options::now_seconds; files found
     // in the archive at Open start their time again.
     uint64_t wal_ttl_seconds = 0;
+    // Cache of point lookup results per table (engine/row_cache.hpp): Get,
+    // MultiGet, GetEntity and GetMergeOperands of keys looked up before skip
+    // the table's filter, index and data block. Null: none. May be shared
+    // between databases. ReadOptions::fill_cache = false reads it but
+    // doesn't add to it.
+    std::shared_ptr<RowCache> row_cache;
 
     // Level sizes, L0 trigger and output file size for compaction.
     CompactionOptions compaction{};
@@ -1278,6 +1284,8 @@ private:
 
     // Leaf lock: held while WAL files are retired, purged, or listed and
     // opened by GetUpdatesSince, so a reader never misses a file moving.
+    // Options::row_cache with this database's id in it (cache null: none).
+    const RowCacheRef row_cache_ref_{options_.row_cache.get(), options_.row_cache ? options_.row_cache->NewId() : 0};
     mutable std::mutex wal_archive_mutex_;
     std::map<uint64_t, uint64_t> wal_archive_;  // archived WAL -> NowSeconds() when archived
     MutableOptions mutable_;
