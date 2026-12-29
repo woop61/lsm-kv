@@ -13,14 +13,17 @@
 //                 stay hidden; the tombstone is dropped later like any other
 //   kChangeValue  replace the value with *new_value
 //
-// The filter sees plain values, including the result of a merge that
-// compaction resolved; it doesn't see merge operands or tombstones.
+// Filter() sees plain values, including the result of a merge that
+// compaction resolved; FilterEntity() sees wide-column entities (its
+// kChangeValue writes *new_columns as the new entity). Neither sees merge
+// operands or tombstones.
 // Called from the compaction thread; must be thread-safe and fast.
 //
 // TtlCompactionFilter below is the classic use: values carry an expiry
 // time, and compaction purges expired ones.
 
 #include "engine/coding.hpp"
+#include "engine/wide_columns.hpp"
 
 #include <chrono>
 #include <cstdint>
@@ -39,6 +42,12 @@ public:
     // `level`: the level the compaction writes to.
     virtual Decision Filter(int level, std::string_view key, std::string_view value,
                             std::string* new_value) const = 0;
+
+    // Entities (see DB::PutEntity). The default keeps every entity.
+    virtual Decision FilterEntity(int /*level*/, std::string_view /*key*/, const WideColumns& /*columns*/,
+                                  WideColumns* /*new_columns*/) const {
+        return Decision::kKeep;
+    }
 };
 
 // Values with a time to live. A TTL value is

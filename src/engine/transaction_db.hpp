@@ -171,12 +171,17 @@ public:
     void Delete(const WriteOptions& options, ColumnFamilyHandle* column_family, std::string_view key);
     void Merge(const WriteOptions& options, ColumnFamilyHandle* column_family, std::string_view key,
                std::string_view operand);
+    void PutEntity(const WriteOptions& options, ColumnFamilyHandle* column_family, std::string_view key,
+                   const WideColumns& columns);
     // Locks every key of the batch (DeleteRange entries are not allowed).
     void Write(const WriteOptions& options, const WriteBatch& batch);
 
     // Reads don't lock.
     [[nodiscard]] std::optional<std::string> Get(const ReadOptions& options, std::string_view key) const {
         return db_->Get(options, key);
+    }
+    [[nodiscard]] std::optional<WideColumns> GetEntity(const ReadOptions& options, std::string_view key) const {
+        return db_->GetEntity(options, key);
     }
     [[nodiscard]] DB* GetBaseDB() const noexcept { return db_.get(); }
 
@@ -228,6 +233,9 @@ public:
     void Put(ColumnFamilyHandle* column_family, std::string_view key, std::string_view value);
     void Delete(ColumnFamilyHandle* column_family, std::string_view key);
     void Merge(ColumnFamilyHandle* column_family, std::string_view key, std::string_view operand);
+    // A wide-column entity (see DB::PutEntity).
+    void PutEntity(std::string_view key, const WideColumns& columns) { PutEntity(nullptr, key, columns); }
+    void PutEntity(ColumnFamilyHandle* column_family, std::string_view key, const WideColumns& columns);
 
     // Without locking: own writes over the newest data (or the snapshot).
     [[nodiscard]] std::optional<std::string> Get(const ReadOptions& options, std::string_view key) const {
@@ -235,6 +243,12 @@ public:
     }
     [[nodiscard]] std::optional<std::string> Get(const ReadOptions& options, ColumnFamilyHandle* column_family,
                                                  std::string_view key) const;
+    // Without locking: the key's columns (see DB::GetEntity).
+    [[nodiscard]] std::optional<WideColumns> GetEntity(const ReadOptions& options, std::string_view key) const {
+        return GetEntity(options, nullptr, key);
+    }
+    [[nodiscard]] std::optional<WideColumns> GetEntity(const ReadOptions& options,
+                                                       ColumnFamilyHandle* column_family, std::string_view key) const;
     // Lock the key, then Get it.
     [[nodiscard]] std::optional<std::string> GetForUpdate(const ReadOptions& options, std::string_view key) {
         return GetForUpdate(options, nullptr, key);
@@ -262,7 +276,7 @@ public:
     // Two-phase commit (see the top of this file). The name must be unique
     // among the TransactionDB's named transactions (std::invalid_argument
     // otherwise) and set before Prepare. Prepare logs the writes; after it,
-    // Put, Delete, Merge and the savepoint calls throw std::logic_error.
+    // Put, PutEntity, Delete, Merge and the savepoint calls throw std::logic_error.
     void SetName(const std::string& name);
     [[nodiscard]] const std::string& GetName() const noexcept { return name_; }
     void Prepare();
@@ -284,7 +298,7 @@ private:
         ColumnFamilyHandle* column_family;  // never null (the default one's handle)
         ValueType type;
         std::string key;
-        std::string value;
+        std::string value;  // an entity's encoded columns
     };
     void LockKey(ColumnFamilyHandle* column_family, std::string_view key);
     void Buffer(ColumnFamilyHandle* column_family, ValueType type, std::string_view key, std::string_view value);

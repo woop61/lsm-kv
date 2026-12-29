@@ -665,3 +665,25 @@ minute. The auto-tuned limiter started at half its ceiling and stepped up
 four times as compaction kept draining it. Under a light load it walks down
 to 1/20 of the ceiling instead (covered by a unit test), so a compaction
 burst starts gently and gets only the bandwidth it turns out to need.
+
+## Memtable Bloom filters
+
+`db_bench --memtable_bloom_size_ratio=0.02` against `0` (release build,
+100-byte values):
+
+| workload | without | with |
+|---|---:|---:|
+| 400k keys, all in one 128 MiB memtable: `readmissing` | 3.68 us/op | 0.44 us/op |
+| same: `readrandom` (63% found) | 3.20 us/op | 2.93 us/op |
+| 1M keys, 64 MiB memtables, mostly in tables: `readrandom` | 10.07 us/op | 8.27 us/op |
+| same: `overwrite` | 5.41 us/op | 4.93 us/op |
+
+A lookup searches every memtable (the active one and those waiting to be
+flushed) before the tables, and a skiplist search of a key it doesn't hold
+costs about as much as one that finds it: some 20 dependent cache misses
+in a big memtable. The filter answers most of those with one cache line
+(it is blocked: all six probes of a key fall in one 64-byte block). Writes
+pay one hash and six atomic ORs per key, which didn't show (`overwrite` was
+within noise, here slightly faster). Iterators can't use it: a scan has to
+merge every memtable anyway.
+

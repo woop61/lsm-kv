@@ -98,7 +98,7 @@ std::string Show(const std::optional<std::string>& v) {
 }
 
 struct Counters {
-    std::atomic<uint64_t> puts{0}, merges{0}, deletes{0}, single_deletes{0}, range_deletes{0}, gets{0}, multi_gets{0}, scans{0},
+    std::atomic<uint64_t> puts{0}, merges{0}, deletes{0}, single_deletes{0}, range_deletes{0}, gets{0}, multi_gets{0}, scans{0}, refreshes{0},
             snapshot_reads{0}, compactions{0}, transactions{0}, increments{0}, conflicts{0}, cross_cf_batches{0},
             cf_churn{0};
 };
@@ -165,6 +165,7 @@ Options MakeOptions(const Config& c, sstable::CompressionType codec) {
         o.compaction.deletion_trigger_ratio = 0.3;
         o.compaction.deletion_trigger_min_entries = 64;
     }
+    if (c.seed % 2 == 1) o.memtable_bloom_size_ratio = 0.05;
     if (c.seed % 5 == 0) {
         o.compaction.periodic_compaction_seconds = 3;
         o.periodic_work_interval = std::chrono::milliseconds(500);
@@ -236,6 +237,9 @@ void Worker(DB& db, const Config& c, int t, const std::vector<ColumnFamilyHandle
     };
 
     uint64_t churn = 0;
+    // Iterators kept between scans and Refresh()ed: they must see every
+    // write made since, like a new one.
+    std::vector<std::unique_ptr<DBIterator>> kept(cfs.size());
     while (std::chrono::steady_clock::now() < deadline && !failures.failed()) {
         const uint64_t dice = rng() % 100;
         const size_t ci = static_cast<size_t>(rng() % cfs.size());
@@ -457,7 +461,14 @@ void Worker(DB& db, const Config& c, int t, const std::vector<ColumnFamilyHandle
                 // model's value, and nothing owned that the model lacks.
                 const int start = static_cast<int>(rng() % static_cast<uint64_t>(c.keys));
                 const bool forward = rng() % 2 == 0;
-                auto it = db.NewIterator(OwnedKeysOnly(), cf);
+                std::unique_ptr<DBIterator> it;
+                if (kept[ci] && rng() % 2 == 0) {
+                    it = std::move(kept[ci]);
+                    it->Refresh();
+                    ++counters.refreshes;
+                } else {
+                    it = db.NewIterator(OwnedKeysOnly(), cf);
+                }
                 if (forward) {
                     it->Seek(Key(start));
                 } else {
@@ -501,6 +512,7 @@ void Worker(DB& db, const Config& c, int t, const std::vector<ColumnFamilyHandle
                 }
                 if (!it->Valid()) step_expect(forward ? c.keys : -1);
                 ++counters.scans;
+                if (rng() % 2 == 0) kept[ci] = std::move(it);
             } else if (dice < 99) {
                 // Snapshot isolation: remember some values, overwrite them,
                 // and read them back through the snapshot.
@@ -679,7 +691,7 @@ int RunStress(const Config& c) {
                            counters.multi_gets + counters.scans + counters.snapshot_reads + counters.transactions +
                            counters.increments + counters.cross_cf_batches + counters.cf_churn;
     std::printf("%s: %llu ops in %.1fs (%.0f ops/s): %llu puts, %llu merges, %llu deletes (%llu single), %llu range deletes, %llu gets, "
-                "%llu multigets, %llu scans, %llu snapshot checks, %llu transactions, %llu counter increments "
+                "%llu multigets, %llu scans (%llu refreshed), %llu snapshot checks, %llu transactions, %llu counter increments "
                 "(%llu conflicts retried), %llu compact ranges, %llu cross-column-family batches, %llu column families "
                 "created and dropped\n",
                 failures.failed() ? "FAILED" : "OK", static_cast<unsigned long long>(total), secs,
@@ -691,6 +703,7 @@ int RunStress(const Config& c) {
                 static_cast<unsigned long long>(counters.gets.load()),
                 static_cast<unsigned long long>(counters.multi_gets.load()),
                 static_cast<unsigned long long>(counters.scans.load()),
+                static_cast<unsigned long long>(counters.refreshes.load()),
                 static_cast<unsigned long long>(counters.snapshot_reads.load()),
                 static_cast<unsigned long long>(counters.transactions.load()),
                 static_cast<unsigned long long>(counters.increments.load()),

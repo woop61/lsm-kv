@@ -7,6 +7,10 @@
 #include <gtest/gtest.h>
 #include "engine/db.hpp"
 #include "engine/merge_operator.hpp"
+#include "engine/sst_file_writer.hpp"
+#include "engine/transaction.hpp"
+#include "engine/transaction_db.hpp"
+#include "engine/write_batch_with_index.hpp"
 #include "engine/wide_columns.hpp"
 #include "support/temp_dir.hpp"
 
@@ -193,4 +197,134 @@ TEST_F(WideColumnTest, GetMergeOperandsReturnsThemUnmerged) {
     EXPECT_EQ(ops->operands, (std::vector<std::string>{"y"}));
     db->Delete({}, "p");
     EXPECT_FALSE(db->GetMergeOperands({}, "p").has_value());
+}
+
+namespace {
+
+const WideColumns kCols = {{"", "dflt"}, {"a", "1"}, {"b", "2"}};
+
+}  // namespace
+
+TEST_F(WideColumnTest, TransactionsSeeTheirOwnEntities) {
+    auto db = DB::Open(SmallOptions(), path());
+    db->Put({}, "plain", "p");
+    db->PutEntity({}, "e", kCols);
+
+    auto txn = db->BeginTransaction();
+    txn->PutEntity("x", {{"c", "3"}});
+    txn->PutEntity("plain", kCols);                   // overwrites a plain value
+    txn->Put("e", "now-plain");                       // and the other way round
+    txn->Merge("x", "m");                             // merges apply to the default column
+    EXPECT_EQ(txn->GetEntity({}, "plain"), kCols);
+    EXPECT_EQ(txn->Get({}, "plain"), "dflt");
+    EXPECT_EQ(txn->GetEntity({}, "e"), (WideColumns{{"", "now-plain"}}));
+    EXPECT_EQ(txn->Get({}, "x"), ",m");               // empty default column, then the operand
+    EXPECT_EQ(txn->GetEntity({}, "x"), (WideColumns{{"", ",m"}}));
+    EXPECT_EQ(db->GetEntity({}, "e"), kCols);         // not committed yet
+
+    {
+        std::map<std::string, Seen> seen;
+        auto it = txn->NewIterator({});
+        for (it->SeekToFirst(); it->Valid(); it->Next()) seen.emplace(it->key(), Seen{std::string(it->value()), it->columns()});
+        std::map<std::string, Seen> back;
+        for (it->SeekToLast(); it->Valid(); it->Prev()) back.emplace(it->key(), Seen{std::string(it->value()), it->columns()});
+        EXPECT_EQ(seen, back);
+        EXPECT_EQ(seen.at("plain"), (Seen{"dflt", kCols}));
+        EXPECT_EQ(seen.at("e"), (Seen{"now-plain", {{"", "now-plain"}}}));
+        EXPECT_EQ(seen.at("x"), (Seen{",m", {{"", ",m"}}}));
+    }
+    txn->Commit();
+    EXPECT_EQ(db->GetEntity({}, "plain"), kCols);
+    EXPECT_EQ(db->Get({}, "e"), "now-plain");
+    EXPECT_EQ(db->Get({}, "x"), ",m");
+
+    // The base iterator's entities show through a transaction's iterator.
+    auto t2 = db->BeginTransaction();
+    t2->Put("zzz", "v");
+    auto it = t2->NewIterator({});
+    it->Seek("plain");
+    ASSERT_TRUE(it->Valid());
+    EXPECT_EQ(it->columns(), kCols);
+    EXPECT_THROW(t2->PutEntity("bad", {{"a", "1"}, {"a", "2"}}), std::invalid_argument);
+}
+
+TEST_F(WideColumnTest, PessimisticTransactionsLockAndSurvivePrepare) {
+    {
+        auto tdb = TransactionDB::Open(SmallOptions(), {}, path());
+        tdb->PutEntity({}, nullptr, "one", kCols);
+        EXPECT_EQ(tdb->GetEntity({}, "one"), kCols);
+
+        auto txn = tdb->BeginTransaction();
+        txn->PutEntity("two", {{"", "d2"}, {"z", "26"}});
+        EXPECT_EQ(txn->NumLocks(), 1u);
+        EXPECT_EQ(txn->GetEntity({}, "two"), (WideColumns{{"", "d2"}, {"z", "26"}}));
+        txn->SetSavePoint();
+        txn->PutEntity("three", kCols);
+        txn->RollbackToSavePoint();                   // replays the buffered entity
+        EXPECT_EQ(txn->GetEntity({}, "three"), std::nullopt);
+        EXPECT_EQ(txn->GetEntity({}, "two"), (WideColumns{{"", "d2"}, {"z", "26"}}));
+        txn->SetName("t");
+        txn->Prepare();
+        EXPECT_THROW(txn->PutEntity("four", kCols), std::logic_error);
+        // Destroyed while prepared: stays prepared in the WAL.
+    }
+    auto tdb = TransactionDB::Open(SmallOptions(), {}, path());
+    ASSERT_EQ(tdb->GetPreparedTransactionNames(), std::vector<std::string>{"t"});
+    auto txn = tdb->ResumePreparedTransaction("t");
+    txn->Commit();
+    EXPECT_EQ(tdb->GetEntity({}, "two"), (WideColumns{{"", "d2"}, {"z", "26"}}));
+    EXPECT_EQ(tdb->GetEntity({}, "one"), kCols);
+}
+
+TEST_F(WideColumnTest, SstFileWriterIngestsEntities) {
+    auto db = DB::Open(SmallOptions(), path());
+    db->Put({}, "b", "old");
+    const fs::path file = dir_.path() / "in.sst";
+    SstFileWriter writer;
+    writer.Open(file);
+    writer.Put("a", "plain");
+    writer.PutEntity("b", kCols);
+    EXPECT_THROW(writer.PutEntity("c", {{"x", "1"}, {"x", "1"}}), std::invalid_argument);
+    writer.Finish();
+    db->IngestExternalFiles({file});
+    EXPECT_EQ(db->Get({}, "a"), "plain");
+    EXPECT_EQ(db->GetEntity({}, "b"), kCols);
+    EXPECT_EQ(db->Get({}, "b"), "dflt");
+    db->CompactRange(std::nullopt, std::nullopt);
+    EXPECT_EQ(db->GetEntity({}, "b"), kCols);
+}
+
+namespace {
+
+// Drops entities with a "drop" column, adds a "seen" column to the others,
+// and leaves plain values alone.
+class EntityFilter : public CompactionFilter {
+public:
+    std::string Name() const override { return "EntityFilter"; }
+    Decision Filter(int, std::string_view, std::string_view, std::string*) const override { return Decision::kKeep; }
+    Decision FilterEntity(int, std::string_view, const WideColumns& columns, WideColumns* out) const override {
+        for (const auto& c : columns) {
+            if (c.name == "drop") return Decision::kRemove;
+        }
+        *out = columns;
+        out->push_back({"seen", "y"});
+        return Decision::kChangeValue;
+    }
+};
+
+}  // namespace
+
+TEST_F(WideColumnTest, CompactionFiltersSeeEntities) {
+    Options o = SmallOptions();
+    o.compaction_filter = std::make_shared<EntityFilter>();
+    auto db = DB::Open(o, path());
+    db->Put({}, "a", "plain");
+    db->PutEntity({}, "b", {{"drop", "1"}});
+    db->PutEntity({}, "c", {{"", "d"}});
+    db->Flush();
+    db->CompactRange(std::nullopt, std::nullopt);
+    EXPECT_EQ(db->Get({}, "a"), "plain");
+    EXPECT_EQ(db->GetEntity({}, "b"), std::nullopt);
+    EXPECT_EQ(db->GetEntity({}, "c"), (WideColumns{{"", "d"}, {"seen", "y"}}));
+    EXPECT_EQ(db->Get({}, "c"), "d");
 }

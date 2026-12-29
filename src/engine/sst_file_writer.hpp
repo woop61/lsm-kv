@@ -20,6 +20,7 @@
 
 #include "table/table_builder.hpp"
 #include "engine/internal_key.hpp"
+#include "engine/wide_columns.hpp"
 #include "engine/posix_io.hpp"
 
 #include <filesystem>
@@ -59,6 +60,11 @@ public:
     }
 
     void Put(std::string_view key, std::string_view value) { Add(key, ValueType::kTypeValue, value); }
+    // A wide-column entity (see DB::PutEntity); throws invalid_argument for
+    // bad columns.
+    void PutEntity(std::string_view key, const WideColumns& columns) {
+        Add(key, ValueType::kTypeWideColumnEntity, EncodeWideColumns(columns));
+    }
     // Ingested, this deletes the key from the database.
     void Delete(std::string_view key) { Add(key, ValueType::kTypeDeletion, {}); }
 

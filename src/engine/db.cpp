@@ -261,6 +261,7 @@ void DB::SetOptions(const MutableOptions& options) {
 
 
 DB::~DB() {
+    alive_.reset();  // iterators can no longer refresh
     StopBackgroundThread();
     *blob_may_delete_ = false;  // the versions are torn down, not the data
     Logf(log(), "Closing database");
@@ -481,7 +482,11 @@ DB::LoadedState DB::LoadState(const std::map<uint64_t, FileRef>& open_tables) co
                         return;
                     }
                     auto& mem = s.mems[r.column_family];
-                    if (!mem) mem = std::make_shared<MemTable>();
+                    if (!mem) {
+                        auto cfd = cfs_.find(r.column_family);
+                        mem = cfd != cfs_.end() ? cfd->second->NewMemTable(cfd->second->options.write_buffer_size)
+                                                : std::make_shared<MemTable>();
+                    }
                     mem->Add(r.sequence, r.type, r.key, r.value);
                 },
                 recovery);
@@ -534,7 +539,7 @@ void DB::InstallState(LoadedState& s) {
     for (auto& [id, cfd] : cfs_) {
         cfd->current = s.versions.at(id);
         auto mem = s.mems.find(id);
-        cfd->mem = mem != s.mems.end() ? mem->second : std::make_shared<MemTable>();
+        cfd->mem = mem != s.mems.end() ? mem->second : cfd->NewMemTable(cfd->options.write_buffer_size);
         cfd->imm.clear();
     }
     version_ = s.state;
@@ -1220,13 +1225,19 @@ void DB::SwitchMemTablesLocked(const std::vector<ColumnFamilyData*>* which) {
 
     size_t frozen_bytes = 0;
     size_t waiting = 0;
+    std::vector<std::shared_ptr<MemTable>> fresh;  // allocated outside mutex_
+    {
+        std::lock_guard lock(mutable_mutex_);
+        for (ColumnFamilyData* cfd : freeze) fresh.push_back(cfd->NewMemTable(cfd->mutable_options.write_buffer_size));
+    }
     {
         // Readers that already hold the old memtable keep reading it.
         std::unique_lock lock(mutex_);
+        size_t next = 0;
         for (ColumnFamilyData* cfd : freeze) {
             frozen_bytes += cfd->mem->ApproximateMemoryUsage();
-            cfd->imm.push_back(ColumnFamilyData::ImmutableMemTable{
-                    std::exchange(cfd->mem, std::make_shared<MemTable>()), cfd->mem_log_number});
+            cfd->imm.push_back(ColumnFamilyData::ImmutableMemTable{std::exchange(cfd->mem, std::move(fresh[next++])),
+                                                                   cfd->mem_log_number});
             waiting = std::max(waiting, cfd->imm.size());
         }
         // A column family with an empty memtable has nothing in the WALs
@@ -2364,9 +2375,17 @@ std::unique_ptr<DBIterator> DB::NewIterator(const ReadOptions& options) const {
 std::unique_ptr<DBIterator> DB::NewIterator(const ReadOptions& options, ColumnFamilyHandle* column_family) const {
     const ColumnFamilyData& cfd = *Cfd(column_family);
     ReadView view = GetReadView(options, cfd);
-    return NewDBIterator(view.memtables, view.version, view.snapshot, options.lower_bound, options.upper_bound,
-                         options.fill_cache, options_.table_options.prefix_extractor, options.prefix_same_as_start,
-                         cfd.options.merge_operator, &blob_resolver_, options.readahead_size);
+    auto it = NewDBIterator(view.memtables, view.version, view.snapshot, options.lower_bound, options.upper_bound,
+                            options.fill_cache, options_.table_options.prefix_extractor, options.prefix_same_as_start,
+                            cfd.options.merge_operator, &blob_resolver_, options.readahead_size);
+    if (!options.snapshot) {
+        it->SetRefresher([alive = std::weak_ptr<const DB* const>(alive_), options, column_family] {
+            const auto db = alive.lock();
+            if (!db) throw std::logic_error("DBIterator::Refresh after its DB was closed");
+            return (*db)->NewIterator(options, column_family);
+        });
+    }
+    return it;
 }
 
 SequenceNumber DB::LastSequence() const {
@@ -2835,7 +2854,8 @@ IngestInfo DB::IngestExternalFiles(ColumnFamilyHandle* column_family, const std:
         sstable::Table::Iterator it(in.table.get(), /*fill_cache=*/false);
         for (it.SeekToFirst(); it.Valid(); it.Next()) {
             const sstable::ParsedInternalKey k = sstable::ParseInternalKey(it.key());
-            if (k.sequence != 0 || (k.type != ValueType::kTypeValue && k.type != ValueType::kTypeDeletion)) {
+            if (k.sequence != 0 || (k.type != ValueType::kTypeValue && k.type != ValueType::kTypeDeletion &&
+                                     k.type != ValueType::kTypeWideColumnEntity)) {
                 throw std::invalid_argument("cannot ingest " + files[i].string() +
                                             ": not an SstFileWriter file (sequence numbers or entry types)");
             }

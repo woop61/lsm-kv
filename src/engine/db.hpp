@@ -51,6 +51,8 @@ struct ColumnFamilyOptions {
     // Memtable size at which this column family's memtable is frozen and
     // flushed.
     size_t write_buffer_size = 4 * 1024 * 1024;
+    // See Options::memtable_bloom_size_ratio.
+    double memtable_bloom_size_ratio = 0;
     // Level sizes, triggers, output file size, compaction style.
     CompactionOptions compaction{};
     // Don't compact automatically (CompactRange still works). Also lifts
@@ -76,6 +78,13 @@ struct Options {
     // Once the active memtable reaches this many (approximate) bytes, it is
     // frozen into an immutable memtable and a new WAL file is started.
     size_t write_buffer_size = 4 * 1024 * 1024;
+    // Gives each memtable a Bloom filter of write_buffer_size times this
+    // many bytes (capped at 0.25; 0 = none) over its keys, so point lookups
+    // (Get, MultiGet, GetEntity, GetMergeOperands) skip the memtable search
+    // for keys it doesn't hold: 0.02 is about 16 bits per key for 100-byte
+    // entries. Its bytes count towards the memtable's size. Iterators don't
+    // use it.
+    double memtable_bloom_size_ratio = 0;
     // Once the MANIFEST grows past this size, the next edit is written to a
     // fresh manifest that starts with a snapshot of the current state.
     uint64_t max_manifest_file_size = 64 * 1024 * 1024;
@@ -235,6 +244,7 @@ struct Options {
     [[nodiscard]] ColumnFamilyOptions DefaultColumnFamilyOptions() const {
         ColumnFamilyOptions cf;
         cf.write_buffer_size = write_buffer_size;
+        cf.memtable_bloom_size_ratio = memtable_bloom_size_ratio;
         cf.compaction = compaction;
         cf.disable_auto_compactions = disable_auto_compactions;
         cf.merge_operator = merge_operator;
@@ -516,6 +526,7 @@ public:
         table_options.column_family_id = cf_id;
         table_options.column_family_name = cf_name;
         mutable_options.write_buffer_size = this->options.write_buffer_size;
+        mem = NewMemTable(this->options.write_buffer_size);
         mutable_options.disable_auto_compactions = this->options.disable_auto_compactions;
         mutable_options.compaction = this->options.compaction;
         mutable_options.blob = this->options.blob;
@@ -532,6 +543,13 @@ public:
 
     // DB::mutable_mutex_.
     MutableColumnFamilyOptions mutable_options;
+
+    // An empty memtable for a write buffer of `write_buffer_size`.
+    [[nodiscard]] std::shared_ptr<MemTable> NewMemTable(size_t write_buffer_size) const {
+        const double ratio = std::min(options.memtable_bloom_size_ratio, 0.25);
+        return std::make_shared<MemTable>(
+                ratio > 0 ? static_cast<size_t>(static_cast<double>(write_buffer_size) * ratio) : 0);
+    }
 
     // Read state (DB::mutex_; see there for which other locks writers hold).
     std::shared_ptr<MemTable> mem = std::make_shared<MemTable>();
@@ -744,7 +762,10 @@ public:
     // pins the memtables and tables it reads, so don't keep iterators
     // around longer than needed. May be used while other threads write; a
     // single iterator is not thread-safe. It holds no reference to the DB
-    // object and may outlive it.
+    // object and may outlive it (but can't Refresh() after the DB closes,
+    // and must not Refresh() while it is closing). Without
+    // ReadOptions::snapshot, DBIterator::Refresh() moves it to the newest
+    // data.
     [[nodiscard]] std::unique_ptr<DBIterator> NewIterator(const ReadOptions& options) const;
 
     // Bulk load: adds tables built by SstFileWriter (engine/sst_file_writer.hpp)
@@ -1149,6 +1170,8 @@ private:
     const std::shared_ptr<std::atomic<bool>> blob_may_delete_ = std::make_shared<std::atomic<bool>>(false);
     mutable std::mutex blob_mutex_;  // leaf lock: blob_registry_
     mutable std::map<uint64_t, std::weak_ptr<const BlobFile>> blob_registry_;
+    // Points at this DB until it closes; iterators' Refresh() checks it.
+    std::shared_ptr<const DB* const> alive_ = std::make_shared<const DB* const>(this);
     const LookupState::BlobResolver blob_resolver_ = [this](std::string_view key, std::string_view index) {
         return ResolveBlob(key, index);
     };

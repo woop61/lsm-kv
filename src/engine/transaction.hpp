@@ -80,6 +80,9 @@ public:
     void Put(ColumnFamilyHandle* column_family, std::string_view key, std::string_view value);
     void Delete(ColumnFamilyHandle* column_family, std::string_view key);
     void Merge(ColumnFamilyHandle* column_family, std::string_view key, std::string_view operand);
+    // A wide-column entity (see DB::PutEntity).
+    void PutEntity(std::string_view key, const WideColumns& columns) { PutEntity(nullptr, key, columns); }
+    void PutEntity(ColumnFamilyHandle* column_family, std::string_view key, const WideColumns& columns);
 
     // The key as this transaction sees it: its own writes over the
     // snapshot (or over options.snapshot, if set).
@@ -88,6 +91,13 @@ public:
     }
     [[nodiscard]] std::optional<std::string> Get(const ReadOptions& options, ColumnFamilyHandle* column_family,
                                                  std::string_view key) const;
+
+    // The key's columns as this transaction sees it (see DB::GetEntity).
+    [[nodiscard]] std::optional<WideColumns> GetEntity(const ReadOptions& options, std::string_view key) const {
+        return GetEntity(options, nullptr, key);
+    }
+    [[nodiscard]] std::optional<WideColumns> GetEntity(const ReadOptions& options,
+                                                       ColumnFamilyHandle* column_family, std::string_view key) const;
 
     // Get(), and Commit() fails if someone else writes the key after the
     // transaction's snapshot.

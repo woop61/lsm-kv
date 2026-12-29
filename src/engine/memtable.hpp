@@ -2,13 +2,71 @@
 
 #include "engine/internal_key.hpp"
 #include "engine/skiplist.hpp"
+#include "table/bloom_filter.hpp"
 #include "table/range_del.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <cstdint>
+#include <memory>
 #include <cstddef>
 #include <string>
 #include <string_view>
 #include <vector>
+
+// A Bloom filter over the user keys of a memtable's point entries, so a
+// lookup of a key the memtable doesn't hold skips the skiplist search.
+// Cache-blocked: each key sets kProbes bits in one 64-byte block. One
+// writer adds, any number of readers check, lock-free; a reader that can
+// see an entry (through the sequence number the writer published after
+// adding it) also sees its bits.
+class MemTableBloom {
+public:
+    explicit MemTableBloom(size_t bytes)
+        : blocks_(std::max<size_t>(1, bytes / 64)), words_(blocks_ * kWordsPerBlock) {}
+
+    void Add(std::string_view key) noexcept {
+        uint64_t h = 0;
+        std::atomic<uint64_t>* block = Block(key, &h);
+        for (int i = 0; i < kProbes; ++i, h >>= 9) {
+            block[(h & 511) >> 6].fetch_or(uint64_t{1} << (h & 63), std::memory_order_relaxed);
+        }
+    }
+    [[nodiscard]] bool MayContain(std::string_view key) const noexcept {
+        uint64_t h = 0;
+        const std::atomic<uint64_t>* block = const_cast<MemTableBloom*>(this)->Block(key, &h);
+        for (int i = 0; i < kProbes; ++i, h >>= 9) {
+            if ((block[(h & 511) >> 6].load(std::memory_order_relaxed) & (uint64_t{1} << (h & 63))) == 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+    [[nodiscard]] size_t MemoryUsage() const noexcept { return words_.size() * sizeof(uint64_t); }
+
+private:
+    static constexpr int kProbes = 6;
+    static constexpr size_t kWordsPerBlock = 8;  // 512 bits
+
+    static uint64_t Mix(uint64_t x) noexcept {  // splitmix64 finalizer
+        x ^= x >> 30;
+        x *= 0xbf58476d1ce4e5b9ULL;
+        x ^= x >> 27;
+        x *= 0x94d049bb133111ebULL;
+        x ^= x >> 31;
+        return x;
+    }
+    // The key's block; *probes gets independent bits for the probes.
+    std::atomic<uint64_t>* Block(std::string_view key, uint64_t* probes) noexcept {
+        const uint64_t h = Mix(bloom::Hash(key));
+        const size_t block = static_cast<size_t>(((h >> 32) * static_cast<uint64_t>(blocks_)) >> 32);  // < 2^32 blocks
+        *probes = Mix(h ^ 0x9e3779b97f4a7c15ULL);
+        return &words_[block * kWordsPerBlock];
+    }
+
+    size_t blocks_;
+    std::vector<std::atomic<uint64_t>> words_;
+};
 
 // In-memory sorted buffer of recent writes.
 //
@@ -26,6 +84,10 @@ public:
     using Table = SkipList<InternalKey, std::string>;
 
     MemTable() = default;
+    // With a Bloom filter of `bloom_bytes` over its keys (0: none). See
+    // ColumnFamilyOptions::memtable_bloom_size_ratio.
+    explicit MemTable(size_t bloom_bytes)
+        : bloom_(bloom_bytes > 0 ? std::make_unique<MemTableBloom>(bloom_bytes) : nullptr) {}
     ~MemTable() = default;
 
     MemTable(const MemTable&) = delete;
@@ -48,6 +110,7 @@ public:
         // Sequence numbers are unique, so Put() always inserts. If a caller
         // ever re-adds the same (key, seq, type) we still count the new value
         // so the estimate errs on the high side.
+        if (bloom_) bloom_->Add(key);  // before the entry is visible
         table_.Put(InternalKey(key, seq, type), std::string(value));
         payload_memory_ += key_heap + value_heap;
 
@@ -107,6 +170,7 @@ public:
     // whether fn did.
     template <typename Fn>
     bool ForEachVersion(std::string_view key, SequenceNumber snapshot, Fn&& fn) const {
+        if (!MayContain(key)) return false;
         for (auto it = table_.lower_bound(InternalKey(key, snapshot, ValueType::kTypeRangeDeletion));
              it.Valid() && it.key().user_key() == key; ++it) {
             if (fn(it.key().type(), it.key().sequence_number(), std::string_view(it.value()))) return true;
@@ -123,6 +187,7 @@ public:
     // Returns the newest version of `key` with sequence number <= snapshot.
     [[nodiscard]] GetResult Get(std::string_view key,
                                 SequenceNumber snapshot = kMaxSequenceNumber) const {
+        if (!MayContain(key)) return GetResult{};
         const InternalKey lookup_key(key, snapshot, kValueTypeForSeek);
 
         auto it = table_.lower_bound(lookup_key);
@@ -139,7 +204,8 @@ public:
     // forward-pointer arrays, and heap buffers of keys/values that do not fit
     // in the small-string buffer.
     [[nodiscard]] size_t ApproximateMemoryUsage() const noexcept {
-        return table_.NodeMemoryUsage() + range_dels_.NodeMemoryUsage() + payload_memory_;
+        return table_.NodeMemoryUsage() + range_dels_.NodeMemoryUsage() + payload_memory_ +
+               (bloom_ ? bloom_->MemoryUsage() : 0);
     }
 
     // Point entries (range tombstones not included).
@@ -160,6 +226,12 @@ public:
     }
     [[nodiscard]] Table::Iterator Last() const { return table_.FindLast(); }
 
+    // False if the memtable surely has no point entry for `key`.
+    [[nodiscard]] bool MayContain(std::string_view key) const noexcept {
+        return bloom_ == nullptr || bloom_->MayContain(key);
+    }
+    [[nodiscard]] bool HasBloom() const noexcept { return bloom_ != nullptr; }
+
 private:
     // Heap bytes a std::string of `len` chars allocates (0 when it fits in SSO).
     static size_t HeapBytes(size_t len) noexcept {
@@ -167,6 +239,7 @@ private:
         return len > kSsoCapacity ? len + 1 : 0;
     }
 
+    std::unique_ptr<MemTableBloom> bloom_;
     Table table_;
     // Range tombstones: (begin, seq) -> end. Same concurrency rules as table_.
     SkipList<InternalKey, std::string> range_dels_;
