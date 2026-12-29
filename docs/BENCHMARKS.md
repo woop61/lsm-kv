@@ -687,3 +687,35 @@ pay one hash and six atomic ORs per key, which didn't show (`overwrite` was
 within noise, here slightly faster). Iterators can't use it: a scan has to
 merge every memtable anyway.
 
+## Row cache
+
+1M keys after a full compaction (release build, 100-byte values), 1M
+`readhot` reads over a fixed random 1% of them:
+
+| setup | us/op |
+|---|---:|
+| 8 MiB block cache | 5.71 |
+| 72 MiB block cache (every block cached) | 1.33 |
+| 8 MiB block cache + 64 MiB row cache | 0.58 |
+| `readrandom` over all keys, 8 MiB block cache | 6.45 |
+| same + 64 MiB row cache (mostly misses) | 6.58 |
+
+Even with every block in memory, a lookup still probes the table's filter,
+binary-searches the index and the block, and copies the value out of it;
+a row cache hit is one hash lookup. Over uniformly random keys that don't
+fit, it costs about 2% (the misses fill it and push each other out).
+
+## Data block hash index
+
+Same data, 256 MiB block cache (all cached), `readrandom`, warm runs:
+
+| block size | without | with |
+|---|---:|---:|
+| 4 KiB | 1.87, 1.87 us/op | 1.81, 1.78 us/op |
+| 16 KiB | 1.62 us/op | 1.59 us/op |
+
+Tables grew by 2%. The index saves the binary search over a block's
+restart points, which is a small part of a lookup once the block is
+cached; the filter already answers most missing keys before any block is
+read (`readmissing` did not change). The gain is real but small here.
+

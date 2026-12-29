@@ -1471,32 +1471,10 @@ std::vector<WalUpdate> DB::GetUpdatesSince(SequenceNumber since, size_t max_upda
     std::vector<WalUpdate> out;
     if (since > last || max_updates == 0) return out;
 
-    // Open every WAL, archived and live, oldest first. An open file stays
-    // readable when it is renamed or deleted afterwards.
     struct Source {
         std::filesystem::path path;
         std::unique_ptr<WalReader> reader;
-        std::optional<WalRecord> first;  // its first update
     };
-    std::vector<Source> sources;
-    {
-        std::lock_guard lock(wal_archive_mutex_);
-        std::map<uint64_t, std::filesystem::path> files;
-        for (const std::filesystem::path& d : {WalArchiveDir(), dir_}) {
-            std::error_code ec;
-            if (!std::filesystem::is_directory(d, ec)) continue;
-            for (const auto& [parsed, path] : ListDbFiles(d)) {
-                if (parsed.type == FileType::kLog) files[parsed.number] = path;
-            }
-        }
-        for (const auto& [number, path] : files) {
-            try {
-                sources.push_back(Source{path, std::make_unique<WalReader>(path), std::nullopt});
-            } catch (const std::system_error&) {
-                // Deleted since it was listed (a secondary's primary): it was obsolete.
-            }
-        }
-    }
     auto next_update = [](Source& s, WalRecord& r) {
         for (;;) {
             const WalReadStatus status = s.reader->ReadRecord(r);
@@ -1512,32 +1490,63 @@ std::vector<WalUpdate> DB::GetUpdatesSince(SequenceNumber since, size_t max_upda
             return false;  // the end, or a record still being written
         }
     };
-    std::erase_if(sources, [&](Source& s) {
-        WalRecord r;
-        if (!next_update(s, r)) return true;
-        s.first = std::move(r);
-        return false;
-    });
-    if (sources.empty() || since < sources.front().first->sequence) {
-        throw WalUpdatesUnavailable("updates since sequence " + std::to_string(since) +
-                                    " are no longer in the WAL" +
-                                    (sources.empty() ? std::string()
-                                                     : " (the oldest left is " +
-                                                               std::to_string(sources.front().first->sequence) + ")"));
+
+    // Open the WALs, archived and live, from the last one that begins at or
+    // before `since` on. An open file stays readable when it is renamed or
+    // deleted afterwards. The first sequence of each file is remembered:
+    // it never changes once the file has an update.
+    std::vector<Source> sources;
+    {
+        std::lock_guard lock(wal_archive_mutex_);
+        std::map<uint64_t, std::filesystem::path> files;
+        for (const std::filesystem::path& d : {WalArchiveDir(), dir_}) {
+            std::error_code ec;
+            if (!std::filesystem::is_directory(d, ec)) continue;
+            for (const auto& [parsed, path] : ListDbFiles(d)) {
+                if (parsed.type == FileType::kLog) files[parsed.number] = path;
+            }
+        }
+        std::erase_if(wal_first_seq_, [&](const auto& e) { return !files.contains(e.first); });
+        std::vector<std::pair<uint64_t, SequenceNumber>> firsts;  // files with an update, oldest first
+        for (const auto& [number, path] : files) {
+            auto known = wal_first_seq_.find(number);
+            if (known == wal_first_seq_.end()) {
+                Source probe{path, nullptr};
+                try {
+                    probe.reader = std::make_unique<WalReader>(path);
+                } catch (const std::system_error&) {
+                    continue;  // deleted since it was listed (a secondary's primary): obsolete
+                }
+                WalRecord r;
+                if (!next_update(probe, r)) continue;  // no update yet
+                known = wal_first_seq_.emplace(number, r.sequence).first;
+            }
+            firsts.emplace_back(number, known->second);
+        }
+        if (firsts.empty() || since < firsts.front().second) {
+            throw WalUpdatesUnavailable(
+                    "updates since sequence " + std::to_string(since) + " are no longer in the WAL" +
+                    (firsts.empty() ? std::string()
+                                    : " (the oldest left is " + std::to_string(firsts.front().second) + ")"));
+        }
+        size_t start = 0;
+        while (start + 1 < firsts.size() && firsts[start + 1].second <= since) ++start;
+        for (auto it = files.find(firsts[start].first); it != files.end(); ++it) {
+            try {
+                sources.push_back(Source{it->second, std::make_unique<WalReader>(it->second)});
+            } catch (const std::system_error&) {
+            }
+        }
     }
-    // Start in the last file that begins at or before `since`.
-    size_t i = 0;
-    while (i + 1 < sources.size() && sources[i + 1].first->sequence <= since) ++i;
-    for (; i < sources.size(); ++i) {
-        Source& s = sources[i];
-        WalRecord r = std::move(*s.first);
-        do {
+    for (Source& s : sources) {
+        WalRecord r;
+        while (next_update(s, r)) {
             if (r.sequence > last) return out;  // written after the call began
             if (r.sequence >= since) {
                 out.push_back(WalUpdate{r.sequence, r.column_family, r.type, std::move(r.key), std::move(r.value)});
                 if (out.size() >= max_updates) return out;
             }
-        } while (next_update(s, r));
+        }
     }
     return out;
 }

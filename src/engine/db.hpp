@@ -953,7 +953,8 @@ public:
     // up: their sequence numbers are skipped. Throws WalUpdatesUnavailable
     // if `since` is older than every update still in a WAL (start again from
     // a checkpoint or a full scan), and WalCorruptionError for a damaged
-    // WAL. Safe while other threads write.
+    // WAL. Safe while other threads write. Each call reads the WAL file it
+    // starts in from its beginning, so read in pages of thousands.
     [[nodiscard]] std::vector<WalUpdate> GetUpdatesSince(SequenceNumber since, size_t max_updates = 4096) const;
 
     // Freeze the active memtable (no-op if it is empty) without flushing it.
@@ -1288,6 +1289,7 @@ private:
     const RowCacheRef row_cache_ref_{options_.row_cache.get(), options_.row_cache ? options_.row_cache->NewId() : 0};
     mutable std::mutex wal_archive_mutex_;
     std::map<uint64_t, uint64_t> wal_archive_;  // archived WAL -> NowSeconds() when archived
+    mutable std::map<uint64_t, SequenceNumber> wal_first_seq_;  // WAL -> its first update's sequence
     MutableOptions mutable_;
     [[nodiscard]] MutableOptions Mutable() const {
         std::lock_guard lock(mutable_mutex_);
