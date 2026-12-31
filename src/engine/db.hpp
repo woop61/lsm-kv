@@ -1091,9 +1091,9 @@ private:
     };
     ReadView GetReadView(const ReadOptions& options, const ColumnFamilyData& cfd) const;
     std::optional<std::string> LookupKey(const ColumnFamilyData& cfd, const ReadView& view, std::string_view key,
-                                         bool fill_cache) const;
+                                         bool fill_cache, LookupMemo* memo = nullptr) const;
     // Feeds `state` from every source of `view` and finalizes it.
-    void RunLookup(const ReadView& view, LookupState& state, bool fill_cache) const;
+    void RunLookup(const ReadView& view, LookupState& state, bool fill_cache, LookupMemo* memo = nullptr) const;
 
     friend class Transaction;
     friend class PessimisticTransaction;

@@ -262,15 +262,59 @@ public:
     // true if fn did (the caller has its answer), false if the versions ran
     // out first. Point entries only: range tombstones are in
     // RangeTombstones().
+    //
+    // `memo` (lookups of ascending keys, MultiGet): remembers the data block
+    // the last lookup landed in, so the next key that falls into the same
+    // block skips the index and the block cache.
+    struct BlockMemo {
+        std::string limit;                    // the block's index key
+        std::shared_ptr<const Block> block;   // null: nothing remembered
+        std::string last_target;              // keys must come in ascending order
+    };
     template <typename Fn>
-    bool ForEachVersion(std::string_view user_key, SequenceNumber snapshot, bool fill_cache, Fn&& fn) const {
+    bool ForEachVersion(std::string_view user_key, SequenceNumber snapshot, bool fill_cache, Fn&& fn,
+                        BlockMemo* memo = nullptr) const {
         PerfCount(&PerfContext::filter_checks);
         if (!KeyMayMatch(user_key)) {
             PerfCount(&PerfContext::filter_useful);
             return false;
         }
+        const std::string target =
+                EncodeInternalKey(user_key, std::min(snapshot, kMaxSequenceNumber), kValueTypeForSeek);
+        if (memo != nullptr && memo->block != nullptr && CompareInternalKeys(target, memo->last_target) >= 0 &&
+            CompareInternalKeys(target, memo->limit) <= 0) {
+            // The first entry >= target is in the remembered block.
+            PerfCount(&PerfContext::block_memo_hits);
+            memo->last_target = target;
+            auto bit = memo->block->NewIterator();
+            if (!bit.SeekForGet(target)) return false;
+            for (; bit.Valid(); bit.Next()) {
+                const ParsedInternalKey parsed = ParseInternalKey(bit.key());
+                if (parsed.user_key != user_key) return false;
+                if (fn(parsed.type, parsed.sequence, bit.value())) return true;
+            }
+            // The key's versions go on in the next blocks.
+            Iterator it(this, fill_cache);
+            it.Seek(memo->limit);
+            while (it.Valid() && CompareInternalKeys(it.key(), memo->limit) <= 0) it.Next();
+            for (; it.Valid(); it.Next()) {
+                const ParsedInternalKey parsed = ParseInternalKey(it.key());
+                if (parsed.user_key != user_key) return false;
+                if (fn(parsed.type, parsed.sequence, it.value())) return true;
+            }
+            return false;
+        }
         Iterator it(this, fill_cache);
-        it.SeekForGet(EncodeInternalKey(user_key, std::min(snapshot, kMaxSequenceNumber), kValueTypeForSeek));
+        it.SeekForGet(target);
+        if (memo != nullptr) {
+            memo->last_target = target;
+            if (it.HasBlock()) {  // also when the block's hash index ruled the key out
+                memo->block = it.CurrentBlock();
+                memo->limit.assign(it.CurrentBlockLimit());
+            } else {
+                memo->block.reset();
+            }
+        }
         for (; it.Valid(); it.Next()) {
             const ParsedInternalKey parsed = ParseInternalKey(it.key());
             if (parsed.user_key != user_key) return false;
@@ -470,6 +514,12 @@ public:
         // iterator invalid instead when the data block's hash index shows
         // that no version of that user key is at or after internal_key
         // (Block::Iterator::SeekForGet). Next() works as after Seek().
+        // The data block the iterator is in, and its index key (every key
+        // in the block is <= it). Requires Valid().
+        [[nodiscard]] bool HasBlock() const noexcept { return data_block_ != nullptr && index_iter_.Valid(); }
+        [[nodiscard]] const std::shared_ptr<const Block>& CurrentBlock() const noexcept { return data_block_; }
+        [[nodiscard]] std::string_view CurrentBlockLimit() const { return index_iter_.key(); }
+
         void SeekForGet(std::string_view internal_key) {
             index_iter_.Seek(internal_key);
             InitDataBlock();

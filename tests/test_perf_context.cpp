@@ -130,3 +130,40 @@ TEST(PerfContextTest, CountersArePerThread) {
     (void)db->Get({}, "a");
     EXPECT_EQ(GetPerfContext()->memtables_searched, 1u);
 }
+
+// MultiGet remembers the data block the previous key landed in.
+TEST(PerfContextTest, MultiGetReusesBlocksAndMatchesGet) {
+    for (bool hash_index : {false, true}) {
+        ScopedTempDir dir;
+        Options o = SmallOptions();
+        o.table_options.data_block_hash_index = hash_index;
+        o.table_options.block_size = 1024;
+        auto db = DB::Open(o, dir.path() / "db");
+        // Keys with many versions (held by a snapshot) span blocks.
+        using SnapshotRef = std::shared_ptr<const Snapshot>;
+        std::vector<SnapshotRef> snaps;
+        for (int round = 0; round < 6; ++round) {
+            for (int i = 0; i < 400; i += (round == 0 ? 1 : 7)) {
+                db->Put({}, "k" + std::to_string(1000 + i), "r" + std::to_string(round) + std::string(30, 'v'));
+            }
+            if (round % 2 == 0) snaps.push_back(db->GetSnapshot());
+            if (round == 3) db->Delete({}, "k1007");
+        }
+        db->Flush();
+        db->CompactRange(std::nullopt, std::nullopt);
+
+        std::vector<std::string> owned;
+        for (int i = -5; i < 410; ++i) owned.push_back("k" + std::to_string(1000 + i));
+        owned.push_back("k1003x");  // between keys
+        std::vector<std::string_view> keys(owned.begin(), owned.end());
+        for (int s = -1; s < 3; ++s) {
+            ReadOptions ro;
+            if (s >= 0) ro.snapshot = snaps[static_cast<size_t>(s)]->sequence();
+            Counting counting;
+            const auto got = db->MultiGet(ro, keys);
+            const uint64_t memo_hits = GetPerfContext()->block_memo_hits;
+            for (size_t i = 0; i < keys.size(); ++i) ASSERT_EQ(got[i], db->Get(ro, keys[i])) << keys[i];
+            EXPECT_GT(memo_hits, keys.size() / 2) << "hash index " << hash_index;
+        }
+    }
+}

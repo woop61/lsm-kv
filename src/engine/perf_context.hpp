@@ -31,6 +31,7 @@ struct PerfContext {
     uint64_t block_cache_misses = 0;
     uint64_t block_reads = 0;             // blocks read from table files
     uint64_t block_read_bytes = 0;        // bytes read from table files for them
+    uint64_t block_memo_hits = 0;         // MultiGet keys served from the block the previous key used
     // Iterators.
     uint64_t internal_keys_skipped = 0;   // versions stepped over: newer than the snapshot, or older than the shown one
     uint64_t tombstones_skipped = 0;      // point tombstones and range-deleted entries stepped over
@@ -56,6 +57,7 @@ struct PerfContext {
         add("block_cache_misses", block_cache_misses);
         add("block_reads", block_reads);
         add("block_read_bytes", block_read_bytes);
+        add("block_memo_hits", block_memo_hits);
         add("internal_keys_skipped", internal_keys_skipped);
         add("tombstones_skipped", tombstones_skipped);
         return s;

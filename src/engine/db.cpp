@@ -2429,13 +2429,13 @@ DB::ReadView DB::GetReadView(const ReadOptions& options, const ColumnFamilyData&
 }
 
 std::optional<std::string> DB::LookupKey(const ColumnFamilyData& cfd, const ReadView& view, std::string_view key,
-                                         bool fill_cache) const {
+                                         bool fill_cache, LookupMemo* memo) const {
     LookupState state(key, view.snapshot, cfd.options.merge_operator.get(), &blob_resolver_);
-    RunLookup(view, state, fill_cache);
+    RunLookup(view, state, fill_cache, memo);
     return state.Result();
 }
 
-void DB::RunLookup(const ReadView& view, LookupState& state, bool fill_cache) const {
+void DB::RunLookup(const ReadView& view, LookupState& state, bool fill_cache, LookupMemo* memo) const {
     const std::string_view key = state.key();
     for (const auto& mem : view.memtables) {
         state.AddCoveringTombstone(mem->MaxCoveringTombstone(key, view.snapshot));
@@ -2444,7 +2444,7 @@ void DB::RunLookup(const ReadView& view, LookupState& state, bool fill_cache) co
         });
         if (state.EndSource()) return;
     }
-    view.version->Lookup(state, fill_cache, row_cache_ref_.cache != nullptr ? &row_cache_ref_ : nullptr);
+    view.version->Lookup(state, fill_cache, row_cache_ref_.cache != nullptr ? &row_cache_ref_ : nullptr, memo);
     state.Finalize();
 }
 
@@ -2539,13 +2539,14 @@ std::vector<std::optional<std::string>> DB::MultiGet(const ReadOptions& options,
     std::vector<size_t> order(keys.size());
     for (size_t i = 0; i < order.size(); ++i) order[i] = i;
     std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return keys[a] < keys[b]; });
+    LookupMemo memo;  // in key order, neighbours often share a data block
     for (size_t n = 0; n < order.size(); ++n) {
         const size_t i = order[n];
         if (n > 0 && keys[order[n - 1]] == keys[i]) {
             out[i] = out[order[n - 1]];
             continue;
         }
-        out[i] = LookupKey(cfd, view, keys[i], options.fill_cache);
+        out[i] = LookupKey(cfd, view, keys[i], options.fill_cache, &memo);
     }
     return out;
 }

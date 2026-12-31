@@ -26,6 +26,7 @@
 #include "table/table.hpp"
 
 #include <atomic>
+#include <unordered_map>
 #include <filesystem>
 #include <system_error>
 
@@ -77,6 +78,11 @@ private:
 // The DB fills in table_cache and lifetime: table() then opens the file on
 // demand through the cache (which bounds the number of open files). Tests
 // and tools may instead pass an already open table as pinned_table.
+// Per-table block memos of one MultiGet (sstable::Table::BlockMemo). The
+// version it reads pins the FileMetas for as long as it runs.
+struct FileMeta;
+using LookupMemo = std::unordered_map<const FileMeta*, sstable::Table::BlockMemo>;
+
 // A database's view of a shared row cache (Options::row_cache).
 struct RowCacheRef {
     RowCache* cache;
@@ -134,16 +140,18 @@ public:
     // its answer (see engine/lookup.hpp).
     // With `row_cache`, each table's versions of the key come from (or go
     // into) the row cache.
-    void Lookup(LookupState& state, bool fill_cache = true, const RowCacheRef* row_cache = nullptr) const {
+    // With `memo`, keys must come in ascending order (MultiGet).
+    void Lookup(LookupState& state, bool fill_cache = true, const RowCacheRef* row_cache = nullptr,
+                LookupMemo* memo = nullptr) const {
         const std::string_view key = state.key();
         for (const FileRef& f : levels[0]) {
             if (key < f->smallest_user_key() || f->EndsBefore(key)) continue;
-            if (Probe(*f, state, fill_cache, row_cache)) return;
+            if (Probe(*f, state, fill_cache, row_cache, memo)) return;
         }
         for (int level = 1; level < kNumLevels; ++level) {
             const FileRef* f = FindFile(level, key);
             if (f == nullptr) continue;
-            if (Probe(**f, state, fill_cache, row_cache)) return;
+            if (Probe(**f, state, fill_cache, row_cache, memo)) return;
         }
     }
 
@@ -293,7 +301,8 @@ public:
     }
 
 private:
-    static bool Probe(const FileMeta& f, LookupState& state, bool fill_cache, const RowCacheRef* row_cache) {
+    static bool Probe(const FileMeta& f, LookupState& state, bool fill_cache, const RowCacheRef* row_cache,
+                      LookupMemo* memo) {
         PerfCount(&PerfContext::tables_probed);
         const std::shared_ptr<const sstable::Table> table = f.table();
         if (const auto& tombstones = table->RangeTombstones()) {
@@ -303,7 +312,8 @@ private:
             return state.AddVersion(type, seq, value);
         };
         if (row_cache == nullptr) {
-            table->ForEachVersion(state.key(), state.snapshot(), fill_cache, add);
+            table->ForEachVersion(state.key(), state.snapshot(), fill_cache, add,
+                                  memo != nullptr ? &(*memo)[&f] : nullptr);
             return state.EndSource();
         }
         const std::string cache_key = RowCache::MakeKey(row_cache->db_id, f.info.number, state.key());
