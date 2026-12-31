@@ -735,3 +735,28 @@ key at or below that index key is searched in the same block, without the
 index seek and the block cache lookup. Random keys rarely share a block, so
 they gain nothing (and pay a small hash map per call).
 
+## Compressed secondary cache
+
+1M random keys (db_bench `fillrandom`, compacted, 43 MB of snappy tables),
+1M uniform random reads, warm; the table files stay in the OS page cache,
+so a block cache miss costs a pread from memory, a checksum and a snappy
+decompression.
+
+| block cache + secondary | hits (block cache + secondary) | us/read |
+|---|---|---:|
+| 1 MiB + none | 1% | 6.54 |
+| 32 MiB + none | 46% | 4.99 |
+| 32 MiB + 32 MiB | 46% + 43% | 4.54 |
+| 64 MiB + none | 93% | 2.41 |
+| 48 MiB + 16 MiB | 70% + 21% | 4.04 |
+| 16 MiB + 16 MiB | 23% + 30% | 6.85 |
+
+Added on top of a block cache, the second tier helps (-9%). But a secondary
+hit costs about what a read from the page cache does (a decompression and a
+block cache insert), so splitting a fixed budget between the tiers loses
+here: 64 MiB of plain cache holds almost every block, and beats every split.
+The tier is for setups where a miss really goes to the device. The first
+version erased blocks from the tier on a hit and compressed them again on
+the next eviction (32 + 32: 5.0 us); keeping the compressed copy made it
+4.5 us.
+

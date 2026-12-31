@@ -82,6 +82,9 @@ An embedded key-value store for C++20, built as a log-structured merge tree
 - **Tiered storage.** `db_paths` keeps the upper levels in the database
   directory and the deeper ones on other disks; every table is written where
   its level belongs.
+- **Memory budgets.** A `WriteBufferManager` caps the memtables of all
+  column families, and of several databases when shared; a
+  `CompressedSecondaryCache` keeps blocks the block cache evicts, compressed.
 - **Operations.** `DB::Repair` rebuilds a database whose manifest is lost,
   `kv_tool` inspects and administers one from the shell, event listeners
   and latency histograms (p50/p99) feed monitoring, and the main tuning
@@ -206,9 +209,10 @@ every option and method.
 | `SetOptions(m)`, `GetMutableOptions()` | Change the write buffer size, stall triggers, compaction budgets and parallelism while open. `SetColumnFamilyOptions(cf, m)` does the same for one column family, including its compaction style. |
 | `DB::Repair(dir)`, `DB::Destroy(dir)` | Rebuild a lost or damaged manifest from the tables and WALs; delete a database. |
 | `Flush()`, `CompactRange(begin, end)` | Manual flush and compaction. |
+| `GetLiveTables()`, `CompactFiles(numbers, output_level)` | List a column family's tables (number, level, size, key range, path), and compact the ones you name into a level, as one compaction. CompactFiles adds what reads need (older overlapping level 0 tables, the output level's overlapping tables) and refuses what would break them, such as skipping a level that holds keys in the range. |
 | `CreateCheckpoint(dir)` | Writes an openable copy of the DB: tables are hard-linked, the WALs copied. Writers pause only while the WALs are copied. |
 | `BackupEngine` | Incremental backups in a directory: `CreateNewBackup`, `VerifyBackup`, `RestoreDBFromBackup`, `PurgeOldBackups`. See [`backup_engine.hpp`](src/engine/backup_engine.hpp). |
-| `GetProperty(name)` | `"kv.stats"`, `"kv.levels"`, `"kv.sstables"`, `"kv.latency"`, `"kv.num-files-at-level<N>"`, `"kv.total-sst-size"`, `"kv.num-blob-files"`, `"kv.total-blob-file-size"`, `"kv.blob-garbage-size"`, `"kv.approximate-memory-usage"`, `"kv.estimate-table-readers-mem"`, `"kv.base-level"`, `"kv.read-only"`, ... |
+| `GetProperty(name)` | `"kv.stats"`, `"kv.levels"`, `"kv.sstables"`, `"kv.latency"`, `"kv.num-files-at-level<N>"`, `"kv.total-sst-size"`, `"kv.num-blob-files"`, `"kv.total-blob-file-size"`, `"kv.blob-garbage-size"`, `"kv.approximate-memory-usage"`, `"kv.cur-size-all-mem-tables"`, `"kv.estimate-table-readers-mem"`, `"kv.base-level"`, `"kv.read-only"`, ... |
 | `GetLatency(type)` | p50/p95/p99/p99.9 of `Get`, `MultiGet`, writes, flushes and compactions. |
 | `VerifyChecksums()` | Reads every block of every table and checks it. |
 | `IsReadOnly()`, `ReadOnlyReason()` | See [errors](#errors-and-durability). |
@@ -226,6 +230,8 @@ every option and method.
 | `table_options.compression` | Snappy if built in | `kNone`, `kSnappy` or `kZstd`, per block. |
 | `compaction.compression_per_level` / `compaction.bottommost_compression` | empty / unset | Codec by level: entry *i* for level *i* (the last entry for deeper levels), and a separate codec for the deepest level with data. With dynamic level sizing, Snappy above and zstd at the bottom wrote 14% faster than zstd everywhere for 2% more space, and took 29% less space than Snappy everywhere. Tables moved down without a rewrite are rewritten when the codec differs. |
 | `table_options.zstd_dict_bytes` | 0 (off) | zstd only: train a dictionary of this size (16 KiB is a good start) from each table's first `zstd_max_train_bytes` of blocks (default 10x the dictionary) and compress every block with it. Cut the tables by 19% for 150-byte JSON values, and by 4% for random ones. Older builds can't read such tables. |
+| `write_buffer_manager` | none | `std::make_shared<WriteBufferManager>(bytes, allow_stall)`: one budget for the memtables of all column families, shareable between databases. Past 7/8 of it a writer freezes its database's largest memtable; with `allow_stall`, writes wait while the total is over budget and flushes are under way. `db_write_buffer_size` is the shorthand for one database. |
+| `secondary_cache_size` | 0 | A compressed second tier for the block cache (`secondary_cache_compression`, the build's default codec). Pays off only when table reads are expensive (slow or network disks, a small OS page cache): with the files in the page cache, splitting one memory budget between the two tiers was slower than one plain cache (see BENCHMARKS). |
 | `row_cache` | none | `std::make_shared<RowCache>(bytes)`: caches each table's versions of keys that point lookups read, so repeated reads skip the filter, index and data block. A hot set read 2.3x faster than from a block cache that held every block. May be shared between databases. |
 | `db_paths` | none | `{{"/hdd/db", 3}}`: tables of level 3 and deeper go to `/hdd/db` (the rest stay in the database directory). Each path belongs to one database. Older builds can't read a manifest that uses it. |
 | `wal_ttl_seconds` | 0 | Keep WALs this long after their data is flushed, in `archive/`, for `GetUpdatesSince`. |
