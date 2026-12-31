@@ -1,13 +1,15 @@
 // kv_tool: inspect and administer a database from the command line.
 //
-//   kv_tool get DIR KEY                  print one value
+//   kv_tool get DIR KEY [--perf]         print one value (--perf: what the lookup touched)
 //   kv_tool put DIR KEY VALUE            write one value (sync)
 //   kv_tool delete DIR KEY               delete one key (sync)
-//   kv_tool scan DIR [--from=K] [--to=K] [--limit=N] [--reverse]
+//   kv_tool scan DIR [--from=K] [--to=K] [--limit=N] [--reverse] [--perf]
 //   kv_tool stats DIR                    GetProperty("kv.stats") and the tables
 //   kv_tool approximate_size DIR [--from=K] [--to=K]
 //   kv_tool verify DIR                   check every block of every table
 //   kv_tool compact DIR [--from=K] [--to=K]
+//   kv_tool live_tables DIR              every table: level, number, size, key range, path
+//   kv_tool compact_files DIR N... --level=L   compact the numbered tables into level L
 //   kv_tool delete_files_in_range DIR --from=K --to=K [--delete_range=false]
 //                                        drop the tables inside [K, K) (DB::DeleteFilesInRange)
 //   kv_tool prepared_transactions DIR    two-phase-commit transactions still prepared
@@ -38,6 +40,7 @@
 // the others only read files and work any time.
 
 #include "engine/db.hpp"
+#include "engine/perf_context.hpp"
 #include "engine/manifest.hpp"
 #include "engine/transaction_db.hpp"
 #include "engine/wal_recovery.hpp"
@@ -101,9 +104,10 @@ const char* TypeName(ValueType type) {
 void Usage() {
     std::fputs(
             "usage: kv_tool COMMAND ARGS [--flags]\n"
-            "  get DIR KEY | put DIR KEY VALUE | delete DIR KEY\n"
-            "  scan DIR [--from=K] [--to=K] [--limit=N] [--reverse]\n"
+            "  get DIR KEY [--perf] | put DIR KEY VALUE | delete DIR KEY\n"
+            "  scan DIR [--from=K] [--to=K] [--limit=N] [--reverse] [--perf]\n"
             "  stats DIR | verify DIR | compact DIR [--from=K] [--to=K]\n"
+            "  live_tables DIR | compact_files DIR NUMBER... --level=N\n"
             "  delete_files_in_range DIR --from=K --to=K [--delete_range=false]\n"
             "  prepared_transactions DIR | commit_prepared DIR NAME | rollback_prepared DIR NAME\n"
             "  approximate_size DIR [--from=K] [--to=K]\n"
@@ -134,8 +138,27 @@ int Run(const std::vector<std::string>& args, Flags& flags) {
         if (args.size() != n + 1) throw std::invalid_argument(cmd + " takes " + std::to_string(n) + " argument(s)");
     };
 
+    if (cmd == "compact_files") {
+        const int64_t level = flags.Int("level", -1);
+        const std::string cf_name = flags.Str("cf", std::string(kDefaultColumnFamilyName));
+        flags.CheckAllUsed();
+        if (args.size() < 3 || level < 0) {
+            throw std::invalid_argument("compact_files takes DIR, table numbers and --level=N");
+        }
+        std::vector<uint64_t> numbers;
+        for (size_t i = 2; i < args.size(); ++i) numbers.push_back(std::stoull(args[i]));
+        auto db = DB::Open(ToolOptions(), args[1]);
+        ColumnFamilyHandle* cf = db->GetColumnFamily(cf_name);
+        if (cf == nullptr) throw std::invalid_argument("no column family '" + cf_name + "'");
+        const std::vector<uint64_t> out = db->CompactFiles(numbers, static_cast<int>(level), cf);
+        std::printf("wrote %zu tables into level %lld:", out.size(), static_cast<long long>(level));
+        for (uint64_t n : out) std::printf(" #%06llu", static_cast<unsigned long long>(n));
+        std::printf("\n");
+        return 0;
+    }
+
     if (cmd == "get" || cmd == "put" || cmd == "delete" || cmd == "scan" || cmd == "stats" || cmd == "verify" ||
-        cmd == "compact" || cmd == "approximate_size" || cmd == "delete_files_in_range") {
+        cmd == "compact" || cmd == "approximate_size" || cmd == "delete_files_in_range" || cmd == "live_tables") {
         const bool ranged = cmd == "scan" || cmd == "compact" || cmd == "approximate_size" ||
                             cmd == "delete_files_in_range";
         const auto from = ranged ? OptStr(flags, "from") : std::nullopt;
@@ -146,6 +169,18 @@ int Run(const std::vector<std::string>& args, Flags& flags) {
         }
         const int64_t limit = cmd == "scan" ? flags.Int("limit", -1) : -1;
         const bool reverse = cmd == "scan" && flags.Bool("reverse", false);
+        // What the read did, from PerfContext (engine/perf_context.hpp), on stderr.
+        const bool perf = (cmd == "get" || cmd == "scan") && flags.Bool("perf", false);
+        if (perf) {
+            SetPerfLevel(PerfLevel::kEnableCount);
+            GetPerfContext()->Reset();
+        }
+        struct PrintPerf {
+            bool on;
+            ~PrintPerf() {
+                if (on) std::fprintf(stderr, "perf: %s\n", GetPerfContext()->ToString().c_str());
+            }
+        } print_perf{perf};
         const std::string cf_name = flags.Str("cf", std::string(kDefaultColumnFamilyName));
         flags.CheckAllUsed();
         need(cmd == "put" ? 3 : (cmd == "get" || cmd == "delete") ? 2 : 1);
@@ -155,7 +190,15 @@ int Run(const std::vector<std::string>& args, Flags& flags) {
         auto db = writes ? DB::Open(ToolOptions(), args[1]) : DB::OpenForReadOnly(ToolOptions(), args[1]);
         ColumnFamilyHandle* cf = db->GetColumnFamily(cf_name);
         if (cf == nullptr) throw std::invalid_argument("no column family '" + cf_name + "'");
-        if (cmd == "get") {
+        if (cmd == "live_tables") {
+            for (const LiveTableInfo& t : db->GetLiveTables(cf)) {
+                std::printf("L%d #%06llu %10llu bytes %8llu entries  seq <= %llu  [%s .. %s]  %s\n", t.level,
+                            static_cast<unsigned long long>(t.number), static_cast<unsigned long long>(t.file_size),
+                            static_cast<unsigned long long>(t.num_entries),
+                            static_cast<unsigned long long>(t.max_sequence), Printable(t.smallest_key).c_str(),
+                            Printable(t.largest_key).c_str(), t.path.string().c_str());
+            }
+        } else if (cmd == "get") {
             const auto v = db->Get({}, cf, args[2]);
             if (!v) {
                 std::fprintf(stderr, "not found\n");
