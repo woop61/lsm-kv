@@ -672,7 +672,13 @@ private:
     std::shared_ptr<const Block> ReadMetaBlock(const BlockHandle& handle, bool fill_cache) const {
         BlockCache* cache = options_.block_cache.get();
         if (cache != nullptr) {
-            if (auto block = cache->Lookup(cache_id_, handle.offset)) {
+            bool from_secondary = false;
+            if (auto block = cache->Lookup(cache_id_, handle.offset, &from_secondary)) {
+                if (from_secondary) {
+                    PerfCount(&PerfContext::block_cache_misses);
+                    PerfCount(&PerfContext::secondary_cache_hits);
+                    return block;
+                }
                 PerfCount(&PerfContext::block_cache_hits);
                 return block;
             }
@@ -702,7 +708,13 @@ private:
                                                ReadaheadBuffer* readahead = nullptr) const {
         BlockCache* cache = options_.block_cache.get();
         if (cache != nullptr) {
-            if (auto block = cache->Lookup(cache_id_, handle.offset)) {
+            bool from_secondary = false;
+            if (auto block = cache->Lookup(cache_id_, handle.offset, &from_secondary)) {
+                if (from_secondary) {
+                    PerfCount(&PerfContext::block_cache_misses);
+                    PerfCount(&PerfContext::secondary_cache_hits);
+                    return block;
+                }
                 if (readahead != nullptr) readahead->Note(handle.offset, handle.size + kBlockTrailerSize);
                 PerfCount(&PerfContext::block_cache_hits);
                 return block;

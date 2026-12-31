@@ -12,7 +12,7 @@
 //            [--enable_blob_files=false] [--min_blob_size=4096] [--blob_gc_age_cutoff=0.25]
 //            [--blob_gc_force_threshold=1.0] [--filter_type=bloom|ribbon] [--bloom_bits=10]
 //            [--index_partition_size=0] [--cache_high_priority_ratio=0.5] [--wal_compression=none|snappy|zstd]
-//            [--fifo_allow_compaction=false] [--dynamic_level_bytes=false] [--compaction_pri=round_robin|min_overlapping_ratio] [--deletion_trigger_ratio=0] [--memtable_bloom_size_ratio=0] [--row_cache_size=0] [--data_block_hash_index=false] [--block_size=4096] [--periodic_compaction_seconds=0]
+//            [--fifo_allow_compaction=false] [--dynamic_level_bytes=false] [--compaction_pri=round_robin|min_overlapping_ratio] [--deletion_trigger_ratio=0] [--memtable_bloom_size_ratio=0] [--row_cache_size=0] [--secondary_cache_size=0] [--data_block_hash_index=false] [--block_size=4096] [--periodic_compaction_seconds=0]
 //            [--zstd_dict_bytes=0] [--zstd_max_train_bytes=0] [--bottommost_compression=none|snappy|zstd] [--value_kind=random|json] [--file_checksums=false] [--single_delete=false] [--queue_window=10000] [--queue_background=0]
 //            [--readahead_size=0] [--compaction_readahead_size=0] [--max_auto_readahead_size=262144]
 //
@@ -115,6 +115,7 @@ struct Config {
     double deletion_trigger_ratio = 0;
     double memtable_bloom_size_ratio = 0;
     size_t row_cache_size = 0;
+    size_t secondary_cache_size = 0;  // compressed second tier of the block cache
     bool data_block_hash_index = false;
     size_t block_size = 4096;
     size_t zstd_dict_bytes = 0;
@@ -199,6 +200,7 @@ public:
             if (fresh || !db_) Open(fresh && !c_.use_existing_db);
 
             const auto stats_before = db_->GetBlockCacheStats();
+            secondary_hits_before_ = SecondaryHits();
             const auto start = std::chrono::steady_clock::now();
             Result r;
             if (name == "fillseq") {
@@ -269,6 +271,7 @@ private:
         Options o;
         o.write_buffer_size = c_.write_buffer_size;
         o.block_cache_size = c_.cache_size;
+        o.secondary_cache_size = c_.secondary_cache_size;
         o.block_cache_high_priority_ratio = c_.cache_high_priority_ratio;
         o.wal_compression = c_.wal_compression;
         o.table_options.compression = c_.compression;
@@ -632,6 +635,12 @@ private:
         return r;
     }
 
+    uint64_t secondary_hits_before_ = 0;
+    uint64_t SecondaryHits() const {
+        const auto& cache = db_->GetOptions().table_options.block_cache;
+        return cache && cache->secondary() ? cache->secondary()->Stats().hits : 0;
+    }
+
     void Report(const std::string& name, const Result& r, double secs, const sstable::BlockCacheStats& before) {
         std::ostringstream extra;
         if (name == "readrandom" || name == "readmissing" || name == "seekrandom" || name == "multireadrandom" || name == "multireadclustered" || name == "prefixscan" ||
@@ -679,6 +688,12 @@ private:
                 extra << ", cache hit " << static_cast<int>(100.0 * static_cast<double>(hits) /
                                                             static_cast<double>(hits + misses))
                       << "%";
+                if (db_->GetOptions().table_options.block_cache->secondary()) {
+                    const uint64_t second = SecondaryHits() - secondary_hits_before_;
+                    extra << " + secondary " << static_cast<int>(100.0 * static_cast<double>(second) /
+                                                                 static_cast<double>(hits + misses))
+                          << "%";
+                }
             }
             extra << ", table readers " << std::stoull(*db_->GetProperty("kv.estimate-table-readers-mem")) / 1024
                   << " KB pinned";
@@ -759,7 +774,7 @@ int main(int argc, char** argv) {
                     "         [--enable_blob_files=false] [--min_blob_size=4096] [--blob_gc_age_cutoff=0.25]\n"
                     "         [--blob_gc_force_threshold=1.0] [--filter_type=bloom|ribbon] [--bloom_bits=10]\n"
                     "         [--index_partition_size=0] [--cache_high_priority_ratio=0.5] [--wal_compression=none|snappy|zstd]\n"
-                    "         [--fifo_allow_compaction=false] [--dynamic_level_bytes=false] [--compaction_pri=round_robin|min_overlapping_ratio] [--deletion_trigger_ratio=0] [--memtable_bloom_size_ratio=0] [--row_cache_size=0] [--data_block_hash_index=false] [--block_size=4096] [--periodic_compaction_seconds=0]\n"
+                    "         [--fifo_allow_compaction=false] [--dynamic_level_bytes=false] [--compaction_pri=round_robin|min_overlapping_ratio] [--deletion_trigger_ratio=0] [--memtable_bloom_size_ratio=0] [--row_cache_size=0] [--secondary_cache_size=0] [--data_block_hash_index=false] [--block_size=4096] [--periodic_compaction_seconds=0]\n"
                     "         [--zstd_dict_bytes=0] [--zstd_max_train_bytes=0] [--bottommost_compression=none|snappy|zstd] [--value_kind=random|json] [--file_checksums=false] [--single_delete=false] [--queue_window=10000] [--queue_background=0]\n"
                     "         [--readahead_size=0] [--compaction_readahead_size=0] [--max_auto_readahead_size=262144]\n"
                     "Other benchmark names: multireadrandom, readmissing, prefixscan, prefixmiss, mergerandom,\n"
@@ -824,6 +839,7 @@ int main(int argc, char** argv) {
         c.deletion_trigger_ratio = std::stod(flags.Str("deletion_trigger_ratio", "0"));
         c.memtable_bloom_size_ratio = std::stod(flags.Str("memtable_bloom_size_ratio", "0"));
         c.row_cache_size = static_cast<size_t>(flags.Int("row_cache_size", 0));
+        c.secondary_cache_size = static_cast<size_t>(flags.Int("secondary_cache_size", 0));
         c.data_block_hash_index = flags.Bool("data_block_hash_index", false);
         c.block_size = static_cast<size_t>(flags.Int("block_size", 4096));
         if (const std::string pri = flags.Str("compaction_pri", "round_robin"); pri == "min_overlapping_ratio") {

@@ -20,8 +20,13 @@
 // capacity; past that, the least recently used of them are demoted to the
 // front of the low-priority list (they still get a full turn there). When
 // nothing is inserted at kHigh, the cache is a plain LRU.
+//
+// With a CompressedSecondaryCache (table/secondary_cache.hpp), evicted
+// blocks go there, compressed, and a miss here is looked up there before
+// the caller reads the file.
 
 #include "table/block.hpp"
+#include "table/secondary_cache.hpp"
 
 #include <atomic>
 #include <cstddef>
@@ -29,6 +34,7 @@
 #include <list>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <iterator>
 #include <unordered_map>
@@ -53,7 +59,9 @@ class BlockCache {
 public:
     static constexpr size_t kNumShards = 16;
 
-    explicit BlockCache(size_t capacity_bytes, double high_priority_ratio = 0.5) : capacity_(capacity_bytes) {
+    explicit BlockCache(size_t capacity_bytes, double high_priority_ratio = 0.5,
+                        std::shared_ptr<CompressedSecondaryCache> secondary = nullptr)
+        : capacity_(capacity_bytes), secondary_(std::move(secondary)) {
         if (!(high_priority_ratio >= 0.0 && high_priority_ratio <= 1.0)) {
             throw std::invalid_argument("high_priority_ratio must be in [0, 1]");
         }
@@ -70,8 +78,30 @@ public:
     // A fresh id for a table's keys.
     uint64_t NewId() { return next_id_.fetch_add(1, std::memory_order_relaxed) + 1; }
 
+    [[nodiscard]] const std::shared_ptr<CompressedSecondaryCache>& secondary() const noexcept { return secondary_; }
+
     // The cached block, or nullptr. A hit makes it the most recently used.
-    std::shared_ptr<const Block> Lookup(uint64_t id, uint64_t offset) {
+    // A miss here that the secondary cache has moves the block back up
+    // (`from_secondary`, if given, says so).
+    std::shared_ptr<const Block> Lookup(uint64_t id, uint64_t offset, bool* from_secondary = nullptr) {
+        if (from_secondary != nullptr) *from_secondary = false;
+        if (auto block = LookupPrimary(id, offset)) return block;
+        if (!secondary_) return nullptr;
+        std::optional<CompressedSecondaryCache::Found> found = secondary_->Lookup(id, offset);
+        if (!found) return nullptr;
+        std::shared_ptr<const Block> block;
+        try {
+            block = std::make_shared<const Block>(std::move(found->contents));
+        } catch (const std::exception&) {
+            return nullptr;  // can't happen for a block that was cached; read the file then
+        }
+        Insert(id, offset, block, block->size(), found->high_priority ? CachePriority::kHigh : CachePriority::kLow);
+        if (from_secondary != nullptr) *from_secondary = true;
+        return block;
+    }
+
+private:
+    std::shared_ptr<const Block> LookupPrimary(uint64_t id, uint64_t offset) {
         Shard& shard = ShardFor(id, offset);
         std::lock_guard lock(shard.mutex);
         auto it = shard.map.find(Key{id, offset});
@@ -96,13 +126,29 @@ public:
         return entry.block;
     }
 
+public:
+
     // Adds (or replaces) a block, charged `charge` bytes, evicting the least
     // recently used blocks of its shard to stay within capacity. A block
     // larger than a whole shard is not cached.
     void Insert(uint64_t id, uint64_t offset, std::shared_ptr<const Block> block, size_t charge,
                 CachePriority priority = CachePriority::kLow) {
-        Shard& shard = ShardFor(id, offset);
-        std::lock_guard lock(shard.mutex);
+        std::vector<Entry> evicted;  // handed to the secondary cache after unlocking
+        {
+            Shard& shard = ShardFor(id, offset);
+            std::lock_guard lock(shard.mutex);
+            InsertLocked(shard, id, offset, std::move(block), charge, priority, secondary_ ? &evicted : nullptr);
+        }
+        for (const Entry& e : evicted) {
+            secondary_->Insert(e.key.id, e.key.offset, e.block->data(), e.priority == CachePriority::kHigh);
+        }
+    }
+
+private:
+    struct Entry;
+    struct Shard;
+    void InsertLocked(Shard& shard, uint64_t id, uint64_t offset, std::shared_ptr<const Block> block, size_t charge,
+                      CachePriority priority, std::vector<Entry>* evicted) {
         if (charge > shard.capacity) {
             return;
         }
@@ -130,10 +176,13 @@ public:
             std::list<Entry>& from = shard.low.empty() ? shard.high : shard.low;
             auto victim = std::prev(from.end());
             shard.map.erase(victim->key);
+            if (evicted != nullptr) evicted->push_back(*victim);
             Remove(shard, victim);
             ++shard.evictions;
         }
     }
+
+public:
 
     [[nodiscard]] BlockCacheStats Stats() const {
         BlockCacheStats s;
@@ -220,6 +269,7 @@ private:
     }
 
     const size_t capacity_;
+    const std::shared_ptr<CompressedSecondaryCache> secondary_;
     std::atomic<uint64_t> next_id_{0};
     Shard shards_[kNumShards];
 };

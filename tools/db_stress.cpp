@@ -142,6 +142,7 @@ Options MakeOptions(const Config& c, sstable::CompressionType codec) {
     Options o;
     o.write_buffer_size = c.write_buffer_size;
     o.block_cache_size = c.cache_size;
+    if (c.seed % 5 == 3) o.secondary_cache_size = c.cache_size;  // evicted blocks go to a compressed tier
     o.use_background_thread = c.background;
     o.table_options.compression = codec;
     o.merge_operator = std::make_shared<StringAppendOperator>(",");
@@ -570,7 +571,18 @@ void Worker(DB& db, const Config& c, int t, const std::vector<ColumnFamilyHandle
                 const int a = static_cast<int>(rng() % static_cast<uint64_t>(c.keys));
                 const std::string begin = Key(a);
                 const std::string end = Key(a + c.keys / 10);
-                db.CompactRange(cf, begin, end);
+                const std::vector<LiveTableInfo> tables = db.GetLiveTables(cf);
+                if (rng() % 2 == 0 && !tables.empty()) {
+                    // A random table one level down. Refusals (a level in
+                    // between holds its keys, FIFO) are part of the contract.
+                    const LiveTableInfo& pick = tables[rng() % tables.size()];
+                    try {
+                        db.CompactFiles({pick.number}, std::min(pick.level + 1, 6), cf);
+                    } catch (const std::invalid_argument&) {
+                    }
+                } else {
+                    db.CompactRange(cf, begin, end);
+                }
                 ++counters.compactions;
             }
         } catch (const std::exception& e) {
@@ -676,6 +688,8 @@ int RunStress(const Config& c) {
         o.create_missing_column_families = true;
         // Every sixth seed keeps level 1-2 tables in one tier, level 3+ in another.
         if (c.seed % 6 == 5) o.db_paths = {{dir / "warm", 1}, {dir / "cold", 3}};
+        // A shared memtable budget below the column families' own sizes, stalling.
+        if (c.seed % 4 == 2) o.write_buffer_manager = std::make_shared<WriteBufferManager>(c.write_buffer_size * 2, true);
         auto db = DB::Open(o, dir, MakeDescriptors(c, o));
         std::vector<ColumnFamilyHandle*> cfs;
         for (int i = 0; i < c.column_families; ++i) cfs.push_back(db->GetColumnFamily(CfName(i)));

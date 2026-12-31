@@ -5,6 +5,7 @@
 #include "table/compression.hpp"
 
 #include <algorithm>
+#include <set>
 #include <cassert>
 #include <cstdarg>
 #include <cerrno>
@@ -19,6 +20,18 @@
 #include <fcntl.h>
 
 namespace {
+
+#if defined(__GNUC__) || defined(__clang__)
+std::string Printf(const char* format, ...) __attribute__((format(printf, 1, 2)));
+#endif
+std::string Printf(const char* format, ...) {
+    char buf[512];
+    va_list args;
+    va_start(args, format);
+    const int n = std::vsnprintf(buf, sizeof(buf), format, args);
+    va_end(args);
+    return n < 0 ? std::string() : std::string(buf, std::min(static_cast<size_t>(n), sizeof(buf) - 1));
+}
 
 using namespace dbfiles;
 
@@ -82,8 +95,12 @@ namespace {
 // (on Open, after flushes and compactions) shares one cache.
 Options WithBlockCache(Options options) {
     if (!options.table_options.block_cache && options.block_cache_size > 0) {
-        options.table_options.block_cache = std::make_shared<sstable::BlockCache>(options.block_cache_size,
-                                                                           options.block_cache_high_priority_ratio);
+        options.table_options.block_cache = std::make_shared<sstable::BlockCache>(
+                options.block_cache_size, options.block_cache_high_priority_ratio,
+                options.secondary_cache_size > 0
+                        ? std::make_shared<sstable::CompressedSecondaryCache>(options.secondary_cache_size,
+                                                                              options.secondary_cache_compression)
+                        : nullptr);
     }
     if (!options.table_options.prefix_extractor) {
         options.table_options.prefix_extractor = options.prefix_extractor;
@@ -268,6 +285,7 @@ void DB::SetOptions(const MutableOptions& options) {
 DB::~DB() {
     alive_.reset();  // iterators can no longer refresh
     StopBackgroundThread();
+    if (wbm_) wbm_->Unregister(this);
     *blob_may_delete_ = false;  // the versions are torn down, not the data
     Logf(log(), "Closing database");
     std::lock_guard writer(writer_mutex_);
@@ -1316,6 +1334,23 @@ void DB::SwitchMemTablesLocked(const std::vector<ColumnFamilyData*>* which) {
     wal_.emplace(std::move(writer));
     Logf(log(), "Memtable frozen (%zu column families, %zu bytes, up to %zu waiting to flush), new WAL #%llu",
          freeze.size(), frozen_bytes, waiting, static_cast<unsigned long long>(new_number));
+    ReportBufferUsageLocked();
+}
+
+size_t DB::ImmutableBufferBytesLocked() const {
+    size_t bytes = 0;
+    for (const auto& [id, cfd] : cfs_) {
+        for (const auto& imm : cfd->imm) bytes += imm.mem->ApproximateMemoryUsage();
+    }
+    return bytes;
+}
+
+void DB::ReportBufferUsageLocked() {
+    if (!wbm_) return;
+    size_t active = 0;
+    for (const auto& [id, cfd] : cfs_) active += cfd->mem->ApproximateMemoryUsage();
+    std::shared_lock lock(mutex_);
+    wbm_->Report(this, active, ImmutableBufferBytesLocked());
 }
 
 // Requires work_mutex_.
@@ -1438,6 +1473,7 @@ bool DB::FlushOldestMemTableLocked(ColumnFamilyData& cfd) {
         }
         cfd.imm.pop_front();
         min_log = version_.MinLogNumber();
+        if (wbm_) wbm_->ReportImmutable(this, ImmutableBufferBytesLocked());
     }
     compactions_paused_ = false;  // a failed compaction may be retried now
     state_changed_.notify_all();  // stalled writers may continue
@@ -1663,6 +1699,7 @@ void DB::Flush() {
 void DB::MakeRoomForWrite() {
     bool slowed_down = false;
     bool retried = false;
+    bool budget_stalled = false;
     for (;;) {
         ThrowIfWriteFailedLocked();
         const MutableOptions mo = Mutable();
@@ -1683,8 +1720,33 @@ void DB::MakeRoomForWrite() {
         bool full_has_too_many_imm = false;
         uint64_t wal_bytes = wal_ ? wal_->size() : 0;
         std::vector<ColumnFamilyData*> holding_oldest_wal;
+        bool budget_stall = false;
         {
             std::shared_lock lock(mutex_);
+            if (wbm_) {
+                // The shared memtable budget: report, then freeze the
+                // largest active memtable that can still be frozen.
+                size_t active = 0;
+                for (const auto& [cfd, cm] : cfs) active += cfd->mem->ApproximateMemoryUsage();
+                wbm_->Report(this, active, ImmutableBufferBytesLocked());
+                if (full.empty() && wbm_->ShouldFlush()) {
+                    ColumnFamilyData* largest = nullptr;
+                    for (const auto& [cfd, cm] : cfs) {
+                        if (cfd->mem->Empty() || cfd->imm.size() >= mo.max_immutable_memtables) continue;
+                        if (largest == nullptr ||
+                            cfd->mem->ApproximateMemoryUsage() > largest->mem->ApproximateMemoryUsage()) {
+                            largest = cfd;
+                        }
+                    }
+                    if (largest != nullptr) {
+                        full.push_back(largest);
+                        wbm_->CountFlushTriggered();
+                    }
+                }
+                // Stall only while background work is healthy; otherwise
+                // the usual stop logic below reports the failure.
+                budget_stall = options_.use_background_thread && !bg_error_ && wbm_->ShouldStall();
+            }
             for (const auto& [cfd, cm] : cfs) {
                 num_imm += cfd->imm.size();
                 num_l0 = std::max(num_l0, StallCount(*cfd->current, cm));
@@ -1727,6 +1789,21 @@ void DB::MakeRoomForWrite() {
             return;
         }
 
+        if (budget_stall && full.empty()) {
+            // Over the shared budget with flushes under way: wait for them
+            // to free memory (any registered database's flush counts).
+            if (!budget_stalled) {
+                Logf(log(), "Stalling writes: memtables of all databases hold %zu of %zu budgeted bytes",
+                     wbm_->memory_usage(), wbm_->buffer_size());
+                SetStallCondition(WriteStallCondition::kStopped);
+            }
+            ScheduleBackgroundWork();
+            const auto start = std::chrono::steady_clock::now();
+            wbm_->WaitWhileStalled(std::chrono::milliseconds(10), /*count=*/!budget_stalled);
+            RecordStall(budget_stalled ? nullptr : &WriteStallStats::stops, start);
+            budget_stalled = true;
+            continue;
+        }
         if (!slowed_down && num_l0 >= static_cast<size_t>(mo.level0_slowdown_writes_trigger)) {
             // Close to the hard limit: delay each write a little instead of
             // stopping all writes for a long time later. Once per write.
@@ -1818,7 +1895,7 @@ void DB::MakeRoomForWrite() {
 void DB::RecordStall(uint64_t WriteStallStats::*counter, std::chrono::steady_clock::time_point start) {
     const auto micros = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start);
     std::unique_lock lock(mutex_);
-    ++(stall_stats_.*counter);
+    if (counter != nullptr) ++(stall_stats_.*counter);
     stall_stats_.stall_micros += static_cast<uint64_t>(micros.count());
 }
 
@@ -3330,6 +3407,141 @@ void DB::CompactLevel(int level, ColumnFamilyHandle* column_family) {
     RunCompactionLocked(work, cfd, c, /*manual=*/true);
 }
 
+std::vector<LiveTableInfo> DB::GetLiveTables(ColumnFamilyHandle* column_family) const {
+    const ColumnFamilyData& cfd = *Cfd(column_family);
+    std::shared_ptr<const Version> version;
+    {
+        std::shared_lock lock(mutex_);
+        version = cfd.current;
+    }
+    std::vector<LiveTableInfo> out;
+    for (int level = 0; level < kNumLevels; ++level) {
+        for (const FileRef& f : version->levels[static_cast<size_t>(level)]) {
+            LiveTableInfo t;
+            t.number = f->info.number;
+            t.level = level;
+            t.file_size = f->info.file_size;
+            t.num_entries = f->info.num_entries;
+            t.smallest_key = std::string(f->smallest_user_key());
+            t.largest_key = std::string(f->largest_user_key());
+            t.max_sequence = f->info.max_sequence;
+            t.path = f->file_path.empty() ? sstable::TableFileName(dir_, f->info.number) : f->file_path;
+            out.push_back(std::move(t));
+        }
+    }
+    return out;
+}
+
+std::vector<uint64_t> DB::CompactFiles(const std::vector<uint64_t>& file_numbers, int output_level,
+                                       ColumnFamilyHandle* column_family) {
+    if (file_numbers.empty()) throw std::invalid_argument("CompactFiles: no tables named");
+    if (output_level < 0 || output_level >= kNumLevels) throw std::invalid_argument("CompactFiles: bad output_level");
+    ColumnFamilyData& cfd = *Cfd(column_family);
+    ManualCompactionGuard manual(*this);
+    std::unique_lock work(work_mutex_);
+    ThrowIfWriteFailedLocked();
+    (void)Cfd(&cfd.handle);  // not dropped meanwhile
+    CompactionStyle style = CompactionStyle::kLevel;
+    {
+        std::lock_guard lock(mutable_mutex_);
+        style = cfd.mutable_options.compaction.style;
+    }
+    if (style == CompactionStyle::kFifo) throw std::invalid_argument("CompactFiles: FIFO column families never merge");
+
+    const Version& version = *cfd.current;
+    const std::set<uint64_t> wanted(file_numbers.begin(), file_numbers.end());
+    std::array<std::vector<FileRef>, kNumLevels> named;
+    size_t found = 0;
+    for (int level = 0; level < kNumLevels; ++level) {
+        for (const FileRef& f : version.levels[static_cast<size_t>(level)]) {
+            if (wanted.contains(f->info.number)) {
+                named[static_cast<size_t>(level)].push_back(f);
+                ++found;
+            }
+        }
+    }
+    if (found != wanted.size()) {
+        for (uint64_t n : wanted) {
+            bool live = false;
+            for (const auto& level : named) {
+                for (const FileRef& f : level) live = live || f->info.number == n;
+            }
+            if (!live) throw std::invalid_argument(Printf("CompactFiles: table #%llu is not live in column family '%s'",
+                                                          static_cast<unsigned long long>(n), cfd.name.c_str()));
+        }
+    }
+    int in_level = 0;
+    while (named[static_cast<size_t>(in_level)].empty()) ++in_level;
+    int deepest = kNumLevels - 1;
+    while (named[static_cast<size_t>(deepest)].empty()) --deepest;
+    if (deepest > output_level) {
+        throw std::invalid_argument(Printf("CompactFiles: an input is in level %d, below output level %d", deepest,
+                                           output_level));
+    }
+    for (int level = in_level + 1; level < output_level; ++level) {
+        if (!named[static_cast<size_t>(level)].empty()) {
+            throw std::invalid_argument(Printf("CompactFiles: inputs in levels %d, %d and %d: only the shallowest "
+                                               "level and the output level may hold inputs",
+                                               in_level, level, output_level));
+        }
+    }
+    if (in_level == 0 && output_level == 0) {
+        throw std::invalid_argument("CompactFiles: level 0 tables can't be compacted into level 0");
+    }
+
+    Compaction c;
+    c.column_family = cfd.id;
+    c.level = in_level;
+    c.output_level = output_level;
+    std::vector<FileRef> top = named[static_cast<size_t>(in_level)];
+    if (in_level == 0) {
+        // Level 0 tables overlap: an older one left behind would sit above
+        // the newer data written below it.
+        for (;;) {
+            const auto [smallest, largest] = KeyRange(top);
+            auto widened = version.Overlapping(0, smallest, largest);
+            if (widened.size() == top.size()) break;
+            top = std::move(widened);
+        }
+    }
+    if (output_level == in_level) {
+        const auto [smallest, largest] = KeyRange(top);
+        c.inputs[0] = version.Overlapping(in_level, smallest, largest);
+    } else {
+        std::vector<FileRef> all = top;
+        const auto& below = named[static_cast<size_t>(output_level)];
+        all.insert(all.end(), below.begin(), below.end());
+        const auto [smallest, largest] = KeyRange(all);
+        for (int level = in_level + 1; level < output_level; ++level) {
+            if (!version.Overlapping(level, smallest, largest).empty()) {
+                throw std::invalid_argument(Printf("CompactFiles: level %d holds keys in the inputs' range ['%s' .. "
+                                                   "'%s']: compact into level %d instead",
+                                                   level, smallest.c_str(), largest.c_str(), level));
+            }
+        }
+        c.inputs[0] = std::move(top);
+        c.inputs[1] = version.Overlapping(output_level, smallest, largest);
+    }
+    MarkRecompress(cfd, version, c);
+    std::set<uint64_t> inputs;
+    for (const auto& which : c.inputs) {
+        for (const FileRef& f : which) inputs.insert(f->info.number);
+    }
+    const uint64_t first_new_file = next_file_number_;
+    Logf(log(), "CompactFiles(%s): %zu tables from level %d into level %d", cfd.name.c_str(), inputs.size(), in_level,
+         output_level);
+    RunCompactionLocked(work, cfd, c, /*manual=*/true);
+
+    std::vector<uint64_t> out;
+    std::shared_lock lock(mutex_);
+    for (const FileRef& f : cfd.current->levels[static_cast<size_t>(output_level)]) {
+        if (f->info.number >= first_new_file || (c.IsTrivialMove() && inputs.contains(f->info.number))) {
+            out.push_back(f->info.number);
+        }
+    }
+    return out;
+}
+
 void DB::CompactRange(std::optional<std::string_view> begin, std::optional<std::string_view> end) {
     CompactRange(nullptr, begin, end);
 }
@@ -3431,17 +3643,6 @@ uint64_t DB::ManifestFileNumber() const {
 namespace {
 
 
-#if defined(__GNUC__) || defined(__clang__)
-std::string Printf(const char* format, ...) __attribute__((format(printf, 1, 2)));
-#endif
-std::string Printf(const char* format, ...) {
-    char buf[512];
-    va_list args;
-    va_start(args, format);
-    const int n = std::vsnprintf(buf, sizeof(buf), format, args);
-    va_end(args);
-    return n < 0 ? std::string() : std::string(buf, std::min(static_cast<size_t>(n), sizeof(buf) - 1));
-}
 
 }  // namespace
 
@@ -3486,6 +3687,7 @@ std::optional<std::string> DB::GetProperty(ColumnFamilyHandle* column_family, st
         if (!level || *level >= static_cast<uint64_t>(kNumLevels)) return std::nullopt;
         return std::to_string(version->NumFiles(static_cast<int>(*level)));
     }
+    if (what == "cur-size-all-mem-tables") return std::to_string(mem_usage + imm_usage);
     if (what == "approximate-memory-usage") {
         return std::to_string(mem_usage + imm_usage + cache.usage);
     }
@@ -3643,6 +3845,13 @@ std::optional<std::string> DB::GetProperty(ColumnFamilyHandle* column_family, st
                       lookups ? 100.0 * static_cast<double>(cache.hits) / static_cast<double>(lookups) : 0.0,
                       static_cast<unsigned long long>(cache.hits), static_cast<unsigned long long>(cache.misses),
                       static_cast<unsigned long long>(cache.evictions));
+        if (options_.table_options.block_cache && options_.table_options.block_cache->secondary()) {
+            const sstable::SecondaryCacheStats sc = options_.table_options.block_cache->secondary()->Stats();
+            out += Printf("Secondary cache: %s / %s (%s decompressed), %llu hits, %llu misses, %llu evictions\n",
+                          FormatBytes(sc.usage).c_str(), FormatBytes(sc.capacity).c_str(),
+                          FormatBytes(sc.uncompressed_bytes).c_str(), static_cast<unsigned long long>(sc.hits),
+                          static_cast<unsigned long long>(sc.misses), static_cast<unsigned long long>(sc.evictions));
+        }
         out += Printf("Table cache: %zu / %zu open, %llu hits, %llu opens, %llu evictions\n", tables.open_tables,
                       tables.capacity, static_cast<unsigned long long>(tables.hits),
                       static_cast<unsigned long long>(tables.opens), static_cast<unsigned long long>(tables.evictions));

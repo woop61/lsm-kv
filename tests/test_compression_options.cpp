@@ -92,6 +92,14 @@ TEST(CompressionPerLevelTest, TablesGetTheCodecOfTheLevelTheyAreWrittenTo) {
     o.use_background_thread = false;
     auto db = DB::Open(o, tmp.path() / "db");
     for (int i = 0; i < 8000; ++i) db->Put({}, Key(i * 7919 % 8000), Record(i));
+    // Whether a flushed table is still in L0 now depends on where flushes
+    // fell (memtable sizes vary with the skiplist's random node heights):
+    // flush one more with compactions off so level 0 surely has a table.
+    MutableOptions off = db->GetMutableOptions();
+    off.disable_auto_compactions = true;
+    db->SetOptions(off);
+    db->Put({}, Key(0), Record(0));
+    db->Flush();
 
     int deepest = 0;
     for (const TableFileInfo& t : db->LiveTableInfos()) deepest = std::max(deepest, t.level);
