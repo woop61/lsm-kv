@@ -171,6 +171,8 @@ public:
     Block& operator=(const Block&) = delete;
 
     [[nodiscard]] size_t size() const noexcept { return data_.size(); }
+    // The block's bytes as stored (what the constructor took).
+    [[nodiscard]] std::string_view data() const noexcept { return data_; }
 
     class Iterator {
     public:

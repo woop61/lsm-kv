@@ -29,6 +29,7 @@ struct PerfContext {
     // Blocks (lookups and iterators).
     uint64_t block_cache_hits = 0;        // data, index and filter partitions
     uint64_t block_cache_misses = 0;
+    uint64_t secondary_cache_hits = 0;    // misses above that the compressed tier had
     uint64_t block_reads = 0;             // blocks read from table files
     uint64_t block_read_bytes = 0;        // bytes read from table files for them
     uint64_t block_memo_hits = 0;         // MultiGet keys served from the block the previous key used
@@ -55,6 +56,7 @@ struct PerfContext {
         add("row_cache_misses", row_cache_misses);
         add("block_cache_hits", block_cache_hits);
         add("block_cache_misses", block_cache_misses);
+        add("secondary_cache_hits", secondary_cache_hits);
         add("block_reads", block_reads);
         add("block_read_bytes", block_read_bytes);
         add("block_memo_hits", block_memo_hits);

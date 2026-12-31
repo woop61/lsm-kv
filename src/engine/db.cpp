@@ -95,8 +95,12 @@ namespace {
 // (on Open, after flushes and compactions) shares one cache.
 Options WithBlockCache(Options options) {
     if (!options.table_options.block_cache && options.block_cache_size > 0) {
-        options.table_options.block_cache = std::make_shared<sstable::BlockCache>(options.block_cache_size,
-                                                                           options.block_cache_high_priority_ratio);
+        options.table_options.block_cache = std::make_shared<sstable::BlockCache>(
+                options.block_cache_size, options.block_cache_high_priority_ratio,
+                options.secondary_cache_size > 0
+                        ? std::make_shared<sstable::CompressedSecondaryCache>(options.secondary_cache_size,
+                                                                              options.secondary_cache_compression)
+                        : nullptr);
     }
     if (!options.table_options.prefix_extractor) {
         options.table_options.prefix_extractor = options.prefix_extractor;
@@ -3841,6 +3845,13 @@ std::optional<std::string> DB::GetProperty(ColumnFamilyHandle* column_family, st
                       lookups ? 100.0 * static_cast<double>(cache.hits) / static_cast<double>(lookups) : 0.0,
                       static_cast<unsigned long long>(cache.hits), static_cast<unsigned long long>(cache.misses),
                       static_cast<unsigned long long>(cache.evictions));
+        if (options_.table_options.block_cache && options_.table_options.block_cache->secondary()) {
+            const sstable::SecondaryCacheStats sc = options_.table_options.block_cache->secondary()->Stats();
+            out += Printf("Secondary cache: %s / %s (%s decompressed), %llu hits, %llu misses, %llu evictions\n",
+                          FormatBytes(sc.usage).c_str(), FormatBytes(sc.capacity).c_str(),
+                          FormatBytes(sc.uncompressed_bytes).c_str(), static_cast<unsigned long long>(sc.hits),
+                          static_cast<unsigned long long>(sc.misses), static_cast<unsigned long long>(sc.evictions));
+        }
         out += Printf("Table cache: %zu / %zu open, %llu hits, %llu opens, %llu evictions\n", tables.open_tables,
                       tables.capacity, static_cast<unsigned long long>(tables.hits),
                       static_cast<unsigned long long>(tables.opens), static_cast<unsigned long long>(tables.evictions));

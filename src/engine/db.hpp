@@ -109,6 +109,13 @@ struct Options {
     // written with table_options.index_partition_size): data blocks can't
     // evict them while they fit in it. Unused when no table is partitioned.
     double block_cache_high_priority_ratio = 0.5;
+    // Second tier for that cache (table/secondary_cache.hpp): blocks it
+    // evicts are kept here compressed with secondary_cache_compression, and
+    // a miss there is looked up here before the file is read. 0: none.
+    // Ignored when table_options.block_cache is set (give that cache its
+    // own CompressedSecondaryCache).
+    size_t secondary_cache_size = 0;
+    sstable::CompressionType secondary_cache_compression = sstable::DefaultCompression();
     // Column families (see engine/column_family.hpp). DB::Open with
     // descriptors creates the ones it names that don't exist yet if this is
     // set, and throws otherwise.

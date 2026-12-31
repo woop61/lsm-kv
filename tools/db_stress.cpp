@@ -142,6 +142,7 @@ Options MakeOptions(const Config& c, sstable::CompressionType codec) {
     Options o;
     o.write_buffer_size = c.write_buffer_size;
     o.block_cache_size = c.cache_size;
+    if (c.seed % 5 == 3) o.secondary_cache_size = c.cache_size;  // evicted blocks go to a compressed tier
     o.use_background_thread = c.background;
     o.table_options.compression = codec;
     o.merge_operator = std::make_shared<StringAppendOperator>(",");
