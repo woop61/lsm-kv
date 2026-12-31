@@ -1145,10 +1145,22 @@ public:
                             v.type == ValueType::kTypeWideColumnEntity) &&
                            !(tombstone_seqs != nullptr && dropper_.CoveredInSameStripe(*tombstone_seqs, v.seq));
                 };
+                auto is_sd = [&](size_t j) { return versions[j].type == ValueType::kTypeSingleDeletion; };
                 size_t i = b;
-                while (i + 1 < end && versions[i].type == ValueType::kTypeSingleDeletion && is_put(i + 1)) {
-                    i += 2;
-                    ++single_deletes_cancelled_;
+                for (;;) {
+                    // SingleDeletes in a row: the newer ones lost their put
+                    // (dropped under a newer put of the same stripe), the
+                    // oldest still has one to delete. Only it stays. (Made
+                    // into a Delete instead, a later put would shadow it
+                    // and, once that put cancels with its own SingleDelete,
+                    // the older put would come back.)
+                    while (i + 1 < end && is_sd(i) && is_sd(i + 1)) ++i;
+                    if (i + 1 < end && is_sd(i) && is_put(i + 1)) {
+                        i += 2;
+                        ++single_deletes_cancelled_;
+                        continue;
+                    }
+                    break;
                 }
                 const bool alone = i + 1 == end && versions[i].type == ValueType::kTypeSingleDeletion;
                 if (i == end) continue;  // outputs[g] stays empty; `state` is what lies below

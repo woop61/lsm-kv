@@ -151,6 +151,28 @@ TEST(SingleDeleteCompactorTest, APutKeepsThePreviousCyclesTombstoneWhileDataMayB
     ASSERT_EQ(CompactKey({{30, ValueType::kTypeValue, "v2"}, {20, ValueType::kTypeDeletion, ""}}, true).size(), 1u);
 }
 
+// Found by db_stress: put 1, SD 2, put 3, SD 4 where a newer put (5)
+// shadowed put 3 in a compaction, leaving SD 4 over SD 2. Made into a
+// Delete, that tombstone was later shadowed by put 7, which then cancelled
+// with SD 8, and put 1 (deeper) came back.
+TEST(SingleDeleteCompactorTest, SingleDeletesInARowKeepTheOldest) {
+    const std::vector<KV> two = {{40, ValueType::kTypeSingleDeletion, ""}, {20, ValueType::kTypeSingleDeletion, ""}};
+    const auto out = CompactKey(two, true);
+    ASSERT_EQ(out.size(), 1u);
+    EXPECT_EQ(out[0].type, ValueType::kTypeSingleDeletion);
+    EXPECT_EQ(out[0].seq, 20u);
+    EXPECT_TRUE(CompactKey(two, false).empty());
+    // A put over it keeps it (previous cycle), and it cancels with a put below.
+    const auto over = CompactKey({{50, ValueType::kTypeValue, "v"}, out[0]}, true);
+    ASSERT_EQ(over.size(), 2u);
+    EXPECT_EQ(over[1].type, ValueType::kTypeSingleDeletion);
+    EXPECT_TRUE(CompactKey({{40, ValueType::kTypeSingleDeletion, ""},
+                            {30, ValueType::kTypeSingleDeletion, ""},
+                            {10, ValueType::kTypeValue, "v1"}},
+                           true)
+                        .empty());
+}
+
 TEST(SingleDeleteCompactorTest, AloneItStaysUnlessNothingIsBelow) {
     const std::vector<KV> alone = {{20, ValueType::kTypeSingleDeletion, ""}};
     const auto out = CompactKey(alone, true);
