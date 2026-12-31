@@ -91,12 +91,14 @@ struct FileMeta {
     // The blob files of info.blob_files, kept alive (and so on disk) as
     // long as the table is in some Version.
     std::vector<BlobFileRef> blob_files{};
+    // The file, if not in the database directory (Options::db_paths).
+    std::filesystem::path file_path{};
 
     // The open table. Hold on to the result while reading from it: the
     // cache may close its own reference at any time.
     [[nodiscard]] std::shared_ptr<const sstable::Table> table() const {
         if (pinned_table) return pinned_table;
-        return table_cache->Get(info.number);
+        return table_cache->Get(info.number, file_path);
     }
 
     [[nodiscard]] std::string_view smallest_user_key() const { return info.smallest.user_key(); }

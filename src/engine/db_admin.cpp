@@ -34,6 +34,23 @@ void SyncDir(const std::filesystem::path& dir) {
 
 }  // namespace
 
+void DB::Destroy(const std::filesystem::path& dir, const Options& options) {
+    if (std::filesystem::exists(dir)) {
+        auto lock = LockForAdmin(dir);
+        for (const DbPath& p : options.db_paths) {
+            std::error_code ec;
+            if (!std::filesystem::is_directory(p.path, ec)) continue;
+            for (const auto& [parsed, path] : ListDbFiles(p.path)) {
+                if (parsed.type == FileType::kTable || parsed.type == FileType::kTableTemp) {
+                    std::filesystem::remove(path, ec);
+                }
+            }
+            std::filesystem::remove(p.path, ec);  // only if nothing else is left
+        }
+    }
+    Destroy(dir);
+}
+
 void DB::Destroy(const std::filesystem::path& dir) {
     if (!std::filesystem::exists(dir)) return;
     {
@@ -85,6 +102,7 @@ RepairInfo DB::Repair(const std::filesystem::path& dir, const Options& options,
     if (!table_options.prefix_extractor) table_options.prefix_extractor = options.prefix_extractor;
 
     std::vector<uint64_t> table_numbers;
+    std::map<uint64_t, std::filesystem::path> table_paths;
     std::vector<uint64_t> log_numbers;
     std::vector<uint64_t> blob_numbers;  // kept: the tables still point into them
     std::vector<std::filesystem::path> obsolete;  // deleted once the new manifest is live
@@ -95,6 +113,7 @@ RepairInfo DB::Repair(const std::filesystem::path& dir, const Options& options,
         switch (parsed.type) {
             case FileType::kTable:
                 table_numbers.push_back(parsed.number);
+                table_paths[parsed.number] = path;
                 break;
             case FileType::kLog:
                 log_numbers.push_back(parsed.number);
@@ -113,6 +132,20 @@ RepairInfo DB::Repair(const std::filesystem::path& dir, const Options& options,
             case FileType::kCurrent:
             case FileType::kLock:
                 break;
+        }
+    }
+    // Tables in Options::db_paths too (the new ones go to the directory).
+    for (const DbPath& p : options.db_paths) {
+        std::error_code ec;
+        if (!std::filesystem::is_directory(p.path, ec)) continue;
+        for (const auto& [parsed, path] : ListDbFiles(p.path)) {
+            if (parsed.type == FileType::kTable && !table_paths.contains(parsed.number)) {
+                max_number = std::max(max_number, parsed.number);
+                table_numbers.push_back(parsed.number);
+                table_paths[parsed.number] = path;
+            } else if (parsed.type == FileType::kTableTemp) {
+                obsolete.push_back(path);
+            }
         }
     }
     std::sort(table_numbers.begin(), table_numbers.end());
@@ -165,7 +198,7 @@ RepairInfo DB::Repair(const std::filesystem::path& dir, const Options& options,
 
     // Step 1.
     for (uint64_t number : table_numbers) {
-        const auto path = sstable::TableFileName(dir, number);
+        const auto path = table_paths.at(number);
         std::shared_ptr<const sstable::Table> table;
         uint32_t cf = 0;
         try {

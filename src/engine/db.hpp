@@ -70,6 +70,14 @@ struct ColumnFamilyDescriptor {
     ColumnFamilyOptions options;
 };
 
+// A directory for tables of deeper levels (Options::db_paths).
+struct DbPath {
+    std::filesystem::path path;
+    // Tables written to this level or deeper go here (unless a later path
+    // starts at a level they also reach). 1 .. kNumLevels - 1.
+    int from_level = 1;
+};
+
 struct Options {
     // Create the database directory if it does not exist.
     bool create_if_missing = true;
@@ -168,6 +176,20 @@ struct Options {
     // deletes them at once. The clock is Options::now_seconds; files found
     // in the archive at Open start their time again.
     uint64_t wal_ttl_seconds = 0;
+    // Tiered storage: tables of the upper levels stay in the database
+    // directory, those of from_level and deeper go to each path (e.g. the
+    // last levels on a large, slow disk). Paths are tried deepest first;
+    // from_level must increase along the list. Flushes, compactions and
+    // ingestion write each table where its level belongs, and a table that
+    // moves to a level of another path is rewritten (not moved in place).
+    // The manifest records each table's path (older builds can't read it);
+    // a table missing from its recorded path is looked for in the others,
+    // so paths can be reordered or a tier merged back by moving files.
+    // The WAL, manifest, blob files and checkpoints stay in the database
+    // directory. Destroy(dir, options) removes the tables in these paths.
+    // Each path must belong to this database alone: Open deletes tables in
+    // it that the manifest doesn't list.
+    std::vector<DbPath> db_paths;
     // Cache of point lookup results per table (engine/row_cache.hpp): Get,
     // MultiGet, GetEntity and GetMergeOperands of keys looked up before skip
     // the table's filter, index and data block. Null: none. May be shared
@@ -829,6 +851,8 @@ public:
     // manifests, CURRENT, LOG, LOCK), then `dir` itself if nothing else is
     // left in it. Fails if the database is open. A missing `dir` is fine.
     static void Destroy(const std::filesystem::path& dir);
+    // Also removes this database's tables from options.db_paths.
+    static void Destroy(const std::filesystem::path& dir, const Options& options);
 
     // Rebuilds a database whose manifest is lost or damaged (Open() throws
     // ManifestCorruptionError) from whatever tables and WALs are left:
@@ -1169,6 +1193,12 @@ private:
     void WriteNewManifestLocked(const manifest::VersionState& state);
     void DeleteObsoleteFiles();
     FileRef OpenTable(const TableFileInfo& info) const;
+    // Options::db_paths: the path id of tables written to `level`, the
+    // directory of a path id, and where table `info` is (its recorded path,
+    // else wherever it is found; the recorded one if nowhere).
+    [[nodiscard]] uint32_t PathIdForLevel(int level) const;
+    [[nodiscard]] const std::filesystem::path& TableDir(uint32_t path_id) const;
+    [[nodiscard]] std::filesystem::path FindTableFile(const TableFileInfo& info) const;
     // Blob files (engine/blob.hpp): the shared BlobFile of each blob file a
     // table references (created on first use); the value an index points
     // to; what a flush or compaction of `cfd` needs to write blob files.

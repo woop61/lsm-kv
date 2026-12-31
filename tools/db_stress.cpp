@@ -674,6 +674,8 @@ int RunStress(const Config& c) {
         const auto codec = codecs[rng() % codecs.size()];
         Options o = MakeOptions(c, codec);
         o.create_missing_column_families = true;
+        // Every sixth seed keeps level 1-2 tables in one tier, level 3+ in another.
+        if (c.seed % 6 == 5) o.db_paths = {{dir / "warm", 1}, {dir / "cold", 3}};
         auto db = DB::Open(o, dir, MakeDescriptors(c, o));
         std::vector<ColumnFamilyHandle*> cfs;
         for (int i = 0; i < c.column_families; ++i) cfs.push_back(db->GetColumnFamily(CfName(i)));
