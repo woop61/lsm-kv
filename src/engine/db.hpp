@@ -1094,6 +1094,8 @@ private:
                                          bool fill_cache, LookupMemo* memo = nullptr) const;
     // Feeds `state` from every source of `view` and finalizes it.
     void RunLookup(const ReadView& view, LookupState& state, bool fill_cache, LookupMemo* memo = nullptr) const;
+    // Whether new tables of `cfd` record their deletion count (takes mutable_mutex_).
+    bool CountsDeletions(const ColumnFamilyData& cfd) const;
 
     friend class Transaction;
     friend class PessimisticTransaction;
