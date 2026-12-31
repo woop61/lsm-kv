@@ -7,6 +7,7 @@
 #include "engine/file_util.hpp"
 #include "engine/histogram.hpp"
 #include "engine/listener.hpp"
+#include "engine/write_buffer_manager.hpp"
 #include "engine/db_iterator.hpp"
 #include "engine/internal_key.hpp"
 #include "engine/logger.hpp"
@@ -196,6 +197,16 @@ struct Options {
     // between databases. ReadOptions::fill_cache = false reads it but
     // doesn't add to it.
     std::shared_ptr<RowCache> row_cache;
+    // One memory budget for the memtables of all column families
+    // (engine/write_buffer_manager.hpp); share it to cover several
+    // databases. Past the budget a writer freezes its database's largest
+    // memtable, and with allow_stall writes wait for flushes to free memory.
+    // Each column family's write_buffer_size still applies. Null: none,
+    // unless db_write_buffer_size is set.
+    std::shared_ptr<WriteBufferManager> write_buffer_manager;
+    // Shorthand for a WriteBufferManager of this many bytes used by this
+    // database alone (ignored when write_buffer_manager is set). 0: none.
+    size_t db_write_buffer_size = 0;
 
     // Level sizes, L0 trigger and output file size for compaction.
     CompactionOptions compaction{};
@@ -1150,6 +1161,11 @@ private:
     // Makes the DB read-only (first reason wins) and wakes stalled writers.
     void MarkReadOnly(const std::string& why);
     void MakeRoomForWrite();
+    // Tells wbm_ what this database's memtables hold. Writer side (reads
+    // the active memtables' counters); takes mutex_ shared.
+    void ReportBufferUsageLocked();
+    // Bytes held by frozen memtables of all column families. mutex_.
+    size_t ImmutableBufferBytesLocked() const;
     void RecordStall(uint64_t WriteStallStats::*counter, std::chrono::steady_clock::time_point start);
     void StartBackgroundThread();
     void StopBackgroundThread();
@@ -1320,7 +1336,13 @@ private:
     // Options::row_cache with this database's id in it (cache null: none).
     const RowCacheRef row_cache_ref_{options_.row_cache.get(), options_.row_cache ? options_.row_cache->NewId() : 0};
     mutable std::mutex wal_archive_mutex_;
-    std::map<uint64_t, uint64_t> wal_archive_;  // archived WAL -> NowSeconds() when archived
+    std::map<uint64_t, uint64_t> wal_archive_;
+    // Options::write_buffer_manager, or this database's own one for
+    // db_write_buffer_size (null: none).
+    const std::shared_ptr<WriteBufferManager> wbm_ =
+            options_.write_buffer_manager ? options_.write_buffer_manager
+            : options_.db_write_buffer_size > 0 ? std::make_shared<WriteBufferManager>(options_.db_write_buffer_size)
+                                                : nullptr;  // archived WAL -> NowSeconds() when archived
     mutable std::map<uint64_t, SequenceNumber> wal_first_seq_;  // WAL -> its first update's sequence
     MutableOptions mutable_;
     [[nodiscard]] MutableOptions Mutable() const {

@@ -268,6 +268,7 @@ void DB::SetOptions(const MutableOptions& options) {
 DB::~DB() {
     alive_.reset();  // iterators can no longer refresh
     StopBackgroundThread();
+    if (wbm_) wbm_->Unregister(this);
     *blob_may_delete_ = false;  // the versions are torn down, not the data
     Logf(log(), "Closing database");
     std::lock_guard writer(writer_mutex_);
@@ -1316,6 +1317,23 @@ void DB::SwitchMemTablesLocked(const std::vector<ColumnFamilyData*>* which) {
     wal_.emplace(std::move(writer));
     Logf(log(), "Memtable frozen (%zu column families, %zu bytes, up to %zu waiting to flush), new WAL #%llu",
          freeze.size(), frozen_bytes, waiting, static_cast<unsigned long long>(new_number));
+    ReportBufferUsageLocked();
+}
+
+size_t DB::ImmutableBufferBytesLocked() const {
+    size_t bytes = 0;
+    for (const auto& [id, cfd] : cfs_) {
+        for (const auto& imm : cfd->imm) bytes += imm.mem->ApproximateMemoryUsage();
+    }
+    return bytes;
+}
+
+void DB::ReportBufferUsageLocked() {
+    if (!wbm_) return;
+    size_t active = 0;
+    for (const auto& [id, cfd] : cfs_) active += cfd->mem->ApproximateMemoryUsage();
+    std::shared_lock lock(mutex_);
+    wbm_->Report(this, active, ImmutableBufferBytesLocked());
 }
 
 // Requires work_mutex_.
@@ -1438,6 +1456,7 @@ bool DB::FlushOldestMemTableLocked(ColumnFamilyData& cfd) {
         }
         cfd.imm.pop_front();
         min_log = version_.MinLogNumber();
+        if (wbm_) wbm_->ReportImmutable(this, ImmutableBufferBytesLocked());
     }
     compactions_paused_ = false;  // a failed compaction may be retried now
     state_changed_.notify_all();  // stalled writers may continue
@@ -1663,6 +1682,7 @@ void DB::Flush() {
 void DB::MakeRoomForWrite() {
     bool slowed_down = false;
     bool retried = false;
+    bool budget_stalled = false;
     for (;;) {
         ThrowIfWriteFailedLocked();
         const MutableOptions mo = Mutable();
@@ -1683,8 +1703,33 @@ void DB::MakeRoomForWrite() {
         bool full_has_too_many_imm = false;
         uint64_t wal_bytes = wal_ ? wal_->size() : 0;
         std::vector<ColumnFamilyData*> holding_oldest_wal;
+        bool budget_stall = false;
         {
             std::shared_lock lock(mutex_);
+            if (wbm_) {
+                // The shared memtable budget: report, then freeze the
+                // largest active memtable that can still be frozen.
+                size_t active = 0;
+                for (const auto& [cfd, cm] : cfs) active += cfd->mem->ApproximateMemoryUsage();
+                wbm_->Report(this, active, ImmutableBufferBytesLocked());
+                if (full.empty() && wbm_->ShouldFlush()) {
+                    ColumnFamilyData* largest = nullptr;
+                    for (const auto& [cfd, cm] : cfs) {
+                        if (cfd->mem->Empty() || cfd->imm.size() >= mo.max_immutable_memtables) continue;
+                        if (largest == nullptr ||
+                            cfd->mem->ApproximateMemoryUsage() > largest->mem->ApproximateMemoryUsage()) {
+                            largest = cfd;
+                        }
+                    }
+                    if (largest != nullptr) {
+                        full.push_back(largest);
+                        wbm_->CountFlushTriggered();
+                    }
+                }
+                // Stall only while background work is healthy; otherwise
+                // the usual stop logic below reports the failure.
+                budget_stall = options_.use_background_thread && !bg_error_ && wbm_->ShouldStall();
+            }
             for (const auto& [cfd, cm] : cfs) {
                 num_imm += cfd->imm.size();
                 num_l0 = std::max(num_l0, StallCount(*cfd->current, cm));
@@ -1727,6 +1772,21 @@ void DB::MakeRoomForWrite() {
             return;
         }
 
+        if (budget_stall && full.empty()) {
+            // Over the shared budget with flushes under way: wait for them
+            // to free memory (any registered database's flush counts).
+            if (!budget_stalled) {
+                Logf(log(), "Stalling writes: memtables of all databases hold %zu of %zu budgeted bytes",
+                     wbm_->memory_usage(), wbm_->buffer_size());
+                SetStallCondition(WriteStallCondition::kStopped);
+            }
+            ScheduleBackgroundWork();
+            const auto start = std::chrono::steady_clock::now();
+            wbm_->WaitWhileStalled(std::chrono::milliseconds(10), /*count=*/!budget_stalled);
+            RecordStall(budget_stalled ? nullptr : &WriteStallStats::stops, start);
+            budget_stalled = true;
+            continue;
+        }
         if (!slowed_down && num_l0 >= static_cast<size_t>(mo.level0_slowdown_writes_trigger)) {
             // Close to the hard limit: delay each write a little instead of
             // stopping all writes for a long time later. Once per write.
@@ -1818,7 +1878,7 @@ void DB::MakeRoomForWrite() {
 void DB::RecordStall(uint64_t WriteStallStats::*counter, std::chrono::steady_clock::time_point start) {
     const auto micros = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start);
     std::unique_lock lock(mutex_);
-    ++(stall_stats_.*counter);
+    if (counter != nullptr) ++(stall_stats_.*counter);
     stall_stats_.stall_micros += static_cast<uint64_t>(micros.count());
 }
 
@@ -3486,6 +3546,7 @@ std::optional<std::string> DB::GetProperty(ColumnFamilyHandle* column_family, st
         if (!level || *level >= static_cast<uint64_t>(kNumLevels)) return std::nullopt;
         return std::to_string(version->NumFiles(static_cast<int>(*level)));
     }
+    if (what == "cur-size-all-mem-tables") return std::to_string(mem_usage + imm_usage);
     if (what == "approximate-memory-usage") {
         return std::to_string(mem_usage + imm_usage + cache.usage);
     }
