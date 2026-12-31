@@ -79,6 +79,9 @@ An embedded key-value store for C++20, built as a log-structured merge tree
 - **Checkpoints and incremental backups.** `CreateCheckpoint` makes an
   openable copy with hard links. `BackupEngine` keeps verified, deduplicated
   backups and restores them.
+- **Tiered storage.** `db_paths` keeps the upper levels in the database
+  directory and the deeper ones on other disks; every table is written where
+  its level belongs.
 - **Operations.** `DB::Repair` rebuilds a database whose manifest is lost,
   `kv_tool` inspects and administers one from the shell, event listeners
   and latency histograms (p50/p99) feed monitoring, and the main tuning
@@ -189,7 +192,7 @@ every option and method.
 | `SingleDelete(key)` | Delete for keys that are only ever put and deleted, one put per delete: the tombstone and its put vanish together in the first compaction that sees both. See `db.hpp` for the contract. |
 | `PutEntity(key, columns)` / `GetEntity(key)` | Wide-column entities: several named columns under one key, written and read as one entry. `Get` and iterators' `value()` return the default column (`""`), iterators' `columns()` all of them. See [`wide_columns.hpp`](src/engine/wide_columns.hpp). |
 | `Get(read_options, key)` | Point lookup. Returns `std::nullopt` if the key is missing or deleted. |
-| `MultiGet(read_options, keys)` | Many lookups from one consistent view, in one call. |
+| `MultiGet(read_options, keys)` | Many lookups from one consistent view, in one call. Keys are looked up in sorted order, and a key that falls into the data block its predecessor used reuses it (22% faster for batches of neighbouring keys). |
 | `GetUpdatesSince(sequence, max)` | Change feed: committed updates (any column family, with type, key and value) from `sequence` on, oldest first, read from the WAL files. Call again from the last sequence + 1. Throws `WalUpdatesUnavailable` once the WALs holding them are gone (see `wal_ttl_seconds`). |
 | `NewIterator(read_options)` | Ordered iterator: `Seek`, `SeekForPrev`, `Next`, `Prev`, optional `[lower_bound, upper_bound)`. `Refresh()` moves it to the newest data in place (not for snapshot iterators). |
 | `GetSnapshot()` | Pins a consistent view. Read it with `ReadOptions::snapshot = s->sequence()`. |
@@ -199,6 +202,7 @@ every option and method.
 | `DB::OpenAsSecondary(options, primary_dir)`, `TryCatchUpWithPrimary()` | A read-only instance that catches up with the writer on request: it re-reads the manifest and replays the newer WAL records, keeping the tables it reads open even after the writer deletes them. |
 | `IngestExternalFiles(files)` | Adds tables written by [`SstFileWriter`](src/engine/sst_file_writer.hpp), atomically, newer than every earlier write. |
 | `GetApproximateSizes(ranges)` | Disk bytes used by each key range, from the table indexes. |
+| `SetPerfLevel(PerfLevel::kEnableCount)`, `GetPerfContext()` | Per-thread counters of what this thread's calls did: memtables searched or skipped by their filter, tables probed, filter checks and useful negatives, row cache, block cache and block-reuse hits, blocks and bytes read, and entries iterators stepped over. See [`perf_context.hpp`](src/engine/perf_context.hpp). |
 | `SetOptions(m)`, `GetMutableOptions()` | Change the write buffer size, stall triggers, compaction budgets and parallelism while open. `SetColumnFamilyOptions(cf, m)` does the same for one column family, including its compaction style. |
 | `DB::Repair(dir)`, `DB::Destroy(dir)` | Rebuild a lost or damaged manifest from the tables and WALs; delete a database. |
 | `Flush()`, `CompactRange(begin, end)` | Manual flush and compaction. |
@@ -223,6 +227,7 @@ every option and method.
 | `compaction.compression_per_level` / `compaction.bottommost_compression` | empty / unset | Codec by level: entry *i* for level *i* (the last entry for deeper levels), and a separate codec for the deepest level with data. With dynamic level sizing, Snappy above and zstd at the bottom wrote 14% faster than zstd everywhere for 2% more space, and took 29% less space than Snappy everywhere. Tables moved down without a rewrite are rewritten when the codec differs. |
 | `table_options.zstd_dict_bytes` | 0 (off) | zstd only: train a dictionary of this size (16 KiB is a good start) from each table's first `zstd_max_train_bytes` of blocks (default 10x the dictionary) and compress every block with it. Cut the tables by 19% for 150-byte JSON values, and by 4% for random ones. Older builds can't read such tables. |
 | `row_cache` | none | `std::make_shared<RowCache>(bytes)`: caches each table's versions of keys that point lookups read, so repeated reads skip the filter, index and data block. A hot set read 2.3x faster than from a block cache that held every block. May be shared between databases. |
+| `db_paths` | none | `{{"/hdd/db", 3}}`: tables of level 3 and deeper go to `/hdd/db` (the rest stay in the database directory). Each path belongs to one database. Older builds can't read a manifest that uses it. |
 | `wal_ttl_seconds` | 0 | Keep WALs this long after their data is flushed, in `archive/`, for `GetUpdatesSince`. |
 | `table_options.data_block_hash_index` | false | Data blocks get a hash index from user key to restart run (about 1.3 bytes per key), so point lookups skip the binary search: 4-5% faster cached random reads at 4 KiB blocks, less with larger blocks. Older builds can't read such tables. |
 | `table_options.bloom_bits_per_key` | 10 | About 1% false positives. 0 turns filters off. |
@@ -293,6 +298,7 @@ work is retried. If flushes keep failing, writers stall and then throw
 | `NNNNNN.sst` | Sorted table: data blocks, index, then meta blocks found through a metaindex (bloom filter, range tombstones, zstd dictionary, properties such as the codec and the prefix extractor's name), and a footer. Each block is checksummed; data blocks may be compressed (with the table's dictionary, if it has one). Format v3 tables have a partitioned index (and filter) under a top-level index; v1 tables (no metaindex) are still read. |
 | `NNNNNN.blob` | Blob file: large values, each record checksummed and optionally compressed, with its key. Tables point into it; it is deleted once no table does. |
 | `MANIFEST-NNNNNN` | Log of version edits: column families, live tables per family and level (with creation time, blob references and, while periodic compaction and file checksums are on, write time and whole-file checksum), the oldest WAL each family still needs, sequence. |
+| `<db_paths>/NNNNNN.sst` | With `db_paths`: the tables of the levels that path holds. The manifest records each table's path. |
 | `archive/NNNNNN.log` | With `wal_ttl_seconds`: WALs whose data is flushed, kept for `GetUpdatesSince` until the TTL passes. |
 | `CURRENT` | Name of the live manifest, replaced atomically. |
 | `LOCK`, `LOG`, `LOG.old` | Process lock, info log. |

@@ -28,6 +28,7 @@
 //
 // More benchmarks (not in the default list):
 //   multireadrandom      MultiGet of --batch_size random keys per call
+//   multireadclustered   MultiGet of --batch_size consecutive keys per call
 //   prefixscan           Seek to a random --prefix_len prefix and read every
 //                        key with it (ReadOptions::prefix_same_as_start)
 //   prefixmiss           Seek to prefixes that fall between existing keys
@@ -220,6 +221,8 @@ public:
                 r = Parallel([&](int t) { return SeekRandom(t); });
             } else if (name == "multireadrandom") {
                 r = Parallel([&](int t) { return MultiReadRandom(t); });
+            } else if (name == "multireadclustered") {
+                r = Parallel([&](int t) { return MultiReadRandom(t, /*clustered=*/true); });
             } else if (name == "prefixscan") {
                 r = Parallel([&](int t) { return PrefixSeek(t, /*miss=*/false); });
             } else if (name == "prefixmiss") {
@@ -445,15 +448,17 @@ private:
         return r;
     }
 
-    Result MultiReadRandom(int t) {
+    // clustered: each batch is --batch_size consecutive keys from a random start.
+    Result MultiReadRandom(int t, bool clustered = false) {
         std::mt19937_64 rng(2000 + static_cast<uint64_t>(t));
         Result r;
         const uint64_t n = (c_.reads ? c_.reads : c_.num) / static_cast<uint64_t>(c_.threads);
         std::vector<std::string> keys(c_.batch_size);
         std::vector<std::string_view> views(c_.batch_size);
         for (uint64_t i = 0; i < n; i += c_.batch_size) {
+            const uint64_t start = rng() % c_.num;
             for (size_t j = 0; j < c_.batch_size; ++j) {
-                keys[j] = Key(rng() % c_.num);
+                keys[j] = Key(clustered ? (start + j) % c_.num : rng() % c_.num);
                 views[j] = keys[j];
             }
             const auto got = db_->MultiGet({}, views);
@@ -629,7 +634,7 @@ private:
 
     void Report(const std::string& name, const Result& r, double secs, const sstable::BlockCacheStats& before) {
         std::ostringstream extra;
-        if (name == "readrandom" || name == "readmissing" || name == "seekrandom" || name == "multireadrandom" || name == "prefixscan" ||
+        if (name == "readrandom" || name == "readmissing" || name == "seekrandom" || name == "multireadrandom" || name == "multireadclustered" || name == "prefixscan" ||
             name == "prefixmiss" || name == "readwhilecompacting") {
             extra << " (" << r.found << " of " << r.ops << " found)";
         }

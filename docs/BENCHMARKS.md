@@ -719,3 +719,19 @@ restart points, which is a small part of a lookup once the block is
 cached; the filter already answers most missing keys before any block is
 read (`readmissing` did not change). The gain is real but small here.
 
+## MultiGet block reuse
+
+1M sequential keys, compacted, 256 MiB block cache (all cached), batches of
+100 keys, warm runs:
+
+| batch | without reuse | with reuse |
+|---|---:|---:|
+| `multireadclustered` (100 consecutive keys) | 1.12 us/key | 0.87 us/key |
+| `multireadrandom` (100 random keys) | 3.05 us/key | 3.12 us/key (noise) |
+
+MultiGet already looked keys up in sorted order; now each table remembers
+the data block the previous key landed in and the block's index key, and a
+key at or below that index key is searched in the same block, without the
+index seek and the block cache lookup. Random keys rarely share a block, so
+they gain nothing (and pay a small hash map per call).
+

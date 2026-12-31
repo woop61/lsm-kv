@@ -102,12 +102,15 @@ struct TableFileInfo {
     // compaction is on (CompactionOptions::deletion_trigger_ratio); 0 when
     // unknown.
     uint64_t num_deletions = 0;
+    // Where the file lives: 0 = the database directory, i > 0 =
+    // Options::db_paths[i - 1]. Recorded only when nonzero.
+    uint32_t path_id = 0;
 
     static TableFileInfo FromMeta(const sstable::FileMetaData& meta, int level = 0, uint32_t column_family = 0,
                                   uint64_t creation_time = 0) {
         return TableFileInfo{meta.number, meta.file_size, meta.num_entries, meta.max_sequence,
                              meta.smallest, meta.largest, level, column_family, meta.num_range_deletions,
-                             creation_time, {}, {}, 0, std::nullopt, 0};
+                             creation_time, {}, {}, 0, std::nullopt, 0, 0};
     }
 
     bool operator==(const TableFileInfo&) const = default;
@@ -143,6 +146,9 @@ public:
         // Follows the new-file record it belongs to: file number, point
         // tombstones in it (TableFileInfo::num_deletions).
         kFileDeletions = 18,
+        // Follows the new-file record it belongs to: file number, path id
+        // (TableFileInfo::path_id, Options::db_paths).
+        kFilePath = 19,
     };
 
     // Levels a table may live in. Kept here because the manifest validates it.
@@ -232,6 +238,11 @@ public:
                 coding::PutVarint32(out, kFileDeletions);
                 coding::PutVarint64(out, f.number);
                 coding::PutVarint64(out, f.num_deletions);
+            }
+            if (f.path_id != 0) {
+                coding::PutVarint32(out, kFilePath);
+                coding::PutVarint64(out, f.number);
+                coding::PutVarint64(out, f.path_id);
             }
             if (f.file_checksum) {
                 coding::PutVarint32(out, kFileChecksum);
@@ -376,6 +387,16 @@ public:
                         fail("file deletions");
                     }
                     edit.new_files.back().num_deletions = count;
+                    break;
+                }
+                case kFilePath: {
+                    const uint64_t number = varint("file path file number");
+                    const uint64_t id = varint("file path id");
+                    if (edit.new_files.empty() || edit.new_files.back().number != number || id == 0 ||
+                        id > 0xffffffffu || edit.new_files.back().path_id != 0) {
+                        fail("file path");
+                    }
+                    edit.new_files.back().path_id = static_cast<uint32_t>(id);
                     break;
                 }
                 case kFileChecksum: {

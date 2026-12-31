@@ -26,6 +26,7 @@
 #include "table/table.hpp"
 
 #include <atomic>
+#include <unordered_map>
 #include <filesystem>
 #include <system_error>
 
@@ -77,6 +78,11 @@ private:
 // The DB fills in table_cache and lifetime: table() then opens the file on
 // demand through the cache (which bounds the number of open files). Tests
 // and tools may instead pass an already open table as pinned_table.
+// Per-table block memos of one MultiGet (sstable::Table::BlockMemo). The
+// version it reads pins the FileMetas for as long as it runs.
+struct FileMeta;
+using LookupMemo = std::unordered_map<const FileMeta*, sstable::Table::BlockMemo>;
+
 // A database's view of a shared row cache (Options::row_cache).
 struct RowCacheRef {
     RowCache* cache;
@@ -91,12 +97,14 @@ struct FileMeta {
     // The blob files of info.blob_files, kept alive (and so on disk) as
     // long as the table is in some Version.
     std::vector<BlobFileRef> blob_files{};
+    // The file, if not in the database directory (Options::db_paths).
+    std::filesystem::path file_path{};
 
     // The open table. Hold on to the result while reading from it: the
     // cache may close its own reference at any time.
     [[nodiscard]] std::shared_ptr<const sstable::Table> table() const {
         if (pinned_table) return pinned_table;
-        return table_cache->Get(info.number);
+        return table_cache->Get(info.number, file_path);
     }
 
     [[nodiscard]] std::string_view smallest_user_key() const { return info.smallest.user_key(); }
@@ -132,16 +140,18 @@ public:
     // its answer (see engine/lookup.hpp).
     // With `row_cache`, each table's versions of the key come from (or go
     // into) the row cache.
-    void Lookup(LookupState& state, bool fill_cache = true, const RowCacheRef* row_cache = nullptr) const {
+    // With `memo`, keys must come in ascending order (MultiGet).
+    void Lookup(LookupState& state, bool fill_cache = true, const RowCacheRef* row_cache = nullptr,
+                LookupMemo* memo = nullptr) const {
         const std::string_view key = state.key();
         for (const FileRef& f : levels[0]) {
             if (key < f->smallest_user_key() || f->EndsBefore(key)) continue;
-            if (Probe(*f, state, fill_cache, row_cache)) return;
+            if (Probe(*f, state, fill_cache, row_cache, memo)) return;
         }
         for (int level = 1; level < kNumLevels; ++level) {
             const FileRef* f = FindFile(level, key);
             if (f == nullptr) continue;
-            if (Probe(**f, state, fill_cache, row_cache)) return;
+            if (Probe(**f, state, fill_cache, row_cache, memo)) return;
         }
     }
 
@@ -291,7 +301,9 @@ public:
     }
 
 private:
-    static bool Probe(const FileMeta& f, LookupState& state, bool fill_cache, const RowCacheRef* row_cache) {
+    static bool Probe(const FileMeta& f, LookupState& state, bool fill_cache, const RowCacheRef* row_cache,
+                      LookupMemo* memo) {
+        PerfCount(&PerfContext::tables_probed);
         const std::shared_ptr<const sstable::Table> table = f.table();
         if (const auto& tombstones = table->RangeTombstones()) {
             state.AddCoveringTombstone(tombstones->MaxCoveringSeq(state.key(), state.snapshot()));
@@ -300,11 +312,13 @@ private:
             return state.AddVersion(type, seq, value);
         };
         if (row_cache == nullptr) {
-            table->ForEachVersion(state.key(), state.snapshot(), fill_cache, add);
+            table->ForEachVersion(state.key(), state.snapshot(), fill_cache, add,
+                                  memo != nullptr ? &(*memo)[&f] : nullptr);
             return state.EndSource();
         }
         const std::string cache_key = RowCache::MakeKey(row_cache->db_id, f.info.number, state.key());
         std::shared_ptr<const std::string> versions = row_cache->cache->Lookup(cache_key);
+        PerfCount(versions != nullptr ? &PerfContext::row_cache_hits : &PerfContext::row_cache_misses);
         if (versions == nullptr) {
             // Every version, whatever the snapshot: the entry serves them all.
             std::string encoded;

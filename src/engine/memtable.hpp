@@ -4,6 +4,7 @@
 #include "engine/skiplist.hpp"
 #include "table/bloom_filter.hpp"
 #include "table/range_del.hpp"
+#include "engine/perf_context.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -170,7 +171,11 @@ public:
     // whether fn did.
     template <typename Fn>
     bool ForEachVersion(std::string_view key, SequenceNumber snapshot, Fn&& fn) const {
-        if (!MayContain(key)) return false;
+        if (!MayContain(key)) {
+            PerfCount(&PerfContext::memtable_bloom_skips);
+            return false;
+        }
+        PerfCount(&PerfContext::memtables_searched);
         for (auto it = table_.lower_bound(InternalKey(key, snapshot, ValueType::kTypeRangeDeletion));
              it.Valid() && it.key().user_key() == key; ++it) {
             if (fn(it.key().type(), it.key().sequence_number(), std::string_view(it.value()))) return true;

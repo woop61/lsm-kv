@@ -197,6 +197,11 @@ MutableOptions DB::GetMutableOptions() const {
     return Mutable();
 }
 
+bool DB::CountsDeletions(const ColumnFamilyData& cfd) const {
+    std::lock_guard lock(mutable_mutex_);
+    return cfd.mutable_options.compaction.deletion_trigger_ratio > 0;
+}
+
 MutableColumnFamilyOptions DB::GetColumnFamilyOptions(ColumnFamilyHandle* column_family) const {
     const ColumnFamilyData* cfd = Cfd(column_family);
     std::lock_guard lock(mutable_mutex_);
@@ -295,6 +300,13 @@ std::vector<std::string> DB::ListColumnFamilies(const std::filesystem::path& dir
 namespace {
 void ValidateOpen(const Options& options, const std::vector<ColumnFamilyDescriptor>& column_families) {
     ValidateMutable(MutablePart(options));
+    int previous = 0;
+    for (const DbPath& p : options.db_paths) {
+        Require(!p.path.empty(), "db_paths entries need a path");
+        Require(p.from_level > previous && p.from_level < VersionEdit::kNumLevels,
+                "db_paths from_level must increase and lie in [1, kNumLevels - 1]");
+        previous = p.from_level;
+    }
     std::set<std::string> names;
     for (const auto& d : column_families) {
         ValidateColumnFamilyName(d.name);
@@ -336,6 +348,7 @@ std::unique_ptr<DB> DB::Open(const Options& options, const std::filesystem::path
     } else if (!std::filesystem::is_directory(dir)) {
         throw std::runtime_error("not a directory: " + dir.string());
     }
+    for (const DbPath& p : options.db_paths) std::filesystem::create_directories(p.path);
 
     std::unique_ptr<DB> db(new DB(options, dir));
     db->descriptors_ = column_families;
@@ -454,7 +467,7 @@ DB::LoadedState DB::LoadState(const std::map<uint64_t, FileRef>& open_tables) co
             f = it->second;
         } else if (mode_ == OpenMode::kSecondary) {
             std::shared_ptr<const sstable::Table> table =
-                    sstable::Table::Open(sstable::TableFileName(dir_, number), options_.table_options);
+                    sstable::Table::Open(FindTableFile(info), options_.table_options);
             f = std::make_shared<const FileMeta>(FileMeta{info, std::move(table), nullptr, nullptr, BlobFilesFor(info)});
         } else {
             f = OpenTable(info);  // never marked obsolete here, so never deleted
@@ -618,8 +631,31 @@ void DB::FaultPoint(std::string_view point) const {
     }
 }
 
+uint32_t DB::PathIdForLevel(int level) const {
+    for (size_t i = options_.db_paths.size(); i > 0; --i) {
+        if (level >= options_.db_paths[i - 1].from_level) return static_cast<uint32_t>(i);
+    }
+    return 0;
+}
+
+const std::filesystem::path& DB::TableDir(uint32_t path_id) const {
+    if (path_id == 0 || path_id > options_.db_paths.size()) return dir_;  // an unknown path: look here first
+    return options_.db_paths[path_id - 1].path;
+}
+
+std::filesystem::path DB::FindTableFile(const TableFileInfo& info) const {
+    const auto recorded = sstable::TableFileName(TableDir(info.path_id), info.number);
+    std::error_code ec;
+    if (std::filesystem::exists(recorded, ec)) return recorded;
+    for (uint32_t id = 0; id <= options_.db_paths.size(); ++id) {
+        auto candidate = sstable::TableFileName(TableDir(id), info.number);
+        if (std::filesystem::exists(candidate, ec)) return candidate;
+    }
+    return recorded;
+}
+
 FileRef DB::OpenTable(const TableFileInfo& info) const {
-    const auto path = sstable::TableFileName(dir_, info.number);
+    const auto path = FindTableFile(info);
     std::error_code ec;
     const auto size = std::filesystem::file_size(path, ec);
     if (ec) {
@@ -631,10 +667,10 @@ FileRef DB::OpenTable(const TableFileInfo& info) const {
     }
     // Open it now (through the cache): a table that can't be read must fail
     // here, before anything refers to it, not on some later read.
-    (void)table_cache_->Get(info.number);
+    (void)table_cache_->Get(info.number, path);
     return std::make_shared<const FileMeta>(FileMeta{info, nullptr, table_cache_,
                                                      std::make_shared<TableFileLifetime>(path, info.number, table_cache_),
-                                                     BlobFilesFor(info)});
+                                                     BlobFilesFor(info), path});
 }
 
 std::vector<BlobFileRef> DB::BlobFilesFor(const TableFileInfo& info) const {
@@ -907,14 +943,15 @@ void DB::Recover() {
             const ColumnFamilyData& cfd = *cfs_.at(cf);
             const BlobSettings blob_settings = BlobSettingsFor(cfd, nullptr);
             BlobSeparator blobs(blob_settings.options.enable ? &blob_settings : nullptr);
-            if (auto meta = sstable::FlushMemTable(mem, dir_, next_file_number_++, TableOptionsForLevel(cfd, 0, false),
+            if (auto meta = sstable::FlushMemTable(mem, TableDir(PathIdForLevel(0)), next_file_number_++, TableOptionsForLevel(cfd, 0, false),
                                                    [&](std::string_view key, ValueType& type, std::string& value) {
                                                        blobs.Process(key, type, value);
                                                    })) {
                 blobs.Finish();
                 TableFileInfo info = TableFileInfo::FromMeta(*meta, 0, cf, NowSeconds());
+                info.path_id = PathIdForLevel(0);
                 if (options_.file_checksums) info.file_checksum = meta->file_checksum;
-                if (cfd.mutable_options.compaction.deletion_trigger_ratio > 0) info.num_deletions = meta->num_deletions;
+                if (CountsDeletions(cfd)) info.num_deletions = meta->num_deletions;
                 {
                     BlobTableRefs refs = blobs.TakeTableRefs();
                     info.blob_files = std::move(refs.files);
@@ -1082,6 +1119,15 @@ void DB::DeleteObsoleteFiles() {
             std::filesystem::remove(path, ec);
         }
     }
+    for (const DbPath& p : options_.db_paths) {
+        std::error_code ec;
+        if (!std::filesystem::is_directory(p.path, ec)) continue;
+        for (const auto& [parsed, path] : ListDbFiles(p.path)) {
+            const bool drop = (parsed.type == FileType::kTable && !version_.files.contains(parsed.number)) ||
+                              parsed.type == FileType::kTableTemp;
+            if (drop) std::filesystem::remove(path, ec);
+        }
+    }
 }
 
 CheckpointInfo DB::CreateCheckpoint(const std::filesystem::path& target) {
@@ -1125,6 +1171,8 @@ CheckpointInfo DB::CreateCheckpoint(const std::filesystem::path& target) {
             }
             const uint64_t manifest_number = next_file_number_++;
             state.next_file_number = next_file_number_.load();
+            // The checkpoint holds every table in its own directory.
+            for (auto& [number, table] : state.files) table.path_id = 0;
             state.last_sequence = std::max(state.last_sequence, info.sequence);
             {
                 manifest::Writer writer_file(manifest::ManifestFileName(tmp, manifest_number));
@@ -1134,7 +1182,7 @@ CheckpointInfo DB::CreateCheckpoint(const std::filesystem::path& target) {
         }
         std::set<uint64_t> blob_numbers;
         for (const auto& [number, table] : state.files) {
-            const auto from = sstable::TableFileName(dir_, number);
+            const auto from = FindTableFile(table);
             if (fileutil::LinkOrCopyFile(from, tmp / from.filename())) ++info.linked_table_files;
             ++info.table_files;
             if (table.file_checksum) info.table_checksums.emplace(number, *table.file_checksum);
@@ -1340,7 +1388,7 @@ bool DB::FlushOldestMemTableLocked(ColumnFamilyData& cfd) {
     const BlobSettings blob_settings = BlobSettingsFor(cfd, nullptr);
     BlobSeparator blobs(blob_settings.options.enable ? &blob_settings : nullptr);
     try {
-        meta = sstable::FlushMemTable(*imm.mem, dir_, number, TableOptionsForLevel(cfd, 0, false),
+        meta = sstable::FlushMemTable(*imm.mem, TableDir(PathIdForLevel(0)), number, TableOptionsForLevel(cfd, 0, false),
                                       [&](std::string_view key, ValueType& type, std::string& value) {
                                           blobs.Process(key, type, value);
                                       });
@@ -1348,8 +1396,9 @@ bool DB::FlushOldestMemTableLocked(ColumnFamilyData& cfd) {
         FaultPoint("flush:after_table_written");
         if (meta) {
             TableFileInfo info = TableFileInfo::FromMeta(*meta, 0, cfd.id, NowSeconds());
+            info.path_id = PathIdForLevel(0);
             if (options_.file_checksums) info.file_checksum = meta->file_checksum;
-            if (cfd.mutable_options.compaction.deletion_trigger_ratio > 0) info.num_deletions = meta->num_deletions;
+            if (CountsDeletions(cfd)) info.num_deletions = meta->num_deletions;
             {
                 BlobTableRefs refs = blobs.TakeTableRefs();
                 info.blob_files = std::move(refs.files);
@@ -2072,6 +2121,10 @@ void DB::WaitForBackgroundWork() {
 
 void DB::MarkRecompress(const ColumnFamilyData& cfd, const Version& version, Compaction& c) const {
     if (!c.IsTrivialMove()) return;
+    if (c.inputs[0][0]->info.path_id != PathIdForLevel(c.output_level)) {
+        c.recompress = true;  // its level lives in another path (Options::db_paths): rewrite it there
+        return;
+    }
     {
         // Only when levels use different codecs: a plain change of
         // table_options.compression doesn't rewrite old tables.
@@ -2381,13 +2434,13 @@ DB::ReadView DB::GetReadView(const ReadOptions& options, const ColumnFamilyData&
 }
 
 std::optional<std::string> DB::LookupKey(const ColumnFamilyData& cfd, const ReadView& view, std::string_view key,
-                                         bool fill_cache) const {
+                                         bool fill_cache, LookupMemo* memo) const {
     LookupState state(key, view.snapshot, cfd.options.merge_operator.get(), &blob_resolver_);
-    RunLookup(view, state, fill_cache);
+    RunLookup(view, state, fill_cache, memo);
     return state.Result();
 }
 
-void DB::RunLookup(const ReadView& view, LookupState& state, bool fill_cache) const {
+void DB::RunLookup(const ReadView& view, LookupState& state, bool fill_cache, LookupMemo* memo) const {
     const std::string_view key = state.key();
     for (const auto& mem : view.memtables) {
         state.AddCoveringTombstone(mem->MaxCoveringTombstone(key, view.snapshot));
@@ -2396,7 +2449,7 @@ void DB::RunLookup(const ReadView& view, LookupState& state, bool fill_cache) co
         });
         if (state.EndSource()) return;
     }
-    view.version->Lookup(state, fill_cache, row_cache_ref_.cache != nullptr ? &row_cache_ref_ : nullptr);
+    view.version->Lookup(state, fill_cache, row_cache_ref_.cache != nullptr ? &row_cache_ref_ : nullptr, memo);
     state.Finalize();
 }
 
@@ -2491,13 +2544,14 @@ std::vector<std::optional<std::string>> DB::MultiGet(const ReadOptions& options,
     std::vector<size_t> order(keys.size());
     for (size_t i = 0; i < order.size(); ++i) order[i] = i;
     std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return keys[a] < keys[b]; });
+    LookupMemo memo;  // in key order, neighbours often share a data block
     for (size_t n = 0; n < order.size(); ++n) {
         const size_t i = order[n];
         if (n > 0 && keys[order[n - 1]] == keys[i]) {
             out[i] = out[order[n - 1]];
             continue;
         }
-        out[i] = LookupKey(cfd, view, keys[i], options.fill_cache);
+        out[i] = LookupKey(cfd, view, keys[i], options.fill_cache, &memo);
     }
     return out;
 }
@@ -2759,7 +2813,8 @@ void DB::RunCompactionLocked(std::unique_lock<std::mutex>& work, ColumnFamilyDat
         subcompactions = SubcompactionBoundaries(c, static_cast<size_t>(max_subcompactions), target_file_size);
         // Nothing below the output: the bottommost codec applies.
         const bool bottommost = c.output_level > 0 && c.output_level >= base->MaxLevelWithFiles();
-        result = RunSubcompactions(c, *base, snapshots, dir_, TableOptionsForLevel(cfd, c.output_level, bottommost),
+        result = RunSubcompactions(c, *base, snapshots, TableDir(PathIdForLevel(c.output_level)),
+                                   TableOptionsForLevel(cfd, c.output_level, bottommost),
                                    target_file_size,
                                    [this] { return next_file_number_++; }, [this] { return ShuttingDown(); },
                                    CompactionHooks{cfd.options.merge_operator.get(),
@@ -2786,9 +2841,10 @@ void DB::RunCompactionLocked(std::unique_lock<std::mutex>& work, ColumnFamilyDat
             for (size_t i = 0; i < result.outputs.size(); ++i) {
                 const auto& meta = result.outputs[i];
                 TableFileInfo out = TableFileInfo::FromMeta(meta, c.output_level, cfd.id, creation_time);
+                out.path_id = PathIdForLevel(c.output_level);
                 if (record_write_time && now != creation_time) out.write_time = now;
                 if (options_.file_checksums) out.file_checksum = meta.file_checksum;
-                if (cfd.mutable_options.compaction.deletion_trigger_ratio > 0) out.num_deletions = meta.num_deletions;
+                if (CountsDeletions(cfd)) out.num_deletions = meta.num_deletions;
                 out.blob_files = result.output_blob_refs.at(i).files;
                 out.blob_bytes = result.output_blob_refs.at(i).bytes;
                 added.push_back(OpenTable(out));
@@ -3058,8 +3114,18 @@ IngestInfo DB::IngestExternalFiles(ColumnFamilyHandle* column_family, const std:
                                       ? 0
                                       : PickIngestLevel(*cfd.current, inputs[i].smallest, inputs[i].largest);
             TableFileInfo table = TableFileInfo::FromMeta(written[i], level, cfd.id, NowSeconds());
+            table.path_id = PathIdForLevel(level);
+            if (table.path_id != 0) {
+                // Written into the database directory before its level was known.
+                const auto from = sstable::TableFileName(dir_, table.number);
+                const auto to = sstable::TableFileName(TableDir(table.path_id), table.number);
+                fileutil::LinkOrCopyFile(from, to);
+                SyncDirectory(TableDir(table.path_id));
+                std::error_code ec;
+                std::filesystem::remove(from, ec);
+            }
             if (options_.file_checksums) table.file_checksum = written[i].file_checksum;
-            if (cfd.mutable_options.compaction.deletion_trigger_ratio > 0) table.num_deletions = written[i].num_deletions;
+            if (CountsDeletions(cfd)) table.num_deletions = written[i].num_deletions;
             added.push_back(OpenTable(table));
             edit.AddFile(added.back()->info);
         }
@@ -3599,7 +3665,7 @@ void DB::VerifyChecksums() const {
             for (const FileRef& f : level) {
                 f->table()->VerifyChecksums();
                 if (f->info.file_checksum) {
-                    const auto path = sstable::TableFileName(dir_, f->info.number);
+                    const auto path = FindTableFile(f->info);
                     const auto sum = fileutil::FileChecksum(path);
                     if (sum.bytes != f->info.file_size || sum.crc32c != *f->info.file_checksum) {
                         throw sstable::CorruptionError(path.string() + ": file checksum mismatch (" +

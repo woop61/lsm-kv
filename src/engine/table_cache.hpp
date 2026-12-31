@@ -45,7 +45,8 @@ public:
 
     // The open table `number`, opening it if needed. Throws what
     // sstable::Table::Open throws (I/O error, corruption).
-    std::shared_ptr<const sstable::Table> Get(uint64_t number) {
+    // `path`: where the file is, if not dir/NNNNNN.sst.
+    std::shared_ptr<const sstable::Table> Get(uint64_t number, const std::filesystem::path& path = {}) {
         uint64_t cache_id = 0;
         {
             std::lock_guard lock(mutex_);
@@ -59,7 +60,7 @@ public:
 
         // Open without the lock: a slow disk must not block hits on other tables.
         std::shared_ptr<const sstable::Table> table =
-                sstable::Table::Open(sstable::TableFileName(dir_, number), options_, cache_id);
+                sstable::Table::Open(path.empty() ? sstable::TableFileName(dir_, number) : path, options_, cache_id);
 
         std::lock_guard lock(mutex_);
         ++opens_;
