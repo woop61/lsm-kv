@@ -910,10 +910,20 @@ void DB::Recover() {
             live_logs.push_back(number);
         }
     }
+    // Empty logs at the end hold nothing: a log opened by a switch or a
+    // recovery that then failed (or crashed) before anything reached it.
+    // The log before them is still the last one written to.
+    size_t last_written = live_logs.empty() ? 0 : live_logs.size() - 1;
+    while (last_written > 0) {
+        std::error_code ec;
+        const auto size = std::filesystem::file_size(LogFileName(dir_, live_logs[last_written]), ec);
+        if (ec || size != 0) break;
+        --last_written;
+    }
     for (size_t i = 0; i < live_logs.size(); ++i) {
         const uint64_t number = live_logs[i];
         const auto path = LogFileName(dir_, number);
-        const bool newest = (i + 1 == live_logs.size());
+        const bool newest = i >= last_written;
 
         // Newest log: a torn tail is what a crash mid-append looks like, so
         // it is trimmed. Older logs were complete when we moved past them, so
@@ -1301,6 +1311,12 @@ void DB::SwitchMemTablesLocked(const std::vector<ColumnFamilyData*>* which) {
             // longer be trusted to hold acknowledged writes. The memtable
             // still has them; stop writing so nothing depends on that WAL.
             MarkReadOnly("WAL sync failed: " + DescribeCurrentException());
+            // The new log stays empty; a torn tail the failed sync left in
+            // the old one must still read as the newest log's at recovery
+            // (which also skips empty logs, should this remove not happen).
+            writer.Close();
+            std::error_code ec;
+            std::filesystem::remove(LogFileName(dir_, new_number), ec);
             throw;
         }
     }

@@ -368,6 +368,31 @@ TEST_F(DBTest, TornTailInOlderLogFailsOpen) {
     EXPECT_EQ(fs::file_size(path), size - 2);  // older log is left for inspection
 }
 
+// A log opened by a switch or a recovery that failed before anything reached
+// it (found with injected faults: every later Open refused the torn log
+// before it). An empty log holds nothing, so the torn one is still the last
+// written.
+TEST_F(DBTest, TornTailBeforeOnlyEmptyLogsIsDropped) {
+    Open();
+    Put("a", "1");
+    Put("b", "2");
+    const auto log = db_->CurrentLogNumber();
+    db_.reset();
+
+    const auto path = DB::LogFileName(dir_, log);
+    fs::resize_file(path, fs::file_size(path) - 2);
+    std::ofstream(DB::LogFileName(dir_, log + 5), std::ios::binary).close();
+    std::ofstream(DB::LogFileName(dir_, log + 6), std::ios::binary).close();
+    Open();
+    EXPECT_EQ(Get("a"), "1");
+    EXPECT_EQ(Get("b"), std::nullopt);
+    Put("c", "3");
+    Reopen();
+    EXPECT_EQ(Get("a"), "1");
+    EXPECT_EQ(Get("c"), "3");
+    EXPECT_FALSE(fs::exists(DB::LogFileName(dir_, log + 5)));
+}
+
 TEST_F(DBTest, CorruptionInNewestLogFailsOpen) {
     Open();
     Put("a", "1");
