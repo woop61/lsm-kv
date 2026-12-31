@@ -292,6 +292,7 @@ public:
 
 private:
     static bool Probe(const FileMeta& f, LookupState& state, bool fill_cache, const RowCacheRef* row_cache) {
+        PerfCount(&PerfContext::tables_probed);
         const std::shared_ptr<const sstable::Table> table = f.table();
         if (const auto& tombstones = table->RangeTombstones()) {
             state.AddCoveringTombstone(tombstones->MaxCoveringSeq(state.key(), state.snapshot()));
@@ -305,6 +306,7 @@ private:
         }
         const std::string cache_key = RowCache::MakeKey(row_cache->db_id, f.info.number, state.key());
         std::shared_ptr<const std::string> versions = row_cache->cache->Lookup(cache_key);
+        PerfCount(versions != nullptr ? &PerfContext::row_cache_hits : &PerfContext::row_cache_misses);
         if (versions == nullptr) {
             // Every version, whatever the snapshot: the entry serves them all.
             std::string encoded;

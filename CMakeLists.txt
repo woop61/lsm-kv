@@ -140,6 +140,7 @@ if(KVSTORE_BUILD_TESTS)
             tests/test_change_feed.cpp
             tests/test_row_cache.cpp
             tests/test_block_hash_index.cpp
+            tests/test_perf_context.cpp
             tests/test_internal_key_format.cpp
             tests/test_block.cpp
             tests/test_sstable.cpp

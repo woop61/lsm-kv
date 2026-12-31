@@ -505,9 +505,16 @@ private:
         for (; iter_->Valid(); iter_->Next()) {
             const sstable::ParsedInternalKey e = sstable::ParseInternalKey(iter_->key());
             if (hi_ && e.user_key >= *hi_) break;
-            if (e.sequence > sequence_) continue;  // newer than our snapshot
-            if (skipping && e.user_key <= skip_key_) continue;  // older version of a handled key
+            if (e.sequence > sequence_) {  // newer than our snapshot
+                PerfCount(&PerfContext::internal_keys_skipped);
+                continue;
+            }
+            if (skipping && e.user_key <= skip_key_) {  // older version of a handled key
+                PerfCount(&PerfContext::internal_keys_skipped);
+                continue;
+            }
             if (IsPointDeletion(e.type) || RangeDeleted(e)) {
+                PerfCount(&PerfContext::tombstones_skipped);
                 // Hide this key's older versions too.
                 skip_key_.assign(e.user_key);
                 skipping = true;
@@ -564,6 +571,8 @@ private:
                     break;  // saved_key_ is live; e belongs to an earlier key
                 }
                 if (IsPointDeletion(e.type) || RangeDeleted(e)) {
+                    PerfCount(&PerfContext::tombstones_skipped);
+                    if (live) PerfCount(&PerfContext::internal_keys_skipped);  // what it hides
                     live = false;
                     has_base = false;
                     base_is_blob = false;
@@ -579,6 +588,7 @@ private:
                     saved_key_.assign(e.user_key);
                     operands_.emplace_back(iter_->value());
                 } else {
+                    if (live) PerfCount(&PerfContext::internal_keys_skipped);  // an older state it replaces
                     live = true;
                     has_base = true;
                     operands_.clear();
@@ -587,6 +597,8 @@ private:
                     base_is_blob = e.type == ValueType::kTypeBlobIndex;
                     base_is_entity = e.type == ValueType::kTypeWideColumnEntity;
                 }
+            } else {
+                PerfCount(&PerfContext::internal_keys_skipped);  // newer than our snapshot
             }
             iter_->Prev();
         }

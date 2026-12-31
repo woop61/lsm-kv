@@ -19,6 +19,7 @@
 #include "table/prefix_extractor.hpp"
 #include "table/range_del.hpp"
 #include "engine/crc32.hpp"
+#include "engine/perf_context.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -263,7 +264,11 @@ public:
     // RangeTombstones().
     template <typename Fn>
     bool ForEachVersion(std::string_view user_key, SequenceNumber snapshot, bool fill_cache, Fn&& fn) const {
-        if (!KeyMayMatch(user_key)) return false;
+        PerfCount(&PerfContext::filter_checks);
+        if (!KeyMayMatch(user_key)) {
+            PerfCount(&PerfContext::filter_useful);
+            return false;
+        }
         Iterator it(this, fill_cache);
         it.SeekForGet(EncodeInternalKey(user_key, std::min(snapshot, kMaxSequenceNumber), kValueTypeForSeek));
         for (; it.Valid(); it.Next()) {
@@ -572,6 +577,7 @@ private:
             const size_t need = total - have;
             const size_t want = readahead == nullptr ? need : readahead->ReadSize(need, data_end - from);
             if (limiter != nullptr) limiter->Request(want);
+            PerfCount(&PerfContext::block_read_bytes, want);
             if (want > need) {
                 std::string chunk = file_->Read(from, want);
                 data.append(chunk, 0, need);
@@ -583,6 +589,7 @@ private:
             }
         }
 
+        PerfCount(&PerfContext::block_reads);
         const char type = data[n];
         if (verify) {
             const uint32_t expected = coding::DecodeFixed32(data.data() + n + 1);
@@ -616,8 +623,10 @@ private:
         BlockCache* cache = options_.block_cache.get();
         if (cache != nullptr) {
             if (auto block = cache->Lookup(cache_id_, handle.offset)) {
+                PerfCount(&PerfContext::block_cache_hits);
                 return block;
             }
+            PerfCount(&PerfContext::block_cache_misses);
         }
         auto block = std::make_shared<const Block>(ReadBlock(handle, /*verify=*/true));
         if (cache != nullptr && fill_cache) {
@@ -645,8 +654,10 @@ private:
         if (cache != nullptr) {
             if (auto block = cache->Lookup(cache_id_, handle.offset)) {
                 if (readahead != nullptr) readahead->Note(handle.offset, handle.size + kBlockTrailerSize);
+                PerfCount(&PerfContext::block_cache_hits);
                 return block;
             }
+            PerfCount(&PerfContext::block_cache_misses);
         }
         auto block =
                 std::make_shared<const Block>(ReadBlock(handle, options_.verify_checksums, readahead, limiter));
