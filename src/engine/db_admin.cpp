@@ -48,6 +48,7 @@ void DB::Destroy(const std::filesystem::path& dir) {
         }
     }
     std::error_code ec;
+    std::filesystem::remove_all(dir / "archive", ec);  // Options::wal_ttl_seconds
     std::filesystem::remove(dir / kLockFileName, ec);
     std::filesystem::remove(dir, ec);  // only if nothing else is left
 }

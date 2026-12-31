@@ -1036,6 +1036,18 @@ void DB::LogAndApplyLocked(const VersionEdit& edit) {
 // recognizes by name are touched. Failures are ignored: a leftover file is
 // harmless and is retried on the next Open().
 void DB::DeleteObsoleteFiles() {
+    {
+        // WALs archived before this Open (Options::wal_ttl_seconds).
+        std::lock_guard lock(wal_archive_mutex_);
+        std::error_code ec;
+        if (std::filesystem::is_directory(WalArchiveDir(), ec)) {
+            const uint64_t now = NowSeconds();
+            for (const auto& [parsed, path] : ListDbFiles(WalArchiveDir())) {
+                if (parsed.type == FileType::kLog) wal_archive_.try_emplace(parsed.number, now);
+            }
+        }
+    }
+    PurgeWalArchive();
     std::set<uint64_t> live_blobs;
     for (const auto& [number, info] : version_.files) live_blobs.insert(info.blob_files.begin(), info.blob_files.end());
     for (const auto& [parsed, path] : ListDbFiles(dir_)) {
@@ -1046,6 +1058,10 @@ void DB::DeleteObsoleteFiles() {
                 break;
             case FileType::kLog:
                 keep = parsed.number >= version_.MinLogNumber();
+                if (!keep) {
+                    RetireWal(parsed.number);
+                    keep = true;  // done
+                }
                 break;
             case FileType::kTable:
                 keep = version_.files.contains(parsed.number);
@@ -1412,10 +1428,127 @@ void DB::DeleteObsoleteWals(uint64_t min_log) {
             it = old_wal_bytes_.erase(it);
         }
     }
-    for (uint64_t log : obsolete) {
-        std::error_code ec;
-        std::filesystem::remove(LogFileName(dir_, log), ec);
+    for (uint64_t log : obsolete) RetireWal(log);
+}
+
+void DB::RetireWal(uint64_t number) {
+    std::error_code ec;
+    if (options_.wal_ttl_seconds == 0) {
+        std::lock_guard lock(wal_archive_mutex_);
+        std::filesystem::remove(LogFileName(dir_, number), ec);
+        return;
     }
+    {
+        std::lock_guard lock(wal_archive_mutex_);
+        std::filesystem::create_directories(WalArchiveDir(), ec);
+        std::filesystem::rename(LogFileName(dir_, number), LogFileName(WalArchiveDir(), number), ec);
+        if (ec) {
+            std::filesystem::remove(LogFileName(dir_, number), ec);  // as without an archive
+        } else {
+            wal_archive_[number] = NowSeconds();
+        }
+    }
+    PurgeWalArchive();
+}
+
+void DB::PurgeWalArchive() {
+    const uint64_t now = NowSeconds();
+    std::lock_guard lock(wal_archive_mutex_);
+    for (auto it = wal_archive_.begin(); it != wal_archive_.end();) {
+        if (options_.wal_ttl_seconds == 0 || now >= it->second + options_.wal_ttl_seconds) {
+            std::error_code ec;
+            std::filesystem::remove(LogFileName(WalArchiveDir(), it->first), ec);
+            it = wal_archive_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+std::vector<WalUpdate> DB::GetUpdatesSince(SequenceNumber since, size_t max_updates) const {
+    since = std::max<SequenceNumber>(since, 1);
+    const SequenceNumber last = LastSequence();
+    std::vector<WalUpdate> out;
+    if (since > last || max_updates == 0) return out;
+
+    struct Source {
+        std::filesystem::path path;
+        std::unique_ptr<WalReader> reader;
+    };
+    auto next_update = [](Source& s, WalRecord& r) {
+        for (;;) {
+            const WalReadStatus status = s.reader->ReadRecord(r);
+            if (status == WalReadStatus::kOk) {
+                if (r.kind == WalRecordKind::kData) return true;
+                continue;  // two-phase commit markers
+            }
+            if (status == WalReadStatus::kCorruption) {
+                throw WalCorruptionError("WAL corruption in " + s.path.string() + " at offset " +
+                                                 std::to_string(s.reader->ValidBytes()) + ": " + s.reader->Error(),
+                                         s.reader->ValidBytes());
+            }
+            return false;  // the end, or a record still being written
+        }
+    };
+
+    // Open the WALs, archived and live, from the last one that begins at or
+    // before `since` on. An open file stays readable when it is renamed or
+    // deleted afterwards. The first sequence of each file is remembered:
+    // it never changes once the file has an update.
+    std::vector<Source> sources;
+    {
+        std::lock_guard lock(wal_archive_mutex_);
+        std::map<uint64_t, std::filesystem::path> files;
+        for (const std::filesystem::path& d : {WalArchiveDir(), dir_}) {
+            std::error_code ec;
+            if (!std::filesystem::is_directory(d, ec)) continue;
+            for (const auto& [parsed, path] : ListDbFiles(d)) {
+                if (parsed.type == FileType::kLog) files[parsed.number] = path;
+            }
+        }
+        std::erase_if(wal_first_seq_, [&](const auto& e) { return !files.contains(e.first); });
+        std::vector<std::pair<uint64_t, SequenceNumber>> firsts;  // files with an update, oldest first
+        for (const auto& [number, path] : files) {
+            auto known = wal_first_seq_.find(number);
+            if (known == wal_first_seq_.end()) {
+                Source probe{path, nullptr};
+                try {
+                    probe.reader = std::make_unique<WalReader>(path);
+                } catch (const std::system_error&) {
+                    continue;  // deleted since it was listed (a secondary's primary): obsolete
+                }
+                WalRecord r;
+                if (!next_update(probe, r)) continue;  // no update yet
+                known = wal_first_seq_.emplace(number, r.sequence).first;
+            }
+            firsts.emplace_back(number, known->second);
+        }
+        if (firsts.empty() || since < firsts.front().second) {
+            throw WalUpdatesUnavailable(
+                    "updates since sequence " + std::to_string(since) + " are no longer in the WAL" +
+                    (firsts.empty() ? std::string()
+                                    : " (the oldest left is " + std::to_string(firsts.front().second) + ")"));
+        }
+        size_t start = 0;
+        while (start + 1 < firsts.size() && firsts[start + 1].second <= since) ++start;
+        for (auto it = files.find(firsts[start].first); it != files.end(); ++it) {
+            try {
+                sources.push_back(Source{it->second, std::make_unique<WalReader>(it->second)});
+            } catch (const std::system_error&) {
+            }
+        }
+    }
+    for (Source& s : sources) {
+        WalRecord r;
+        while (next_update(s, r)) {
+            if (r.sequence > last) return out;  // written after the call began
+            if (r.sequence >= since) {
+                out.push_back(WalUpdate{r.sequence, r.column_family, r.type, std::move(r.key), std::move(r.value)});
+                if (out.size() >= max_updates) return out;
+            }
+        }
+    }
+    return out;
 }
 
 void DB::SwitchMemTable() {
@@ -2055,6 +2188,7 @@ bool DB::BackgroundWorkUnit() {
     if (write_failed_.load() || simulated_crash_ || ShuttingDown()) {
         return false;
     }
+    if (options_.wal_ttl_seconds > 0) PurgeWalArchive();
     {
         std::unique_lock flush(flush_mutex_, std::try_to_lock);
         if (flush.owns_lock()) {
@@ -2262,7 +2396,7 @@ void DB::RunLookup(const ReadView& view, LookupState& state, bool fill_cache) co
         });
         if (state.EndSource()) return;
     }
-    view.version->Lookup(state, fill_cache);
+    view.version->Lookup(state, fill_cache, row_cache_ref_.cache != nullptr ? &row_cache_ref_ : nullptr);
     state.Finalize();
 }
 

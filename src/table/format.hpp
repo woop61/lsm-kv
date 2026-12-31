@@ -85,6 +85,14 @@ struct Options {
     size_t block_size = 4 * 1024;
     // Number of keys between restart points for delta encoding of keys.
     int block_restart_interval = 16;
+    // Give each data block a hash index from user key to restart run, so a
+    // point lookup goes to its key's run instead of binary-searching the
+    // block, and learns that a block lacks the key without searching it.
+    // Costs about one byte per distinct key / data_block_hash_util_ratio.
+    // Blocks with more than 253 restart runs go without. Builds that predate
+    // it can't read such tables (they report a bad restart count).
+    bool data_block_hash_index = false;
+    double data_block_hash_util_ratio = 0.75;
     // Bloom filter bits per key; 0 disables the filter.
     int bloom_bits_per_key = 10;
     // Filter written into new tables. kRibbon reaches the false positive

@@ -46,7 +46,10 @@ An embedded key-value store for C++20, built as a log-structured merge tree
 - **Bulk loading.** `SstFileWriter` builds sorted tables outside the
   database; `IngestExternalFiles` adds them in one atomic step, straight
   into the deepest level they fit in.
-- **Bloom or ribbon filters, a block cache, and a cap on open files.**
+- **Change feed.** `GetUpdatesSince(sequence)` reads every committed update
+  from that point on back out of the WAL, for replication and change
+  capture; `wal_ttl_seconds` keeps flushed WALs around long enough to read.
+- **Bloom or ribbon filters, a block cache, a row cache, and a cap on open files.**
   Ribbon filters reach the same false positive rate as Bloom filters in
   about 25% less space. Optional Snappy or zstd block compression, chosen
   per level (fast codecs up top, zstd in the last level where most data
@@ -187,6 +190,7 @@ every option and method.
 | `PutEntity(key, columns)` / `GetEntity(key)` | Wide-column entities: several named columns under one key, written and read as one entry. `Get` and iterators' `value()` return the default column (`""`), iterators' `columns()` all of them. See [`wide_columns.hpp`](src/engine/wide_columns.hpp). |
 | `Get(read_options, key)` | Point lookup. Returns `std::nullopt` if the key is missing or deleted. |
 | `MultiGet(read_options, keys)` | Many lookups from one consistent view, in one call. |
+| `GetUpdatesSince(sequence, max)` | Change feed: committed updates (any column family, with type, key and value) from `sequence` on, oldest first, read from the WAL files. Call again from the last sequence + 1. Throws `WalUpdatesUnavailable` once the WALs holding them are gone (see `wal_ttl_seconds`). |
 | `NewIterator(read_options)` | Ordered iterator: `Seek`, `SeekForPrev`, `Next`, `Prev`, optional `[lower_bound, upper_bound)`. `Refresh()` moves it to the newest data in place (not for snapshot iterators). |
 | `GetSnapshot()` | Pins a consistent view. Read it with `ReadOptions::snapshot = s->sequence()`. |
 | `BeginTransaction()` | Optimistic transaction: `Get`, `GetForUpdate`, `Put`, `Delete`, `Merge`, `NewIterator`, `Commit`, `Rollback`. See [`transaction.hpp`](src/engine/transaction.hpp). |
@@ -218,6 +222,9 @@ every option and method.
 | `table_options.compression` | Snappy if built in | `kNone`, `kSnappy` or `kZstd`, per block. |
 | `compaction.compression_per_level` / `compaction.bottommost_compression` | empty / unset | Codec by level: entry *i* for level *i* (the last entry for deeper levels), and a separate codec for the deepest level with data. With dynamic level sizing, Snappy above and zstd at the bottom wrote 14% faster than zstd everywhere for 2% more space, and took 29% less space than Snappy everywhere. Tables moved down without a rewrite are rewritten when the codec differs. |
 | `table_options.zstd_dict_bytes` | 0 (off) | zstd only: train a dictionary of this size (16 KiB is a good start) from each table's first `zstd_max_train_bytes` of blocks (default 10x the dictionary) and compress every block with it. Cut the tables by 19% for 150-byte JSON values, and by 4% for random ones. Older builds can't read such tables. |
+| `row_cache` | none | `std::make_shared<RowCache>(bytes)`: caches each table's versions of keys that point lookups read, so repeated reads skip the filter, index and data block. A hot set read 2.3x faster than from a block cache that held every block. May be shared between databases. |
+| `wal_ttl_seconds` | 0 | Keep WALs this long after their data is flushed, in `archive/`, for `GetUpdatesSince`. |
+| `table_options.data_block_hash_index` | false | Data blocks get a hash index from user key to restart run (about 1.3 bytes per key), so point lookups skip the binary search: 4-5% faster cached random reads at 4 KiB blocks, less with larger blocks. Older builds can't read such tables. |
 | `table_options.bloom_bits_per_key` | 10 | About 1% false positives. 0 turns filters off. |
 | `table_options.index_partition_size` | 0 (off) | Split each table's index into partitions of about this many bytes (4096 is a good start), and with `partition_filters` (default on) its filter too. Open tables then keep only a top-level index in memory; partitions go through the block cache. Older builds can't read such tables. |
 | `table_options.filter_type` | `kBloom` | `kRibbon`: the false positive rate of a Bloom filter with `bloom_bits_per_key` in about 25% less space, for more CPU while building tables. Both kinds are read whatever this says. |
@@ -286,6 +293,7 @@ work is retried. If flushes keep failing, writers stall and then throw
 | `NNNNNN.sst` | Sorted table: data blocks, index, then meta blocks found through a metaindex (bloom filter, range tombstones, zstd dictionary, properties such as the codec and the prefix extractor's name), and a footer. Each block is checksummed; data blocks may be compressed (with the table's dictionary, if it has one). Format v3 tables have a partitioned index (and filter) under a top-level index; v1 tables (no metaindex) are still read. |
 | `NNNNNN.blob` | Blob file: large values, each record checksummed and optionally compressed, with its key. Tables point into it; it is deleted once no table does. |
 | `MANIFEST-NNNNNN` | Log of version edits: column families, live tables per family and level (with creation time, blob references and, while periodic compaction and file checksums are on, write time and whole-file checksum), the oldest WAL each family still needs, sequence. |
+| `archive/NNNNNN.log` | With `wal_ttl_seconds`: WALs whose data is flushed, kept for `GetUpdatesSince` until the TTL passes. |
 | `CURRENT` | Name of the live manifest, replaced atomically. |
 | `LOCK`, `LOG`, `LOG.old` | Process lock, info log. |
 
@@ -400,7 +408,9 @@ the filters answer). `--compaction_style=fifo` (with
 `--zstd_dict_bytes`, `--file_checksums` and `--value_kind=json` (compressible
 records) the compression and checksum options; `--compaction_pri` and
 `--rate_limiter_auto_tuned` and `--deletion_trigger_ratio` the compaction settings,
-`--memtable_bloom_size_ratio` the memtable filter. `queue` pushes and pops
+`--memtable_bloom_size_ratio` the memtable filter, `--row_cache_size`,
+`--data_block_hash_index` and `--block_size` the read path (`readhot` reads
+a fixed random 1% of the keys). `queue` pushes and pops
 a FIFO queue (`--queue_window`, `--single_delete`, `--queue_background` for
 other data below it) and reports how long finding its head takes.
 
@@ -412,7 +422,8 @@ subcompactions do to a full compaction, blob files for 4 KiB values and
 their garbage collection settings, ribbon against Bloom filters, FIFO
 with and without merging, compression per level and with dictionaries,
 compaction priority, SingleDelete and deletion-triggered compaction on a
-queue, the auto-tuned rate limiter, and memtable Bloom filters.
+queue, the auto-tuned rate limiter, memtable Bloom filters, the row cache
+and the data block hash index.
 
 ## License
 

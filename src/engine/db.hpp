@@ -163,6 +163,17 @@ struct Options {
     // mixing both kinds reads fine. Builds that predate it, or lack the
     // codec, can't read such a WAL (Open fails rather than skip records).
     sstable::CompressionType wal_compression = sstable::CompressionType::kNone;
+    // Keep WAL files this many seconds after the data in them is flushed,
+    // in dir/archive/, so that GetUpdatesSince() can still read them. 0
+    // deletes them at once. The clock is Options::now_seconds; files found
+    // in the archive at Open start their time again.
+    uint64_t wal_ttl_seconds = 0;
+    // Cache of point lookup results per table (engine/row_cache.hpp): Get,
+    // MultiGet, GetEntity and GetMergeOperands of keys looked up before skip
+    // the table's filter, index and data block. Null: none. May be shared
+    // between databases. ReadOptions::fill_cache = false reads it but
+    // doesn't add to it.
+    std::shared_ptr<RowCache> row_cache;
 
     // Level sizes, L0 trigger and output file size for compaction.
     CompactionOptions compaction{};
@@ -475,6 +486,25 @@ public:
 // that the manifest still needs, flush them to tables, write a fresh
 // manifest, switch CURRENT, delete files nobody references.
 //
+// One update read back from the WAL (DB::GetUpdatesSince). `type` is what
+// was written: kTypeValue, kTypeDeletion, kTypeSingleDeletion, kTypeMerge,
+// kTypeWideColumnEntity (value = encoded columns, see DecodeWideColumns) or
+// kTypeRangeDeletion (key = begin, value = end).
+struct WalUpdate {
+    SequenceNumber sequence = 0;
+    uint32_t column_family = 0;  // ColumnFamilyHandle::id()
+    ValueType type = ValueType::kTypeValue;
+    std::string key;
+    std::string value;
+    bool operator==(const WalUpdate&) const = default;
+};
+
+// GetUpdatesSince(): the updates asked for are no longer in any WAL.
+class WalUpdatesUnavailable : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
 // Range scans: NewIterator() merges memtables and tables into one sorted
 // view, see db_iterator.hpp.
 //
@@ -912,6 +942,21 @@ public:
     // Sequence number of the most recent write (0 for an empty database).
     [[nodiscard]] SequenceNumber LastSequence() const;
 
+    // Change feed: the committed updates with sequence numbers >= `since`
+    // (0 counts as 1), oldest first, up to `max_updates` of them, read from
+    // the WAL files (live and archived, see Options::wal_ttl_seconds). An
+    // empty result means none newer than LastSequence() at the call. Read on
+    // with since = last returned sequence + 1. Updates of every column
+    // family come in one stream; a write batch's updates have consecutive
+    // sequence numbers. Prepared transactions show up when they commit.
+    // Writes with WriteOptions::disable_wal and ingested files never show
+    // up: their sequence numbers are skipped. Throws WalUpdatesUnavailable
+    // if `since` is older than every update still in a WAL (start again from
+    // a checkpoint or a full scan), and WalCorruptionError for a damaged
+    // WAL. Safe while other threads write. Each call reads the WAL file it
+    // starts in from its beginning, so read in pages of thousands.
+    [[nodiscard]] std::vector<WalUpdate> GetUpdatesSince(SequenceNumber since, size_t max_updates = 4096) const;
+
     // Freeze the active memtable (no-op if it is empty) without flushing it.
     // It stays readable and its WAL is kept until the next flush (which, with
     // a background thread, may come at any time).
@@ -1108,6 +1153,12 @@ private:
     bool FlushOldestMemTableLocked(ColumnFamilyData& cfd);
     // Deletes the WALs older than `min_log` (closed ones, see old_wal_bytes_).
     void DeleteObsoleteWals(uint64_t min_log);
+    // Deletes a WAL that recovery no longer needs, or with wal_ttl_seconds
+    // moves it into the archive. PurgeWalArchive() deletes archived WALs
+    // older than the TTL.
+    void RetireWal(uint64_t number);
+    void PurgeWalArchive();
+    [[nodiscard]] std::filesystem::path WalArchiveDir() const { return dir_ / "archive"; }
     // Log numbers of every live column family (the oldest WAL it may still
     // need), as of now; `flushed` gets `flushed_log` instead.
     void AddLogNumbersLocked(VersionEdit& edit, const ColumnFamilyData* flushed, uint64_t flushed_log) const;
@@ -1231,6 +1282,14 @@ private:
     // Options changeable at runtime. mutable_mutex_ is a leaf lock (also
     // serializes SetOptions).
     mutable std::mutex mutable_mutex_;
+
+    // Leaf lock: held while WAL files are retired, purged, or listed and
+    // opened by GetUpdatesSince, so a reader never misses a file moving.
+    // Options::row_cache with this database's id in it (cache null: none).
+    const RowCacheRef row_cache_ref_{options_.row_cache.get(), options_.row_cache ? options_.row_cache->NewId() : 0};
+    mutable std::mutex wal_archive_mutex_;
+    std::map<uint64_t, uint64_t> wal_archive_;  // archived WAL -> NowSeconds() when archived
+    mutable std::map<uint64_t, SequenceNumber> wal_first_seq_;  // WAL -> its first update's sequence
     MutableOptions mutable_;
     [[nodiscard]] MutableOptions Mutable() const {
         std::lock_guard lock(mutable_mutex_);

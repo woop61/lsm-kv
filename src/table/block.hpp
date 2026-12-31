@@ -8,8 +8,16 @@
 //
 // Every `restart_interval` entries the full key is stored (shared == 0) and
 // its offset recorded as a restart point, which allows binary search.
+//
+// Data blocks may carry a hash index (Options::data_block_hash_index):
+// Trailer: fixed32 restart_offset[num_restarts] | uint8 bucket[num_buckets] |
+//          fixed16 num_buckets | fixed32 (num_restarts | kHashIndexFlag)
+// A bucket holds the restart run of the first entry of each user key that
+// hashes to it (bloom::Hash of the user key, mod num_buckets), kNoEntry if
+// no user key does, kCollision if keys of different runs do.
 
 #include "engine/coding.hpp"
+#include "table/bloom_filter.hpp"
 #include "table/format.hpp"
 
 #include <algorithm>
@@ -21,10 +29,17 @@
 
 namespace sstable {
 
+inline constexpr uint32_t kHashIndexFlag = 0x80000000u;
+inline constexpr uint8_t kHashNoEntry = 255;
+inline constexpr uint8_t kHashCollision = 254;
+inline constexpr uint32_t kHashMaxRestarts = 253;
+
 class BlockBuilder {
 public:
-    explicit BlockBuilder(int restart_interval = 16)
-        : restart_interval_(std::max(1, restart_interval)) {
+    // `hash_util_ratio` > 0: keys are internal keys, and the block gets a
+    // hash index over their user keys with that many keys per bucket.
+    explicit BlockBuilder(int restart_interval = 16, double hash_util_ratio = 0)
+        : restart_interval_(std::max(1, restart_interval)), hash_util_ratio_(hash_util_ratio) {
         restarts_.push_back(0);
     }
 
@@ -32,6 +47,7 @@ public:
         buffer_.clear();
         restarts_.clear();
         restarts_.push_back(0);
+        hashes_.clear();
         counter_ = 0;
         finished_ = false;
         last_key_.clear();
@@ -53,6 +69,12 @@ public:
             counter_ = 0;
         }
         const size_t non_shared = key.size() - shared;
+        if (hash_util_ratio_ > 0 && restarts_.size() <= kHashMaxRestarts) {
+            const std::string_view user_key = ExtractUserKey(key);
+            if (buffer_.empty() || user_key != ExtractUserKey(last_key_)) {
+                hashes_.emplace_back(bloom::Hash(user_key), static_cast<uint8_t>(restarts_.size() - 1));
+            }
+        }
 
         coding::PutVarint32(buffer_, static_cast<uint32_t>(shared));
         coding::PutVarint32(buffer_, static_cast<uint32_t>(non_shared));
@@ -71,20 +93,45 @@ public:
         for (uint32_t r : restarts_) {
             coding::PutFixed32(buffer_, r);
         }
-        coding::PutFixed32(buffer_, static_cast<uint32_t>(restarts_.size()));
+        uint32_t trailer = static_cast<uint32_t>(restarts_.size());
+        if (hash_util_ratio_ > 0 && !hashes_.empty() && restarts_.size() <= kHashMaxRestarts) {
+            const size_t buckets = NumBuckets();
+            std::vector<uint8_t> table(buckets, kHashNoEntry);
+            for (const auto& [h, run] : hashes_) {
+                uint8_t& b = table[h % buckets];
+                if (b == kHashNoEntry) {
+                    b = run;
+                } else if (b != run) {
+                    b = kHashCollision;
+                }
+            }
+            buffer_.append(reinterpret_cast<const char*>(table.data()), table.size());
+            buffer_.push_back(static_cast<char>(buckets & 0xff));
+            buffer_.push_back(static_cast<char>(buckets >> 8));
+            trailer |= kHashIndexFlag;
+        }
+        coding::PutFixed32(buffer_, trailer);
         finished_ = true;
         return buffer_;
     }
 
     [[nodiscard]] size_t CurrentSizeEstimate() const noexcept {
-        return buffer_.size() + restarts_.size() * sizeof(uint32_t) + sizeof(uint32_t);
+        const size_t hash = hash_util_ratio_ > 0 && !hashes_.empty() ? NumBuckets() + 2 : 0;
+        return buffer_.size() + restarts_.size() * sizeof(uint32_t) + sizeof(uint32_t) + hash;
     }
 
     [[nodiscard]] bool empty() const noexcept { return buffer_.empty(); }
     [[nodiscard]] std::string_view last_key() const noexcept { return last_key_; }
 
 private:
+    [[nodiscard]] size_t NumBuckets() const noexcept {
+        const double n = static_cast<double>(hashes_.size()) / hash_util_ratio_;
+        return std::clamp<size_t>(static_cast<size_t>(n) + 1, 1, 65535);
+    }
+
     const int restart_interval_;
+    const double hash_util_ratio_;
+    std::vector<std::pair<uint32_t, uint8_t>> hashes_;  // per distinct user key: hash, restart run
     std::string buffer_;
     std::vector<uint32_t> restarts_;
     int counter_ = 0;
@@ -100,12 +147,25 @@ public:
             throw CorruptionError("block too small");
         }
         num_restarts_ = coding::DecodeFixed32(data_.data() + data_.size() - sizeof(uint32_t));
-        const size_t max_restarts = (data_.size() - sizeof(uint32_t)) / sizeof(uint32_t);
+        size_t end = data_.size() - sizeof(uint32_t);  // of the restart array
+        if ((num_restarts_ & kHashIndexFlag) != 0) {
+            num_restarts_ &= ~kHashIndexFlag;
+            if (end < 2) throw CorruptionError("bad hash index in block");
+            num_buckets_ = static_cast<uint8_t>(data_[end - 2]) | (static_cast<size_t>(static_cast<uint8_t>(data_[end - 1])) << 8);
+            if (num_buckets_ == 0 || end - 2 < num_buckets_ || num_restarts_ > kHashMaxRestarts) {
+                throw CorruptionError("bad hash index in block");
+            }
+            end -= 2 + num_buckets_;
+            buckets_ = data_.data() + end;
+        }
+        const size_t max_restarts = end / sizeof(uint32_t);
         if (num_restarts_ == 0 || num_restarts_ > max_restarts) {
             throw CorruptionError("bad restart count in block");
         }
-        restart_offset_ = data_.size() - (1 + static_cast<size_t>(num_restarts_)) * sizeof(uint32_t);
+        restart_offset_ = end - static_cast<size_t>(num_restarts_) * sizeof(uint32_t);
     }
+
+    [[nodiscard]] bool HasHashIndex() const noexcept { return buckets_ != nullptr; }
 
     Block(const Block&) = delete;
     Block& operator=(const Block&) = delete;
@@ -155,6 +215,33 @@ public:
             SeekToRestartPoint(restart_index_);
             while (ParseNextEntry() && next_ < original) {
             }
+        }
+
+        // Seek() for a point lookup of target's user key. False (iterator
+        // invalid) when the hash index says the block has no entry of that
+        // user key, so no entry >= target with it either. Without a hash
+        // index, or on a collision, it is Seek().
+        bool SeekForGet(std::string_view target) {
+            if (block_->buckets_ == nullptr) {
+                Seek(target);
+                return true;
+            }
+            const uint8_t run = static_cast<uint8_t>(
+                    block_->buckets_[bloom::Hash(ExtractUserKey(target)) % block_->num_buckets_]);
+            if (run == kHashNoEntry) {
+                current_ = next_ = block_->restart_offset_;
+                return false;
+            }
+            if (run == kHashCollision || run >= block_->num_restarts_) {
+                Seek(target);
+                return true;
+            }
+            // The key's first entry is in that run: scan forward from it.
+            SeekToRestartPoint(run);
+            while (ParseNextEntry()) {
+                if (CompareInternalKeys(key_, target) >= 0) return true;
+            }
+            return true;
         }
 
         // Positions at the first entry with key >= target.
@@ -257,6 +344,8 @@ private:
     std::string data_;
     uint32_t num_restarts_ = 0;
     size_t restart_offset_ = 0;
+    const char* buckets_ = nullptr;  // hash index, if any
+    size_t num_buckets_ = 0;
 };
 
 } // namespace sstable

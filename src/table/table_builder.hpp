@@ -32,7 +32,8 @@ public:
     TableBuilder(const std::filesystem::path& path, Options options = {})
         : options_(options),
           file_(path, options.rate_limiter.get()),
-          data_block_(options.block_restart_interval),
+          data_block_(options.block_restart_interval,
+                      options.data_block_hash_index ? std::max(options.data_block_hash_util_ratio, 0.01) : 0),
           index_block_(1),
           partitioned_(options.index_partition_size > 0),
           partition_filters_(partitioned_ && options.partition_filters && options.bloom_bits_per_key > 0),

@@ -44,6 +44,7 @@
 #include <mutex>
 #include <optional>
 #include <random>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -98,7 +99,7 @@ std::string Show(const std::optional<std::string>& v) {
 }
 
 struct Counters {
-    std::atomic<uint64_t> puts{0}, merges{0}, deletes{0}, single_deletes{0}, range_deletes{0}, gets{0}, multi_gets{0}, scans{0}, refreshes{0},
+    std::atomic<uint64_t> puts{0}, merges{0}, deletes{0}, single_deletes{0}, range_deletes{0}, gets{0}, multi_gets{0}, scans{0}, refreshes{0}, feed_checks{0},
             snapshot_reads{0}, compactions{0}, transactions{0}, increments{0}, conflicts{0}, cross_cf_batches{0},
             cf_churn{0};
 };
@@ -166,6 +167,12 @@ Options MakeOptions(const Config& c, sstable::CompressionType codec) {
         o.compaction.deletion_trigger_min_entries = 64;
     }
     if (c.seed % 2 == 1) o.memtable_bloom_size_ratio = 0.05;
+    // Every third seed reads through a small row cache (evicting all the
+    // time), the next third writes data blocks with hash indexes, and every
+    // fourth seed archives WALs and checks the change feed.
+    if (c.seed % 3 == 0) o.row_cache = std::make_shared<RowCache>(256 << 10);
+    if (c.seed % 3 == 1) o.table_options.data_block_hash_index = true;
+    if (c.seed % 4 == 3) o.wal_ttl_seconds = 60;
     if (c.seed % 5 == 0) {
         o.compaction.periodic_compaction_seconds = 3;
         o.periodic_work_interval = std::chrono::milliseconds(500);
@@ -522,11 +529,29 @@ void Worker(DB& db, const Config& c, int t, const std::vector<ColumnFamilyHandle
                     const int k = own_key();
                     before.emplace_back(k, model[static_cast<size_t>(k)]);
                 }
+                std::set<std::pair<std::string, std::string>> written;  // for the change feed
                 for (const auto& [k, old] : before) {
                     std::string v = new_value(k);
                     db.Put(wo, cf, Key(k), v);
+                    written.emplace(Key(k), v);
                     model[static_cast<size_t>(k)] = std::move(v);
                     ++counters.puts;
+                }
+                if (c.seed % 4 == 3) {
+                    // Change feed: in order, and with every one of those puts.
+                    SequenceNumber since = snap->sequence() + 1;
+                    const SequenceNumber end = db.LastSequence();
+                    while (!written.empty() && since <= end) {
+                        const auto updates = db.GetUpdatesSince(since, 2000);
+                        if (updates.empty()) break;
+                        for (const auto& u : updates) {
+                            if (u.sequence < since) failures.Add("change feed out of order at " + std::to_string(u.sequence));
+                            since = u.sequence + 1;
+                            if (u.column_family == cf->id() && u.type == ValueType::kTypeValue) written.erase({u.key, u.value});
+                        }
+                    }
+                    if (!written.empty()) failures.Add("change feed lacks a put of " + written.begin()->first);
+                    ++counters.feed_checks;
                 }
                 ReadOptions ro;
                 ro.snapshot = snap->sequence();
@@ -691,7 +716,7 @@ int RunStress(const Config& c) {
                            counters.multi_gets + counters.scans + counters.snapshot_reads + counters.transactions +
                            counters.increments + counters.cross_cf_batches + counters.cf_churn;
     std::printf("%s: %llu ops in %.1fs (%.0f ops/s): %llu puts, %llu merges, %llu deletes (%llu single), %llu range deletes, %llu gets, "
-                "%llu multigets, %llu scans (%llu refreshed), %llu snapshot checks, %llu transactions, %llu counter increments "
+                "%llu multigets, %llu scans (%llu refreshed), %llu snapshot checks (%llu with the change feed), %llu transactions, %llu counter increments "
                 "(%llu conflicts retried), %llu compact ranges, %llu cross-column-family batches, %llu column families "
                 "created and dropped\n",
                 failures.failed() ? "FAILED" : "OK", static_cast<unsigned long long>(total), secs,
@@ -705,6 +730,7 @@ int RunStress(const Config& c) {
                 static_cast<unsigned long long>(counters.scans.load()),
                 static_cast<unsigned long long>(counters.refreshes.load()),
                 static_cast<unsigned long long>(counters.snapshot_reads.load()),
+                static_cast<unsigned long long>(counters.feed_checks.load()),
                 static_cast<unsigned long long>(counters.transactions.load()),
                 static_cast<unsigned long long>(counters.increments.load()),
                 static_cast<unsigned long long>(counters.conflicts.load()),
