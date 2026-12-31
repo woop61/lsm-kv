@@ -2202,6 +2202,26 @@ void DB::MarkRecompress(const ColumnFamilyData& cfd, const Version& version, Com
         c.recompress = true;  // its level lives in another path (Options::db_paths): rewrite it there
         return;
     }
+    if (c.output_level > 0 && c.output_level + 1 < kNumLevels) {
+        // Moved as is, a table that overlaps too much of the level below
+        // would drag all of it into its next compaction: rewrite it, cut
+        // into pieces (max_grandparent_overlap_bytes).
+        uint64_t limit = 0;
+        {
+            std::lock_guard lock(mutable_mutex_);
+            const CompactionOptions& co = cfd.mutable_options.compaction;
+            limit = co.max_grandparent_overlap_bytes != 0 ? co.max_grandparent_overlap_bytes : 10 * co.target_file_size;
+        }
+        const FileMeta& f = *c.inputs[0][0];
+        uint64_t overlap = 0;
+        for (const FileRef& g : version.Overlapping(c.output_level + 1, f.smallest_user_key(), f.largest_user_key())) {
+            overlap += g->info.file_size;
+        }
+        if (limit != UINT64_MAX && overlap > limit) {
+            c.recompress = true;
+            return;
+        }
+    }
     {
         // Only when levels use different codecs: a plain change of
         // table_options.compression doesn't rewrite old tables.
@@ -2876,11 +2896,14 @@ void DB::RunCompactionLocked(std::unique_lock<std::mutex>& work, ColumnFamilyDat
         const std::shared_ptr<const Version> base = cfd.current;
         std::vector<SequenceNumber> snapshots = LiveSnapshotSequences();
         uint64_t target_file_size = 0;
+        uint64_t max_grandparent_overlap = 0;
         int max_subcompactions = 1;
         bool record_write_time = false;
         {
             std::lock_guard lock(mutable_mutex_);
             target_file_size = cfd.mutable_options.compaction.target_file_size;
+            const uint64_t limit = cfd.mutable_options.compaction.max_grandparent_overlap_bytes;
+            max_grandparent_overlap = limit == UINT64_MAX ? 0 : limit != 0 ? limit : 10 * target_file_size;
             record_write_time = cfd.mutable_options.compaction.periodic_compaction_seconds > 0;
             max_subcompactions = mutable_.max_subcompactions;
         }
@@ -2896,7 +2919,8 @@ void DB::RunCompactionLocked(std::unique_lock<std::mutex>& work, ColumnFamilyDat
                                    [this] { return next_file_number_++; }, [this] { return ShuttingDown(); },
                                    CompactionHooks{cfd.options.merge_operator.get(),
                                                    cfd.options.compaction_filter.get(), options_.rate_limiter,
-                                                   &blob_settings, options_.compaction_readahead_size},
+                                                   &blob_settings, options_.compaction_readahead_size,
+                                                   max_grandparent_overlap},
                                    subcompactions);
         FaultPoint("compaction:after_tables_written");
         try {
@@ -2968,6 +2992,8 @@ void DB::RunCompactionLocked(std::unique_lock<std::mutex>& work, ColumnFamilyDat
             if (!c.blob_gc_files.empty()) ++stats_.blob_gc_compactions;
             stats_.blobs_relocated += result.blobs_relocated;
             stats_.entries_dropped += result.entries_dropped;
+            stats_.grandparent_cuts += result.grandparent_cuts;
+            if (c.capped) ++stats_.compactions_capped;
             stats_.entries_filtered += result.entries_filtered;
         }
     }
@@ -3809,12 +3835,14 @@ std::optional<std::string> DB::GetProperty(ColumnFamilyHandle* column_family, st
                       static_cast<double>(stalls.stall_micros) / 1e6,
                       static_cast<unsigned long long>(stalls.background_errors));
         out += Printf("Compactions: %llu merges, %llu trivial moves, %llu failed; read %s, wrote %s, "
-                      "dropped %llu entries\n",
+                      "dropped %llu entries, %llu outputs cut at the level below, %llu picks capped\n",
                       static_cast<unsigned long long>(compaction.compactions),
                       static_cast<unsigned long long>(compaction.trivial_moves),
                       static_cast<unsigned long long>(compaction.failed), FormatBytes(compaction.bytes_read).c_str(),
                       FormatBytes(compaction.bytes_written).c_str(),
-                      static_cast<unsigned long long>(compaction.entries_dropped));
+                      static_cast<unsigned long long>(compaction.entries_dropped),
+                      static_cast<unsigned long long>(compaction.grandparent_cuts),
+                      static_cast<unsigned long long>(compaction.compactions_capped));
         if (compaction.blob_bytes_written > 0 || compaction.blobs_relocated > 0) {
             out += Printf("Blob files: compactions wrote %s to blob files, relocated %llu values, %llu forced GC "
                           "compactions\n",
