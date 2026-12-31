@@ -246,6 +246,8 @@ every option and method.
 | `compaction.periodic_compaction_seconds` | 0 (off) | Leveled style: rewrite tables written longer ago than this, so tombstones, compaction filters (TTL) and blob GC reach data in levels nobody compacts. While on, compaction outputs record their write time in the manifest (older builds can't read such a manifest). |
 | `ReadOptions::readahead_size` / `compaction_readahead_size` | 0 (automatic) | Bytes read at a time while scanning a table. Automatic readahead starts after two back-to-back block reads, at 8 KiB doubling up to `table_options.max_auto_readahead_size` (256 KiB, 0 = off). On local disks the OS already reads ahead; set 1-2 MiB on network block storage. |
 | `max_subcompactions` | 1 | Split one large compaction into up to this many key ranges compacted in parallel. |
+| `compaction.max_grandparent_overlap_bytes` | 10 × `target_file_size` | Leveled style: a compaction output is cut once it overlaps this many bytes of the level below its own, and a table that would overlap more is rewritten (cut) instead of moved down as is, so no table later drags a huge slice of the next level into its compaction. Random inserts wrote 13% fewer compaction bytes and ran 8% faster. `UINT64_MAX` turns it off. |
+| `compaction.max_compaction_bytes` | 25 × `target_file_size` | Leveled style: a level 0 compaction whose tables plus overlaps exceed this takes only the oldest level 0 tables that fit (at least one). Bounds how long one compaction holds its inputs and disk space; set it too low and level 0 is compacted in many small pieces that rewrite level 1 each time (see BENCHMARKS). |
 | `compaction.max_concurrent_compactions` | 0 (no limit) | Per column family: at most this many of its compactions run at once, leaving the other threads to other families. |
 | `blob.*` | off | Key-value separation, per column family: `enable`, `min_blob_size` (4 KiB), `blob_file_size` (256 MiB), `compression`, `gc_age_cutoff` (0.25: compactions relocate the values of the oldest quarter of blob files), `gc_force_threshold` (1 = off: a blob file whose garbage reaches this fraction has its tables compacted ahead of need). See [`blob.hpp`](src/engine/blob.hpp). |
 | `max_total_wal_size` | 4 × the write buffers | Once the WALs add up to more, the column families that keep the oldest one alive are flushed, so a rarely written family doesn't pin old WALs forever. |
@@ -331,6 +333,9 @@ take the lock, so the database must be closed:
 ./build/kv_tool prepared_transactions /var/lib/myapp/db         # 2PC transactions left prepared
 ./build/kv_tool commit_prepared /var/lib/myapp/db xid-42        # or rollback_prepared
 ./build/kv_tool delete_files_in_range /var/lib/myapp/db --from=log:2025 --to=log:2026
+./build/kv_tool live_tables /var/lib/myapp/db      # level, number, size, key range, path
+./build/kv_tool compact_files /var/lib/myapp/db 41 42 --level=3
+./build/kv_tool get /var/lib/myapp/db user:1 --perf # also prints what the lookup touched
 ```
 
 `kv_tool --help` lists the rest: `put`, `delete`, `verify`, `compact`,

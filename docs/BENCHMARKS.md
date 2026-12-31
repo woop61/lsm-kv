@@ -760,3 +760,34 @@ version erased blocks from the tier on a hit and compressed them again on
 the next eviction (32 + 32: 5.0 us); keeping the compressed copy made it
 4.5 us.
 
+## Compaction limits
+
+db_bench `fillrandom`, 3M keys, 4 MiB write buffer, 2 MiB target file
+size, defaults otherwise; each row one run.
+
+| outputs cut at the level below (`max_grandparent_overlap_bytes`) | write amp | us/insert |
+|---|---:|---:|
+| off (`UINT64_MAX`) | 4.24, 4.59, 4.58, 4.65 | 5.27-5.79 |
+| on (default, 20 MiB) | 3.89, 3.98, 3.97, 3.94 | 4.98-5.22 |
+
+Without the cut, a level 1 output can span most of level 2, and its next
+compaction rewrites all of it. Refusing a trivial move that would overlap
+more than the limit matters too: such a table is rewritten (and cut) once
+instead of moving down and dragging the whole range along later.
+
+`max_compaction_bytes` (level 0 picks; the oldest tables that fit):
+
+| cap | level 0 compactions | largest | write amp | us/insert |
+|---|---:|---:|---:|---:|
+| none | 25 | 19.6 MiB | 4.08 | 5.23 |
+| default (50 MiB) | 25 | 19.6 MiB | 3.97 | 5.12 |
+| 16 MiB | 33 | 15.9 MiB | 4.35 | 5.64 |
+| 8 MiB | 163 | 18.7 MiB | 9.63 | 14.65 |
+
+The default never triggers here: with the cuts above, level 0 compactions
+stay small. A cap below what level 0 tables plus their overlaps normally
+take bounds the largest compaction (16 MiB) at some write amplification;
+far below it, level 0 goes in pieces that each rewrite level 1 (8 MiB: 2.4x
+the write amplification), and a single oldest table with its overlaps can
+still exceed the cap.
+
