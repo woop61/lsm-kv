@@ -29,7 +29,8 @@ std::shared_ptr<const Block> MakeBlock(int n, bool random = false, uint64_t seed
         if (random) {
             for (char& c : value) c = static_cast<char>(rng());
         }
-        b.Add(key, value);
+        // An internal key: user key, then the 8-byte (sequence, type) trailer.
+        b.Add(std::string(key) + std::string("\x01\0\0\0\0\0\0\0", 8), value);
     }
     return std::make_shared<const Block>(std::string(b.Finish()));
 }
