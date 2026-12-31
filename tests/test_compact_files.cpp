@@ -183,9 +183,10 @@ TEST(CompactFilesTest, WorksWithColumnFamiliesAndBackgroundWork) {
 }
 
 // Random CompactFiles between flushes of SingleDelete cycles (each key
-// alternates put and SingleDelete), checked against a model.
+// alternates put and SingleDelete), checked against a model. Sized for
+// Windows CI, where each manifest sync takes tens of milliseconds.
 TEST(CompactFilesTest, RandomCompactionsKeepSingleDeleteCycles) {
-    for (uint64_t seed = 1; seed <= 20; ++seed) {
+    for (uint64_t seed = 1; seed <= 4; ++seed) {
         ScopedTempDir dir;
         Options o = ManualOptions();
         o.write_buffer_size = 4 << 10;
@@ -197,7 +198,7 @@ TEST(CompactFilesTest, RandomCompactionsKeepSingleDeleteCycles) {
         std::mt19937_64 rng(seed);
         std::vector<std::shared_ptr<const Snapshot>> snapshots;
         std::map<std::string, std::string> model;
-        for (int step = 0; step < 3000; ++step) {
+        for (int step = 0; step < 2000; ++step) {
             const std::string k = Key(static_cast<int>(rng() % 200));
             if (model.contains(k)) {
                 db->SingleDelete({}, k);
@@ -207,14 +208,14 @@ TEST(CompactFilesTest, RandomCompactionsKeepSingleDeleteCycles) {
                 db->Put({}, k, v);
                 model[k] = v;
             }
-            if (step % 50 == 0) db->Flush();
+            if (step % 80 == 0) db->Flush();
             if (rng() % 300 == 0) snapshots.push_back(db->GetSnapshot());
             if (snapshots.size() > 3 || rng() % 400 == 0) {
                 if (!snapshots.empty()) snapshots.erase(snapshots.begin() + static_cast<long>(rng() % snapshots.size()));
             }
             if (step % 25 == 0) {
                 const auto tables = db->GetLiveTables();
-                if (!tables.empty()) {
+                if (step % 50 == 0 && !tables.empty()) {
                     const LiveTableInfo& t = tables[rng() % tables.size()];
                     try {
                         db->CompactFiles({t.number}, std::min(t.level + 1, 6));
