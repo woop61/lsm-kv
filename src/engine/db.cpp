@@ -5,6 +5,7 @@
 #include "table/compression.hpp"
 
 #include <algorithm>
+#include <set>
 #include <cassert>
 #include <cstdarg>
 #include <cerrno>
@@ -19,6 +20,18 @@
 #include <fcntl.h>
 
 namespace {
+
+#if defined(__GNUC__) || defined(__clang__)
+std::string Printf(const char* format, ...) __attribute__((format(printf, 1, 2)));
+#endif
+std::string Printf(const char* format, ...) {
+    char buf[512];
+    va_list args;
+    va_start(args, format);
+    const int n = std::vsnprintf(buf, sizeof(buf), format, args);
+    va_end(args);
+    return n < 0 ? std::string() : std::string(buf, std::min(static_cast<size_t>(n), sizeof(buf) - 1));
+}
 
 using namespace dbfiles;
 
@@ -3390,6 +3403,141 @@ void DB::CompactLevel(int level, ColumnFamilyHandle* column_family) {
     RunCompactionLocked(work, cfd, c, /*manual=*/true);
 }
 
+std::vector<LiveTableInfo> DB::GetLiveTables(ColumnFamilyHandle* column_family) const {
+    const ColumnFamilyData& cfd = *Cfd(column_family);
+    std::shared_ptr<const Version> version;
+    {
+        std::shared_lock lock(mutex_);
+        version = cfd.current;
+    }
+    std::vector<LiveTableInfo> out;
+    for (int level = 0; level < kNumLevels; ++level) {
+        for (const FileRef& f : version->levels[static_cast<size_t>(level)]) {
+            LiveTableInfo t;
+            t.number = f->info.number;
+            t.level = level;
+            t.file_size = f->info.file_size;
+            t.num_entries = f->info.num_entries;
+            t.smallest_key = std::string(f->smallest_user_key());
+            t.largest_key = std::string(f->largest_user_key());
+            t.max_sequence = f->info.max_sequence;
+            t.path = f->file_path.empty() ? sstable::TableFileName(dir_, f->info.number) : f->file_path;
+            out.push_back(std::move(t));
+        }
+    }
+    return out;
+}
+
+std::vector<uint64_t> DB::CompactFiles(const std::vector<uint64_t>& file_numbers, int output_level,
+                                       ColumnFamilyHandle* column_family) {
+    if (file_numbers.empty()) throw std::invalid_argument("CompactFiles: no tables named");
+    if (output_level < 0 || output_level >= kNumLevels) throw std::invalid_argument("CompactFiles: bad output_level");
+    ColumnFamilyData& cfd = *Cfd(column_family);
+    ManualCompactionGuard manual(*this);
+    std::unique_lock work(work_mutex_);
+    ThrowIfWriteFailedLocked();
+    (void)Cfd(&cfd.handle);  // not dropped meanwhile
+    CompactionStyle style = CompactionStyle::kLevel;
+    {
+        std::lock_guard lock(mutable_mutex_);
+        style = cfd.mutable_options.compaction.style;
+    }
+    if (style == CompactionStyle::kFifo) throw std::invalid_argument("CompactFiles: FIFO column families never merge");
+
+    const Version& version = *cfd.current;
+    const std::set<uint64_t> wanted(file_numbers.begin(), file_numbers.end());
+    std::array<std::vector<FileRef>, kNumLevels> named;
+    size_t found = 0;
+    for (int level = 0; level < kNumLevels; ++level) {
+        for (const FileRef& f : version.levels[static_cast<size_t>(level)]) {
+            if (wanted.contains(f->info.number)) {
+                named[static_cast<size_t>(level)].push_back(f);
+                ++found;
+            }
+        }
+    }
+    if (found != wanted.size()) {
+        for (uint64_t n : wanted) {
+            bool live = false;
+            for (const auto& level : named) {
+                for (const FileRef& f : level) live = live || f->info.number == n;
+            }
+            if (!live) throw std::invalid_argument(Printf("CompactFiles: table #%llu is not live in column family '%s'",
+                                                          static_cast<unsigned long long>(n), cfd.name.c_str()));
+        }
+    }
+    int in_level = 0;
+    while (named[static_cast<size_t>(in_level)].empty()) ++in_level;
+    int deepest = kNumLevels - 1;
+    while (named[static_cast<size_t>(deepest)].empty()) --deepest;
+    if (deepest > output_level) {
+        throw std::invalid_argument(Printf("CompactFiles: an input is in level %d, below output level %d", deepest,
+                                           output_level));
+    }
+    for (int level = in_level + 1; level < output_level; ++level) {
+        if (!named[static_cast<size_t>(level)].empty()) {
+            throw std::invalid_argument(Printf("CompactFiles: inputs in levels %d, %d and %d: only the shallowest "
+                                               "level and the output level may hold inputs",
+                                               in_level, level, output_level));
+        }
+    }
+    if (in_level == 0 && output_level == 0) {
+        throw std::invalid_argument("CompactFiles: level 0 tables can't be compacted into level 0");
+    }
+
+    Compaction c;
+    c.column_family = cfd.id;
+    c.level = in_level;
+    c.output_level = output_level;
+    std::vector<FileRef> top = named[static_cast<size_t>(in_level)];
+    if (in_level == 0) {
+        // Level 0 tables overlap: an older one left behind would sit above
+        // the newer data written below it.
+        for (;;) {
+            const auto [smallest, largest] = KeyRange(top);
+            auto widened = version.Overlapping(0, smallest, largest);
+            if (widened.size() == top.size()) break;
+            top = std::move(widened);
+        }
+    }
+    if (output_level == in_level) {
+        const auto [smallest, largest] = KeyRange(top);
+        c.inputs[0] = version.Overlapping(in_level, smallest, largest);
+    } else {
+        std::vector<FileRef> all = top;
+        const auto& below = named[static_cast<size_t>(output_level)];
+        all.insert(all.end(), below.begin(), below.end());
+        const auto [smallest, largest] = KeyRange(all);
+        for (int level = in_level + 1; level < output_level; ++level) {
+            if (!version.Overlapping(level, smallest, largest).empty()) {
+                throw std::invalid_argument(Printf("CompactFiles: level %d holds keys in the inputs' range ['%s' .. "
+                                                   "'%s']: compact into level %d instead",
+                                                   level, smallest.c_str(), largest.c_str(), level));
+            }
+        }
+        c.inputs[0] = std::move(top);
+        c.inputs[1] = version.Overlapping(output_level, smallest, largest);
+    }
+    MarkRecompress(cfd, version, c);
+    std::set<uint64_t> inputs;
+    for (const auto& which : c.inputs) {
+        for (const FileRef& f : which) inputs.insert(f->info.number);
+    }
+    const uint64_t first_new_file = next_file_number_;
+    Logf(log(), "CompactFiles(%s): %zu tables from level %d into level %d", cfd.name.c_str(), inputs.size(), in_level,
+         output_level);
+    RunCompactionLocked(work, cfd, c, /*manual=*/true);
+
+    std::vector<uint64_t> out;
+    std::shared_lock lock(mutex_);
+    for (const FileRef& f : cfd.current->levels[static_cast<size_t>(output_level)]) {
+        if (f->info.number >= first_new_file || (c.IsTrivialMove() && inputs.contains(f->info.number))) {
+            out.push_back(f->info.number);
+        }
+    }
+    return out;
+}
+
 void DB::CompactRange(std::optional<std::string_view> begin, std::optional<std::string_view> end) {
     CompactRange(nullptr, begin, end);
 }
@@ -3491,17 +3639,6 @@ uint64_t DB::ManifestFileNumber() const {
 namespace {
 
 
-#if defined(__GNUC__) || defined(__clang__)
-std::string Printf(const char* format, ...) __attribute__((format(printf, 1, 2)));
-#endif
-std::string Printf(const char* format, ...) {
-    char buf[512];
-    va_list args;
-    va_start(args, format);
-    const int n = std::vsnprintf(buf, sizeof(buf), format, args);
-    va_end(args);
-    return n < 0 ? std::string() : std::string(buf, std::min(static_cast<size_t>(n), sizeof(buf) - 1));
-}
 
 }  // namespace
 

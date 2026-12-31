@@ -570,7 +570,18 @@ void Worker(DB& db, const Config& c, int t, const std::vector<ColumnFamilyHandle
                 const int a = static_cast<int>(rng() % static_cast<uint64_t>(c.keys));
                 const std::string begin = Key(a);
                 const std::string end = Key(a + c.keys / 10);
-                db.CompactRange(cf, begin, end);
+                const std::vector<LiveTableInfo> tables = db.GetLiveTables(cf);
+                if (rng() % 2 == 0 && !tables.empty()) {
+                    // A random table one level down. Refusals (a level in
+                    // between holds its keys, FIFO) are part of the contract.
+                    const LiveTableInfo& pick = tables[rng() % tables.size()];
+                    try {
+                        db.CompactFiles({pick.number}, std::min(pick.level + 1, 6), cf);
+                    } catch (const std::invalid_argument&) {
+                    }
+                } else {
+                    db.CompactRange(cf, begin, end);
+                }
                 ++counters.compactions;
             }
         } catch (const std::exception& e) {

@@ -407,6 +407,18 @@ struct WriteStallStats {
     uint64_t background_errors = 0;  // background rounds that failed
 };
 
+// One table of a column family (DB::GetLiveTables).
+struct LiveTableInfo {
+    uint64_t number = 0;
+    int level = 0;
+    uint64_t file_size = 0;
+    uint64_t num_entries = 0;
+    std::string smallest_key;  // user keys
+    std::string largest_key;
+    SequenceNumber max_sequence = 0;
+    std::filesystem::path path;  // where the file is (see Options::db_paths)
+};
+
 // Write path counters since Open().
 struct WriteStats {
     uint64_t writes = 0;        // Put / Delete / Write calls that succeeded
@@ -973,6 +985,27 @@ public:
     // overlapping tables of `level + 1`, as one compaction, regardless of
     // level budgets. Memtables are not flushed. For tests and tools.
     void CompactLevel(int level, ColumnFamilyHandle* column_family = nullptr);
+
+    // The tables of a column family, by level (level 0 newest first, other
+    // levels in key order).
+    [[nodiscard]] std::vector<LiveTableInfo> GetLiveTables(ColumnFamilyHandle* column_family = nullptr) const;
+
+    // Compacts the named tables (numbers from GetLiveTables) into
+    // `output_level`, as one compaction, and returns the tables it wrote
+    // there (the moved table itself when one table just changes level).
+    // The inputs may lie in two levels: the shallowest one and
+    // output_level. What keeps reads correct is added:
+    //   - level 0 inputs take every level 0 table overlapping them;
+    //   - the tables of output_level that overlap the inputs are merged in;
+    //   - with output_level equal to the inputs' level (>= 1), the tables
+    //     between them are rewritten too (a level's tables can't overlap).
+    // Throws std::invalid_argument when a table is not live in the column
+    // family, an input lies below output_level or in a third level, a level
+    // between the inputs and output_level holds keys in their range (compact
+    // into that level instead), level 0 is the output of level 0 inputs, or
+    // the column family uses FIFO style. Memtables are not flushed.
+    std::vector<uint64_t> CompactFiles(const std::vector<uint64_t>& file_numbers, int output_level,
+                                       ColumnFamilyHandle* column_family = nullptr);
 
     // Sequence number of the most recent write (0 for an empty database).
     [[nodiscard]] SequenceNumber LastSequence() const;
