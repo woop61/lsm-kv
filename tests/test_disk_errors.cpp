@@ -409,8 +409,10 @@ TEST_F(DiskErrorTest, RandomFaultsNeverLoseAcknowledgedWrites) {
             try {
                 db_ = DB::Open(o, dir_.path());
                 return;
-            } catch (const std::exception&) {
+            } catch (const std::exception& e) {
                 db_.reset();
+                // Without faults, opening must work: fail instead of spinning forever.
+                if (attempt >= 20) throw std::runtime_error(std::string("cannot reopen without faults: ") + e.what());
             }
         }
     };

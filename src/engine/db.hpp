@@ -451,6 +451,8 @@ struct CompactionStats {
     uint64_t blob_bytes_written = 0;  // part of bytes_written that went to blob files
     uint64_t blobs_relocated = 0;     // values moved out of old blob files (garbage collection)
     uint64_t blob_gc_compactions = 0;  // compactions picked by blob.gc_force_threshold
+    uint64_t grandparent_cuts = 0;  // outputs cut early (max_grandparent_overlap_bytes)
+    uint64_t compactions_capped = 0;  // picks cut down by max_compaction_bytes
 };
 
 // What DB::CreateCheckpoint() wrote.

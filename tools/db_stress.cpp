@@ -158,6 +158,11 @@ Options MakeOptions(const Config& c, sstable::CompressionType codec) {
     }
     o.compaction.target_file_size = 4 * c.write_buffer_size;
     o.compaction.max_bytes_for_level_base = 4 * c.write_buffer_size;
+    // Some seeds: a level 0 cap that does trigger, and tight cuts at the level below.
+    if (c.seed % 7 == 4) {
+        o.compaction.max_compaction_bytes = 6 * c.write_buffer_size;
+        o.compaction.max_grandparent_overlap_bytes = 2 * c.write_buffer_size;
+    }
     // Half the seeds size levels from the bottom up (level 0 then skips the
     // unused levels), and every fifth rewrites tables older than 3 s, which
     // adds in-place and forced compactions beside the usual ones.

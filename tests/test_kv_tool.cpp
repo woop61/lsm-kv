@@ -209,3 +209,46 @@ TEST_F(KvToolTest, DeleteFilesInRangeAndTableFormats) {
     EXPECT_EQ(Run("get " + Db() + " key11000").first, 1);
     EXPECT_EQ(Run("get " + Db() + " key11600").first, 0);
 }
+
+TEST_F(KvToolTest, LiveTablesCompactFilesAndPerf) {
+    {
+        Options o;
+        auto db = DB::Open(o, tmp_.path() / "db");
+        for (int round = 0; round < 2; ++round) {
+            for (int i = 0; i < 20; ++i) db->Put({}, "k" + std::to_string(10 + i), "r" + std::to_string(round));
+            db->Flush();
+        }
+    }
+    const auto tables = Run("live_tables " + Db());
+    ASSERT_EQ(tables.first, 0);
+    std::istringstream lines(tables.second);
+    std::vector<std::string> l0;
+    for (std::string line; std::getline(lines, line);) {
+        if (line.rfind("L0 #", 0) == 0) l0.push_back(line.substr(4, 6));
+    }
+    ASSERT_EQ(l0.size(), 2u) << tables.second;
+    EXPECT_NE(tables.second.find("[k10 .. k29]"), std::string::npos);
+
+    // Naming the newer table takes the older one it overlaps too.
+    const auto compacted = Run("compact_files " + Db() + " " + l0[0] + " --level=2");
+    EXPECT_EQ(compacted.first, 0);
+    EXPECT_EQ(compacted.second.rfind("wrote 1 tables into level 2:", 0), 0u) << compacted.second;
+    const auto after = Run("live_tables " + Db()).second;
+    EXPECT_EQ(after.find("L0 #"), std::string::npos);
+    EXPECT_EQ(after.rfind("L2 #", 0), 0u) << after;
+    EXPECT_EQ(Run("get " + Db() + " k15").second, "r1\n");
+
+    EXPECT_EQ(Run("compact_files " + Db() + " 999999 --level=1").first, 1);
+    EXPECT_EQ(Run("compact_files " + Db() + " " + l0[0]).first, 1);  // no --level
+
+    // --perf goes to stderr: the value alone on stdout.
+    const fs::path err = tmp_.path() / "err.txt";
+    const std::string cmd = std::string("'") + KVSTORE_KV_TOOL_PATH + "' get " + Db() + " k15 --perf > /dev/null 2> '" +
+                            err.string() + "'";
+    ASSERT_EQ(std::system(cmd.c_str()), 0);
+    std::ifstream in(err);
+    std::stringstream ss;
+    ss << in.rdbuf();
+    EXPECT_NE(ss.str().find("perf: "), std::string::npos);
+    EXPECT_NE(ss.str().find("tables_probed = 1"), std::string::npos) << ss.str();
+}

@@ -105,6 +105,20 @@ struct CompactionOptions {
     std::optional<sstable::CompressionType> bottommost_compression;
     // Compaction output is cut into tables of about this size.
     uint64_t target_file_size = 2 * 1024 * 1024;
+    // Leveled style: an output table is also cut once it overlaps more than
+    // this many bytes of the level below its own, so compacting it later
+    // never has to rewrite a huge slice of that level. 0: ten times
+    // target_file_size. UINT64_MAX: never.
+    uint64_t max_grandparent_overlap_bytes = 0;
+    // Upper bound on the input bytes of an automatic leveled compaction out
+    // of level 0 (its tables plus the overlapping tables of the level they
+    // go to): past it, only the oldest level 0 tables that fit are taken
+    // (always at least one), the rest wait for the next round. A huge
+    // compaction holds its inputs, which blocks other compactions that need
+    // them, and its disk space for a long time. Deeper levels already take
+    // one table at a time (max_grandparent_overlap_bytes keeps its overlaps
+    // small). 0: 25 times target_file_size. UINT64_MAX: no limit.
+    uint64_t max_compaction_bytes = 0;
     // CompactionStyle::kUniversal only (see column_family.hpp).
     UniversalCompactionOptions universal{};
     // CompactionStyle::kFifo only (see column_family.hpp).
@@ -203,8 +217,12 @@ struct Compaction {
     bool periodic = false;
     // Picked for its share of tombstones (deletion_trigger_ratio).
     bool deletion_triggered = false;
-    // The output level has another codec than the input table was written
-    // with (CompactionOptions::compression_per_level): rewrite it.
+    // A level 0 pick cut down to its oldest tables (max_compaction_bytes).
+    bool capped = false;
+    // Rewrite instead of moving the table (DB::MarkRecompress): the output
+    // level has another codec (compression_per_level) or path (db_paths),
+    // or the table overlaps too much of the level below the output
+    // (max_grandparent_overlap_bytes).
     bool recompress = false;
 
     // A single table that overlaps nothing in the output level can simply
@@ -245,13 +263,16 @@ inline std::pair<std::string, std::string> KeyRange(const std::vector<FileRef>& 
 // Level 0 compacts into `base_level` (see LevelTargets) instead of level 1
 // when no level in between holds any of the input range; otherwise into the
 // first level that does, so that newer data never ends up below older data.
+// `widen` (level 0): take every level 0 table overlapping the inputs. Off,
+// the inputs must already hold every older table they overlap (the oldest
+// tables of level 0 do).
 inline Compaction SetupCompaction(const Version& version, int level, std::vector<FileRef> level_inputs,
-                                  int base_level = 1) {
+                                  int base_level = 1, bool widen = true) {
     Compaction c;
     c.level = level;
     c.output_level = level + 1;
     if (level == 0) {
-        for (;;) {
+        while (widen) {
             const auto [smallest, largest] = KeyRange(level_inputs);
             auto widened = version.Overlapping(0, smallest, largest);
             if (widened.size() == level_inputs.size()) break;
@@ -445,7 +466,8 @@ inline std::vector<FileRef> ByOverlappingRatio(const Version& version, int level
 // Picks the most urgent compaction that doesn't conflict with the running
 // ones (`busy`, may be null), or nullopt if every level is within budget or
 // nothing can run now. Levels go in order of score. Level 0 takes all of
-// its tables (they usually all overlap anyway); deeper levels take one table
+// its tables (they usually all overlap anyway), or past max_compaction_bytes
+// only its oldest ones; deeper levels take one table
 // that is free to compact, chosen by options.priority: the first after the
 // level's compact pointer, or the one with the smallest overlapping ratio.
 inline std::optional<Compaction> PickCompaction(const Version& version, const CompactionOptions& options,
@@ -465,6 +487,27 @@ inline std::optional<Compaction> PickCompaction(const Version& version, const Co
         const auto& files = version.levels[static_cast<size_t>(level)];
         if (level == 0) {
             Compaction c = SetupCompaction(version, 0, files, targets.base_level);
+            const uint64_t cap = options.max_compaction_bytes == UINT64_MAX ? 0
+                                 : options.max_compaction_bytes != 0     ? options.max_compaction_bytes
+                                                                         : 25 * options.target_file_size;
+            if (cap > 0 && c.InputBytes() > cap && files.size() > 1) {
+                // The oldest k tables (files are newest first): every older
+                // table a pick overlaps is in it, so the tables left above
+                // the output are all newer. At least the oldest one goes.
+                std::optional<Compaction> pick;
+                for (size_t k = 1; k < files.size(); ++k) {
+                    Compaction t = SetupCompaction(version, 0, {files.end() - static_cast<std::ptrdiff_t>(k), files.end()},
+                                                   targets.base_level, /*widen=*/false);
+                    if (pick && t.InputBytes() > cap) break;
+                    const bool over = t.InputBytes() > cap;
+                    pick = std::move(t);
+                    if (over) break;
+                }
+                if (pick && pick->inputs[0].size() < files.size()) {
+                    c = std::move(*pick);
+                    c.capped = true;
+                }
+            }
             if (busy == nullptr || !busy->Conflicts(c)) return c;
             continue;
         }
@@ -967,6 +1010,7 @@ struct CompactionResult {
     uint64_t entries_read = 0;
     uint64_t entries_dropped = 0;
     uint64_t bytes_written = 0;
+    uint64_t grandparent_cuts = 0;  // outputs cut early for overlapping the level below
     uint64_t entries_filtered = 0;  // values the compaction filter removed or changed
 };
 
@@ -1026,6 +1070,10 @@ struct CompactionHooks {
     // Bytes read at a time from each input table (see
     // Options::compaction_readahead_size); 0 = automatic readahead.
     size_t readahead_size = 0;
+    // Cut an output once it overlaps this many bytes of the level below
+    // the output level (CompactionOptions::max_grandparent_overlap_bytes).
+    // 0: no such cut.
+    uint64_t max_grandparent_overlap = 0;
 };
 
 // Decides what survives of one user key's versions in a compaction.
@@ -1419,6 +1467,30 @@ inline CompactionResult RunCompaction(const Compaction& c, const Version& versio
             v.type = ValueType::kTypeValue;
         }
     };
+    // The level below the output: tables it passes over while writing keys
+    // add up, and past the limit the next key starts a new output (only
+    // tables entirely behind the current key count, the one it falls into
+    // not yet).
+    const std::vector<FileRef>* grandparents =
+            !c.universal && c.output_level > 0 && c.output_level + 1 < kNumLevels && hooks.max_grandparent_overlap > 0
+                    ? &version.levels[static_cast<size_t>(c.output_level + 1)]
+                    : nullptr;
+    size_t grandparent_index = 0;
+    uint64_t grandparent_overlap = 0;
+    bool grandparent_started = false;
+    auto grandparent_cut = [&](std::string_view key) {
+        if (grandparents == nullptr) return false;
+        while (grandparent_index < grandparents->size() && (*grandparents)[grandparent_index]->EndsBefore(key)) {
+            if (grandparent_started) grandparent_overlap += (*grandparents)[grandparent_index]->info.file_size;
+            ++grandparent_index;
+        }
+        grandparent_started = true;
+        if (grandparent_overlap > hooks.max_grandparent_overlap) {
+            grandparent_overlap = 0;
+            return true;
+        }
+        return false;
+    };
     // One user key at a time: its versions are collected, compacted, then
     // written (all versions of a key go to the same output table).
     std::string user_key;
@@ -1434,7 +1506,10 @@ inline CompactionResult RunCompaction(const Compaction& c, const Version& versio
         versions.clear();
         if (keep.empty()) return;
         // Level 0 tables may overlap each other, so an L0 output is never cut.
-        if (out && c.output_level > 0 && out->FileSize() >= target_file_size && user_key != last_written_user_key) {
+        const bool overlaps_enough = grandparent_cut(user_key);
+        if (out && c.output_level > 0 && (out->FileSize() >= target_file_size || overlaps_enough) &&
+            user_key != last_written_user_key) {
+            if (overlaps_enough && out->FileSize() < target_file_size) ++result.grandparent_cuts;
             finish_output(user_key);
         }
         if (!out) out.emplace(dir, new_file_number(), output_options);
@@ -1588,6 +1663,7 @@ inline CompactionResult RunSubcompactions(const Compaction& c, const Version& ve
         total.blob_bytes_written += results[i].blob_bytes_written;
         total.entries_read += results[i].entries_read;
         total.entries_dropped += results[i].entries_dropped;
+        total.grandparent_cuts += results[i].grandparent_cuts;
         total.bytes_written += results[i].bytes_written;
         total.entries_filtered += results[i].entries_filtered;
     }

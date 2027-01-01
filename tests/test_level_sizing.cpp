@@ -554,3 +554,103 @@ TEST_P(LevelSizingDbTest, PeriodicCompactionLetsAFilterReachUntouchedData) {
 
 INSTANTIATE_TEST_SUITE_P(Threading, LevelSizingDbTest, ::testing::Bool(),
                          [](const auto& p) { return p.param ? "Background" : "Synchronous"; });
+
+// ---------------------------------------------------------------------------
+// max_compaction_bytes and max_grandparent_overlap_bytes
+// ---------------------------------------------------------------------------
+
+TEST(CompactionLimitsTest, Level0PickOverTheCapTakesItsOldestTables) {
+    Version v;
+    // Newest first: 14 .. 10, every one overlapping [a, z] in level 1.
+    for (uint64_t n = 10; n <= 14; ++n) v.levels[0].push_back(Fake(n, 0, "a", "z", 4 * kMiB));
+    v.levels[1] = {Fake(1, 1, "a", "m", 8 * kMiB), Fake(2, 1, "n", "z", 8 * kMiB)};
+    v.SortAndCheck();
+    CompactionOptions o;
+    o.level0_file_num_compaction_trigger = 4;
+    o.max_bytes_for_level_base = 1024 * kMiB;
+    CompactPointers pointers;
+
+    o.max_compaction_bytes = UINT64_MAX;
+    auto all = PickCompaction(v, o, pointers);
+    ASSERT_TRUE(all.has_value());
+    EXPECT_EQ(all->inputs[0].size(), 5u);
+    EXPECT_FALSE(all->capped);
+
+    // 16 MiB of level 1 + 4 MiB per level 0 table: 28 MiB fits the oldest 3.
+    o.max_compaction_bytes = 28 * kMiB;
+    auto capped = PickCompaction(v, o, pointers);
+    ASSERT_TRUE(capped.has_value());
+    auto nums = Numbers(capped->inputs[0]);
+    std::sort(nums.begin(), nums.end());
+    EXPECT_EQ(nums, (std::vector<uint64_t>{10, 11, 12}));
+    EXPECT_EQ(capped->inputs[1].size(), 2u);
+    EXPECT_TRUE(capped->capped);
+    EXPECT_LE(capped->InputBytes(), 28 * kMiB);
+
+    // Below even one table and its overlaps: the oldest still goes.
+    o.max_compaction_bytes = 1 * kMiB;
+    auto one = PickCompaction(v, o, pointers);
+    ASSERT_TRUE(one.has_value());
+    EXPECT_EQ(Numbers(one->inputs[0]), std::vector<uint64_t>{10});
+
+    // The default (25 x target_file_size = 50 MiB) leaves this pick whole.
+    o.max_compaction_bytes = 0;
+    EXPECT_EQ(PickCompaction(v, o, pointers)->inputs[0].size(), 5u);
+}
+
+TEST(CompactionLimitsTest, OutputsAreCutWhereTheyOverlapTooMuchOfTheLevelBelow) {
+    auto run = [](uint64_t limit) {
+        ScopedTempDir dir;
+        Options o;
+        o.table_options.sync = false;
+        o.use_background_thread = false;
+        o.disable_auto_compactions = true;
+        o.info_log = std::make_shared<NullLogger>();
+        o.compaction.target_file_size = 64 * kMiB;  // only the overlap cuts
+        o.compaction.max_grandparent_overlap_bytes = limit;
+        auto db = DB::Open(o, dir.path() / "db");
+        // Ten disjoint tables in level 2.
+        for (int part = 0; part < 10; ++part) {
+            for (int i = part * 200; i < (part + 1) * 200; ++i) db->Put({}, Key(i), std::string(100, 'o'));
+            db->Flush();
+            std::vector<uint64_t> l0;
+            for (const auto& t : db->GetLiveTables()) {
+                if (t.level == 0) l0.push_back(t.number);
+            }
+            db->CompactFiles(l0, 2);
+        }
+        // All of it again, compacted into level 1.
+        for (int i = 0; i < 2000; ++i) db->Put({}, Key(i), std::string(100, 'n'));
+        db->Flush();
+        std::vector<uint64_t> l0;
+        for (const auto& t : db->GetLiveTables()) {
+            if (t.level == 0) l0.push_back(t.number);
+        }
+        db->CompactFiles(l0, 1);
+        std::vector<LiveTableInfo> l1;
+        std::vector<LiveTableInfo> l2;
+        for (const auto& t : db->GetLiveTables()) (t.level == 1 ? l1 : l2).push_back(t);
+        EXPECT_EQ(l2.size(), 10u);
+        // How much of level 2 each level 1 table overlaps.
+        uint64_t worst = 0;
+        for (const auto& t : l1) {
+            uint64_t overlap = 0;
+            for (const auto& g : l2) {
+                if (!(g.largest_key < t.smallest_key) && !(t.largest_key < g.smallest_key)) overlap += g.file_size;
+            }
+            worst = std::max(worst, overlap);
+        }
+        for (int i = 0; i < 2000; i += 37) EXPECT_EQ(db->Get({}, Key(i)), std::string(100, 'n'));
+        return std::tuple{l1.size(), worst, l2.front().file_size, db->GetCompactionStats().grandparent_cuts};
+    };
+    const auto [whole_tables, whole_worst, l2_size, whole_cuts] = run(UINT64_MAX);
+    EXPECT_EQ(whole_tables, 1u);
+    EXPECT_EQ(whole_cuts, 0u);
+    const auto [cut_tables, cut_worst, l2_size2, cuts] = run(2 * l2_size);
+    EXPECT_GE(cut_tables, 3u);
+    EXPECT_GT(cuts, 0u);
+    // Past the limit only once the key moves beyond a table: at most the
+    // limit, the table being passed and the one the key falls into.
+    EXPECT_LE(cut_worst, 4 * l2_size2);
+    EXPECT_LT(cut_worst, whole_worst);
+}
