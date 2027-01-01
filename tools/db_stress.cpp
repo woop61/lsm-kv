@@ -163,6 +163,16 @@ Options MakeOptions(const Config& c, sstable::CompressionType codec) {
         o.compaction.max_compaction_bytes = 6 * c.write_buffer_size;
         o.compaction.max_grandparent_overlap_bytes = 2 * c.write_buffer_size;
     }
+    if (c.seed % 7 == 5) {
+        // Obsolete tables and blob files renamed to .trash and deleted by
+        // another thread while readers, compactions and reopens go on.
+        SstFileManager::Options so;
+        so.delete_rate_bytes_per_sec = 64u << 20;
+        so.delete_chunk_bytes = 256u << 10;
+        so.max_trash_ratio = 1;
+        static const auto sfm = std::make_shared<SstFileManager>(so);
+        o.sst_file_manager = sfm;
+    }
     // Half the seeds size levels from the bottom up (level 0 then skips the
     // unused levels), and every fifth rewrites tables older than 3 s, which
     // adds in-place and forced compactions beside the usual ones.

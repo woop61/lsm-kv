@@ -287,6 +287,7 @@ DB::~DB() {
     StopAutoResume();  // before anything it may use goes
     StopBackgroundThread();
     if (wbm_) wbm_->Unregister(this);
+    if (sfm_) sfm_->Unregister(this);
     *blob_may_delete_ = false;  // the versions are torn down, not the data
     Logf(log(), "Closing database");
     std::lock_guard writer(writer_mutex_);
@@ -688,7 +689,7 @@ FileRef DB::OpenTable(const TableFileInfo& info) const {
     // here, before anything refers to it, not on some later read.
     (void)table_cache_->Get(info.number, path);
     return std::make_shared<const FileMeta>(FileMeta{info, nullptr, table_cache_,
-                                                     std::make_shared<TableFileLifetime>(path, info.number, table_cache_),
+                                                     std::make_shared<TableFileLifetime>(path, info.number, table_cache_, sfm_),
                                                      BlobFilesFor(info), path});
 }
 
@@ -705,7 +706,7 @@ std::vector<BlobFileRef> DB::BlobFilesFor(const TableFileInfo& info) const {
                 throw ManifestCorruptionError("table " + std::to_string(info.number) + " references missing blob file " +
                                               path.string());
             }
-            file = std::make_shared<const BlobFile>(path, number, blob_may_delete_);
+            file = std::make_shared<const BlobFile>(path, number, blob_may_delete_, sfm_);
             // A secondary keeps them open: its primary may delete them.
             if (mode_ == OpenMode::kSecondary) file->Pin();
             slot = file;
@@ -1021,6 +1022,7 @@ void DB::Recover() {
     next.last_sequence = last_sequence;
     WriteNewManifestLocked(next);  // allocates the manifest number, switches CURRENT
     version_ = std::move(next);
+    ReportSpaceLocked();
 
     {
         std::unique_lock lock(mutex_);
@@ -1096,6 +1098,28 @@ void DB::LogAndApplyLocked(const VersionEdit& edit) {
         throw;
     }
     version_ = std::move(next);
+    ReportSpaceLocked();
+}
+
+void DB::ReportSpaceLocked() {
+    if (!sfm_) return;
+    uint64_t bytes = 0;
+    std::set<uint64_t> blobs;
+    for (const auto& [number, info] : version_.files) {
+        bytes += info.file_size;
+        blobs.insert(info.blob_files.begin(), info.blob_files.end());
+    }
+    std::erase_if(blob_file_sizes_, [&](const auto& e) { return !blobs.contains(e.first); });
+    for (uint64_t number : blobs) {
+        auto it = blob_file_sizes_.find(number);
+        if (it == blob_file_sizes_.end()) {
+            std::error_code ec;
+            const uint64_t size = std::filesystem::file_size(blob::BlobFileName(dir_, number), ec);
+            it = blob_file_sizes_.emplace(number, ec ? 0 : size).first;  // finished blob files don't change
+        }
+        bytes += it->second;
+    }
+    sfm_->Report(this, bytes);
 }
 
 // Deletes files that the current version does not need. Only files the DB
@@ -1144,17 +1168,39 @@ void DB::DeleteObsoleteFiles() {
                 break;
         }
         if (!keep) {
-            std::error_code ec;
-            std::filesystem::remove(path, ec);
+            if (sfm_ && (parsed.type == FileType::kTable || parsed.type == FileType::kBlob)) {
+                sfm_->DeleteFile(path);  // maybe paced
+            } else {
+                std::error_code ec;
+                std::filesystem::remove(path, ec);
+            }
         }
     }
+    std::vector<std::filesystem::path> dirs{dir_};
     for (const DbPath& p : options_.db_paths) {
         std::error_code ec;
         if (!std::filesystem::is_directory(p.path, ec)) continue;
+        dirs.push_back(p.path);
         for (const auto& [parsed, path] : ListDbFiles(p.path)) {
-            const bool drop = (parsed.type == FileType::kTable && !version_.files.contains(parsed.number)) ||
-                              parsed.type == FileType::kTableTemp;
-            if (drop) std::filesystem::remove(path, ec);
+            const bool table = parsed.type == FileType::kTable && !version_.files.contains(parsed.number);
+            if (table && sfm_) {
+                sfm_->DeleteFile(path);
+            } else if (table || parsed.type == FileType::kTableTemp) {
+                std::filesystem::remove(path, ec);
+            }
+        }
+    }
+    // Paced deletions the last process left unfinished (SstFileManager).
+    for (const auto& d : dirs) {
+        std::error_code ec;
+        for (const auto& entry : std::filesystem::directory_iterator(d, ec)) {
+            if (entry.path().extension() != ".trash") continue;
+            if (sfm_) {
+                sfm_->DeleteTrash(entry.path());
+            } else {
+                std::error_code rm;
+                std::filesystem::remove(entry.path(), rm);
+            }
         }
     }
 }
@@ -1448,6 +1494,7 @@ void DB::FlushImmutableMemTablesLocked() {
             }
         }
         if (!oldest) return;
+        if (sfm_) sfm_->CheckRoomForFlush();
         FlushOldestMemTableLocked(*oldest);
     }
 }
@@ -2943,6 +2990,9 @@ void DB::RunCompactionLocked(std::unique_lock<std::mutex>& work, ColumnFamilyDat
             db.work_cv_.notify_all();
         }
     } release{*this, cfd, work, c};
+
+    // Outputs are written before the inputs go: room for up to their size.
+    if (sfm_ && !c.deletion && !c.IsTrivialMove()) sfm_->CheckRoomForCompaction(c.InputBytes());
 
     if (c.deletion) {
         // FIFO: the tables just leave the version.

@@ -146,6 +146,7 @@ if(KVSTORE_BUILD_TESTS)
             tests/test_compact_files.cpp
             tests/test_secondary_cache.cpp
             tests/test_internal_key_format.cpp
+            tests/test_sst_file_manager.cpp
             tests/test_block.cpp
             tests/test_sstable.cpp
             tests/test_flush.cpp

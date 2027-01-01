@@ -8,6 +8,7 @@
 #include "engine/histogram.hpp"
 #include "engine/listener.hpp"
 #include "engine/write_buffer_manager.hpp"
+#include "engine/sst_file_manager.hpp"
 #include "engine/db_iterator.hpp"
 #include "engine/internal_key.hpp"
 #include "engine/logger.hpp"
@@ -211,6 +212,10 @@ struct Options {
     // Each column family's write_buffer_size still applies. Null: none,
     // unless db_write_buffer_size is set.
     std::shared_ptr<WriteBufferManager> write_buffer_manager;
+    // Disk space limit for the table and blob files, and paced deletion of
+    // the ones no longer needed (engine/sst_file_manager.hpp); share it to
+    // cover several databases. Null: no limit, files deleted at once.
+    std::shared_ptr<SstFileManager> sst_file_manager;
     // Shorthand for a WriteBufferManager of this many bytes used by this
     // database alone (ignored when write_buffer_manager is set). 0: none.
     size_t db_write_buffer_size = 0;
@@ -1412,6 +1417,9 @@ private:
             : options_.db_write_buffer_size > 0 ? std::make_shared<WriteBufferManager>(options_.db_write_buffer_size)
                                                 : nullptr;  // archived WAL -> NowSeconds() when archived
     mutable std::map<uint64_t, SequenceNumber> wal_first_seq_;  // WAL -> its first update's sequence
+    const std::shared_ptr<SstFileManager> sfm_ = options_.sst_file_manager;
+    std::map<uint64_t, uint64_t> blob_file_sizes_;  // live blob file -> size, for sfm_ (work_mutex_)
+    void ReportSpaceLocked();  // requires work_mutex_ (or recovery)
     MutableOptions mutable_;
     [[nodiscard]] MutableOptions Mutable() const {
         std::lock_guard lock(mutable_mutex_);
