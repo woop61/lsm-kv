@@ -252,3 +252,17 @@ TEST_F(KvToolTest, LiveTablesCompactFilesAndPerf) {
     EXPECT_NE(ss.str().find("perf: "), std::string::npos);
     EXPECT_NE(ss.str().find("tables_probed = 1"), std::string::npos) << ss.str();
 }
+
+TEST_F(KvToolTest, PrintsTheOptionsFile) {
+    {
+        Options o;
+        o.max_open_files = 321;
+        auto db = DB::Open(o, tmp_.path() / "db");
+    }
+    const auto out = Run("options " + Db());
+    EXPECT_EQ(out.first, 0);
+    EXPECT_NE(out.second.find("[DBOptions]"), std::string::npos);
+    EXPECT_NE(out.second.find("max_open_files=321\n"), std::string::npos) << out.second;
+    EXPECT_NE(out.second.find("[CFOptions \"default\"]"), std::string::npos);
+    EXPECT_EQ(Run("options '" + (tmp_.path() / "none").string() + "'").first, 1);
+}

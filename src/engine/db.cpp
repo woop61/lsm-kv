@@ -1,10 +1,13 @@
 #include "engine/db.hpp"
+#include "engine/options_file.hpp"
 #include "engine/db_files.hpp"
 #include "engine/file_util.hpp"
 #include "engine/posix_io.hpp"
 #include "table/compression.hpp"
 
 #include <algorithm>
+#include <sstream>
+#include <fstream>
 #include <set>
 #include <cassert>
 #include <cstdarg>
@@ -246,6 +249,7 @@ void DB::SetColumnFamilyOptions(ColumnFamilyHandle* column_family, const Mutable
     }
     state_changed_.notify_all();
     ScheduleBackgroundWork();
+    WriteOptionsFile();
 }
 
 void DB::SetOptions(const MutableOptions& options) {
@@ -279,6 +283,90 @@ void DB::SetOptions(const MutableOptions& options) {
     }
     state_changed_.notify_all();
     ScheduleBackgroundWork();  // new budgets may call for compactions
+    WriteOptionsFile();
+}
+
+void DB::WriteOptionsFile() noexcept {
+    if (mode_ != OpenMode::kReadWrite) return;
+    try {
+        Options db = options_;
+        std::vector<ColumnFamilyDescriptor> families;
+        std::vector<CfdRef> others;
+        {
+            std::shared_lock cfs(mutex_);
+            for (const auto& [id, cfd] : cfs_) {
+                if (cfd.get() != default_cf_) others.push_back(cfd);
+            }
+        }
+        {
+            std::lock_guard lock(mutable_mutex_);  // a leaf: nothing else is taken under it
+            db.write_buffer_size = mutable_.write_buffer_size;
+            db.max_immutable_memtables = mutable_.max_immutable_memtables;
+            db.level0_slowdown_writes_trigger = mutable_.level0_slowdown_writes_trigger;
+            db.level0_stop_writes_trigger = mutable_.level0_stop_writes_trigger;
+            db.disable_auto_compactions = mutable_.disable_auto_compactions;
+            db.max_background_compactions = mutable_.max_background_compactions;
+            db.max_subcompactions = mutable_.max_subcompactions;
+            db.compaction = mutable_.compaction;
+            db.blob = mutable_.blob;
+            for (const CfdRef& cfd : others) {
+                ColumnFamilyOptions o = cfd->options;
+                o.write_buffer_size = cfd->mutable_options.write_buffer_size;
+                o.disable_auto_compactions = cfd->mutable_options.disable_auto_compactions;
+                o.compaction = cfd->mutable_options.compaction;
+                o.blob = cfd->mutable_options.blob;
+                families.push_back({cfd->name, std::move(o)});
+            }
+        }
+        const std::string text = options_file::Serialize(db, families);
+        std::lock_guard lock(options_file_mutex_);
+        const uint64_t number = next_file_number_++;
+        char name[32];
+        std::snprintf(name, sizeof(name), "OPTIONS-%06llu", static_cast<unsigned long long>(number));
+        const auto path = dir_ / name;
+        auto tmp = path;
+        tmp += ".tmp";
+        {
+            std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+            out << text;
+            out.close();
+            if (!out) throw std::runtime_error("cannot write " + tmp.string());
+        }
+        std::filesystem::rename(tmp, path);
+        std::vector<std::filesystem::path> older;
+        std::error_code ec;
+        for (const auto& entry : std::filesystem::directory_iterator(dir_, ec)) {
+            const std::string file = entry.path().filename().string();
+            if (file.starts_with("OPTIONS-") && entry.path() != path) older.push_back(entry.path());
+        }
+        for (const auto& old : older) std::filesystem::remove(old, ec);
+    } catch (const std::exception& e) {
+        Logf(log(), "Could not write the options file: %s", e.what());
+    }
+}
+
+LoadedOptions DB::LoadLatestOptions(const std::filesystem::path& dir) {
+    std::filesystem::path newest;
+    uint64_t newest_number = 0;
+    for (const auto& entry : std::filesystem::directory_iterator(dir)) {
+        const std::string file = entry.path().filename().string();
+        if (!file.starts_with("OPTIONS-") || file.ends_with(".tmp")) continue;
+        uint64_t number = 0;
+        const auto [p, ec] = std::from_chars(file.data() + 8, file.data() + file.size(), number);
+        if (ec != std::errc() || p != file.data() + file.size()) continue;
+        if (newest.empty() || number > newest_number) {
+            newest = entry.path();
+            newest_number = number;
+        }
+    }
+    if (newest.empty()) throw std::runtime_error("no OPTIONS file in " + dir.string());
+    std::ifstream in(newest, std::ios::binary);
+    std::stringstream text;
+    text << in.rdbuf();
+    if (!in && !in.eof()) throw std::runtime_error("cannot read " + newest.string());
+    LoadedOptions loaded = options_file::Parse(text.str());
+    loaded.file = newest;
+    return loaded;
 }
 
 
@@ -387,6 +475,7 @@ std::unique_ptr<DB> DB::Open(const Options& options, const std::filesystem::path
         throw;
     }
     *db->blob_may_delete_ = true;  // from now on, unreferenced blob files go
+    db->WriteOptionsFile();
     db->StartBackgroundThread();
     return db;
 }
@@ -1192,14 +1281,16 @@ void DB::DeleteObsoleteFiles() {
     }
     // Paced deletions the last process left unfinished (SstFileManager).
     for (const auto& d : dirs) {
+        std::vector<std::filesystem::path> trash;
         std::error_code ec;
         for (const auto& entry : std::filesystem::directory_iterator(d, ec)) {
-            if (entry.path().extension() != ".trash") continue;
+            if (entry.path().extension() == ".trash") trash.push_back(entry.path());
+        }
+        for (const auto& t : trash) {
             if (sfm_) {
-                sfm_->DeleteTrash(entry.path());
+                sfm_->DeleteTrash(t);
             } else {
-                std::error_code rm;
-                std::filesystem::remove(entry.path(), rm);
+                std::filesystem::remove(t, ec);
             }
         }
     }
@@ -4143,6 +4234,12 @@ std::vector<ColumnFamilyHandle*> DB::GetColumnFamilies() const {
 // A new column family is empty: it needs no WAL older than the current one
 // (its log number), and it is durable once the manifest edit is.
 ColumnFamilyHandle* DB::CreateColumnFamily(const std::string& name, const ColumnFamilyOptions& options) {
+    ColumnFamilyHandle* handle = CreateColumnFamilyLocked(name, options);
+    WriteOptionsFile();
+    return handle;
+}
+
+ColumnFamilyHandle* DB::CreateColumnFamilyLocked(const std::string& name, const ColumnFamilyOptions& options) {
     ValidateColumnFamilyName(name);
     ValidateColumnFamily(ColumnFamilyPart(options));
     std::lock_guard writer(writer_mutex_);
@@ -4168,6 +4265,11 @@ ColumnFamilyHandle* DB::CreateColumnFamily(const std::string& name, const Column
 // all its tables; the files go once no reader (iterator, snapshot read)
 // still uses them. Its WAL data is skipped by recovery from then on.
 void DB::DropColumnFamily(ColumnFamilyHandle* column_family) {
+    DropColumnFamilyLocked(column_family);
+    WriteOptionsFile();
+}
+
+void DB::DropColumnFamilyLocked(ColumnFamilyHandle* column_family) {
     ColumnFamilyData* cfd = Cfd(column_family);
     if (cfd->id == kDefaultColumnFamilyId) {
         throw std::invalid_argument("the default column family can't be dropped");

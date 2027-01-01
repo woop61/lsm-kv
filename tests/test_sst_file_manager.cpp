@@ -2,6 +2,7 @@
 #include <gtest/gtest.h>
 
 #include "engine/db.hpp"
+#include "engine/options_file.hpp"
 #include "engine/sst_file_manager.hpp"
 #include "support/temp_dir.hpp"
 
@@ -164,4 +165,84 @@ TEST(SstFileManagerTest, LeftoverTrashIsDeletedOnOpen) {
     std::ofstream(dir.path() / "000997.sst.trash", std::ios::binary) << "x";
     auto db = DB::Open(Opts(nullptr), dir.path());  // without a manager: at once
     EXPECT_EQ(CountTrash(dir.path()), 0u);
+}
+
+// ---------------------------------------------------------------------------
+// The OPTIONS file (engine/options_file.hpp).
+
+TEST(OptionsFileTest, WrittenAtOpenAndOnChangesAndLoadsBack) {
+    ScopedTempDir dir;
+    Options o;
+    o.use_background_thread = false;
+    o.write_buffer_size = 123456;
+    o.max_open_files = 77;
+    o.table_options.block_size = 8192;
+    o.table_options.filter_type = filter::FilterType::kRibbon;
+    o.compaction.style = CompactionStyle::kUniversal;
+    o.compaction.compression_per_level = {sstable::CompressionType::kNone, sstable::CompressionType::kZstd};
+    o.compaction.bottommost_compression = sstable::CompressionType::kZstd;
+    o.memtable_bloom_size_ratio = 0.125;
+    o.periodic_work_interval = std::chrono::milliseconds(2500);
+    auto db = DB::Open(o, dir.path());
+
+    LoadedOptions loaded = DB::LoadLatestOptions(dir.path());
+    EXPECT_TRUE(loaded.unknown_keys.empty());
+    EXPECT_EQ(loaded.options.write_buffer_size, 123456u);
+    EXPECT_EQ(loaded.options.max_open_files, 77);
+    EXPECT_EQ(loaded.options.table_options.block_size, 8192u);
+    EXPECT_EQ(loaded.options.table_options.filter_type, filter::FilterType::kRibbon);
+    EXPECT_EQ(loaded.options.compaction.style, CompactionStyle::kUniversal);
+    EXPECT_EQ(loaded.options.compaction.compression_per_level, o.compaction.compression_per_level);
+    EXPECT_EQ(loaded.options.compaction.bottommost_compression, sstable::CompressionType::kZstd);
+    EXPECT_EQ(loaded.options.memtable_bloom_size_ratio, 0.125);
+    EXPECT_EQ(loaded.options.periodic_work_interval, std::chrono::milliseconds(2500));
+    EXPECT_FALSE(loaded.options.use_background_thread);
+    EXPECT_TRUE(loaded.column_families.empty());
+
+    // A changed option and a new column family show up in a newer file.
+    MutableOptions m = db->GetMutableOptions();
+    m.write_buffer_size = 654321;
+    db->SetOptions(m);
+    ColumnFamilyOptions cfo;
+    cfo.write_buffer_size = 99999;
+    cfo.compaction.style = CompactionStyle::kFifo;
+    cfo.compaction.fifo.ttl_seconds = 3600;
+    db->CreateColumnFamily("logs", cfo);
+    const LoadedOptions after = DB::LoadLatestOptions(dir.path());
+    EXPECT_GT(after.file.filename().string(), loaded.file.filename().string());
+    EXPECT_FALSE(fs::exists(loaded.file));  // older files go
+    EXPECT_EQ(after.options.write_buffer_size, 654321u);
+    ASSERT_EQ(after.column_families.size(), 1u);
+    EXPECT_EQ(after.column_families[0].name, "logs");
+    EXPECT_EQ(after.column_families[0].options.write_buffer_size, 99999u);
+    EXPECT_EQ(after.column_families[0].options.compaction.style, CompactionStyle::kFifo);
+    EXPECT_EQ(after.column_families[0].options.compaction.fifo.ttl_seconds, 3600u);
+
+    // Reopen with what was loaded.
+    db.reset();
+    db = DB::Open(after.options, dir.path(), after.column_families);
+    EXPECT_NE(db->GetColumnFamily("logs"), nullptr);
+    db.reset();
+    DB::Destroy(dir.path());
+    EXPECT_FALSE(fs::exists(dir.path()));
+}
+
+TEST(OptionsFileTest, UnknownKeysAreReportedAndBadValuesRejected) {
+    const LoadedOptions ok = options_file::Parse(
+            "# comment\r\n[DBOptions]\r\nmax_open_files=5\r\nsome_future_option=1\r\n"
+            "[CFOptions \"default\"]\ncompaction.priority=kMinOverlappingRatio\n"
+            "[CFOptions \"x\"]\nblob.enable=true\nblob.compression=snappy\n");
+    EXPECT_EQ(ok.options.max_open_files, 5);
+    EXPECT_EQ(ok.options.compaction.priority, CompactionPriority::kMinOverlappingRatio);
+    ASSERT_EQ(ok.column_families.size(), 1u);
+    EXPECT_TRUE(ok.column_families[0].options.blob.enable);
+    EXPECT_EQ(ok.column_families[0].options.blob.compression, sstable::CompressionType::kSnappy);
+    EXPECT_EQ(ok.unknown_keys, std::vector<std::string>{"some_future_option"});
+
+    EXPECT_THROW(options_file::Parse("[DBOptions]\nmax_open_files=lots\n"), std::invalid_argument);
+    EXPECT_THROW(options_file::Parse("[DBOptions]\nparanoid_checks=maybe\n"), std::invalid_argument);
+    EXPECT_THROW(options_file::Parse("max_open_files=1\n"), std::invalid_argument);  // no section
+    EXPECT_THROW(options_file::Parse("[Nope]\n"), std::invalid_argument);
+    ScopedTempDir empty;
+    EXPECT_THROW(DB::LoadLatestOptions(empty.path()), std::runtime_error);
 }

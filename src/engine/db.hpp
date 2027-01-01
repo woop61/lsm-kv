@@ -73,6 +73,8 @@ struct ColumnFamilyDescriptor {
 };
 
 // A directory for tables of deeper levels (Options::db_paths).
+struct Options;
+
 struct DbPath {
     std::filesystem::path path;
     // Tables written to this level or deeper go here (unless a later path
@@ -326,6 +328,15 @@ struct Options {
     // an I/O error at that step, handled exactly like a real one. May be
     // called from the background thread. Leave empty in production.
     std::function<void(std::string_view point)> fault_injection_hook;
+};
+
+// What DB::LoadLatestOptions read from a database's OPTIONS file
+// (engine/options_file.hpp).
+struct LoadedOptions {
+    Options options;                                    // database-wide and default column family settings
+    std::vector<ColumnFamilyDescriptor> column_families;  // the others
+    std::vector<std::string> unknown_keys;              // written by a newer build; ignored
+    std::filesystem::path file;
 };
 
 struct WriteOptions {
@@ -683,6 +694,14 @@ public:
     // Names of the column families of the (closed or open) database in
     // `dir`, "default" first. Reads the manifest only.
     static std::vector<std::string> ListColumnFamilies(const std::filesystem::path& dir);
+
+    // The settings the database last ran with, from the OPTIONS file it
+    // writes when it opens and whenever its options change or a column
+    // family comes or goes (the newest OPTIONS-NNNNNN in `dir`). Objects
+    // (merge operator, compaction filter, caches, listeners, ...) and
+    // db_paths are not stored: set them again before opening with these.
+    // Throws if there is none or it can't be parsed.
+    static LoadedOptions LoadLatestOptions(const std::filesystem::path& dir);
 
     // Read-only and secondary instances. Neither takes the directory lock
     // nor writes, renames or deletes any file (not even LOG: logging goes to
@@ -1420,6 +1439,12 @@ private:
     const std::shared_ptr<SstFileManager> sfm_ = options_.sst_file_manager;
     std::map<uint64_t, uint64_t> blob_file_sizes_;  // live blob file -> size, for sfm_ (work_mutex_)
     void ReportSpaceLocked();  // requires work_mutex_ (or recovery)
+    // Writes OPTIONS-N with the current settings and removes older ones.
+    // Advisory: a failure is logged, not thrown.
+    void WriteOptionsFile() noexcept;
+    ColumnFamilyHandle* CreateColumnFamilyLocked(const std::string& name, const ColumnFamilyOptions& options);
+    void DropColumnFamilyLocked(ColumnFamilyHandle* column_family);
+    std::mutex options_file_mutex_;  // leaf lock
     MutableOptions mutable_;
     [[nodiscard]] MutableOptions Mutable() const {
         std::lock_guard lock(mutable_mutex_);
