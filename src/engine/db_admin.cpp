@@ -105,6 +105,7 @@ RepairInfo DB::Repair(const std::filesystem::path& dir, const Options& options,
     RepairInfo info;
 
     sstable::Options table_options = options.table_options;
+    table_options.comparator = options.comparator != nullptr ? options.comparator : sstable::BytewiseComparator();
     table_options.block_cache = nullptr;
     table_options.rate_limiter = nullptr;
     if (!table_options.prefix_extractor) table_options.prefix_extractor = options.prefix_extractor;
@@ -196,7 +197,7 @@ RepairInfo DB::Repair(const std::filesystem::path& dir, const Options& options,
         meta.number = number;
         meta.file_size = table->FileSize();
         meta.column_family = cf;
-        inputs[cf].push_back(std::make_shared<const FileMeta>(FileMeta{meta, std::move(table), nullptr, nullptr}));
+        inputs[cf].push_back(std::make_shared<const FileMeta>(FileMeta{.info = meta, .pinned_table = std::move(table), .cmp = table_options.comparator}));
     };
     auto open_table = [&](const std::filesystem::path& path) {
         std::shared_ptr<const sstable::Table> table = sstable::Table::Open(path, table_options);
@@ -250,7 +251,11 @@ RepairInfo DB::Repair(const std::filesystem::path& dir, const Options& options,
         recovery.mode = WalRecoveryMode::kPointInTime;
         recovery.truncate_invalid_tail = false;
         const WalRecoveryResult result = RecoverWal(
-                path, [&](const WalRecord& r) { mems[r.column_family].Add(r.sequence, r.type, r.key, r.value); },
+                path,
+                [&](const WalRecord& r) {
+                    mems.try_emplace(r.column_family, 0, options.comparator)
+                            .first->second.Add(r.sequence, r.type, r.key, r.value);
+                },
                 recovery);
         ++info.logs_replayed;
         info.log_records += result.records_applied;
@@ -319,6 +324,7 @@ RepairInfo DB::Repair(const std::filesystem::path& dir, const Options& options,
         info.tables_written += result.outputs.size();
     }
     state.max_column_family = max_column_family;
+    state.comparator = manifest::VersionState::RecordedName(table_options.comparator);
 
     // Step 4.
     const uint64_t manifest_number = next_number++;

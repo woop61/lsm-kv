@@ -22,6 +22,7 @@ inline constexpr std::string_view kPropertiesBlockName = "properties";
 inline constexpr std::string_view kCompressionDictBlockName = "compression.dict";  // raw zstd dictionary
 
 // Properties.
+inline constexpr std::string_view kPropComparator = "kv.comparator";  // name, absent = bytewise
 inline constexpr std::string_view kPropPrefixExtractor = "kv.prefix_extractor";      // name, absent = none
 inline constexpr std::string_view kPropWholeKeyFiltering = "kv.whole_key_filtering";  // "1" or "0"
 inline constexpr std::string_view kPropNumEntries = "kv.num_entries";

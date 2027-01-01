@@ -33,8 +33,9 @@ public:
         : options_(options),
           file_(path, options.rate_limiter.get()),
           data_block_(options.block_restart_interval,
-                      options.data_block_hash_index ? std::max(options.data_block_hash_util_ratio, 0.01) : 0),
-          index_block_(1),
+                      options.data_block_hash_index ? std::max(options.data_block_hash_util_ratio, 0.01) : 0,
+                      options.comparator),
+          index_block_(1, 0, options.comparator),
           partitioned_(options.index_partition_size > 0),
           partition_filters_(partitioned_ && options.partition_filters && options.bloom_bits_per_key > 0),
           buffering_(options.compression == CompressionType::kZstd && options.zstd_dict_bytes > 0 &&
@@ -63,7 +64,7 @@ public:
     void Add(std::string_view internal_key, std::string_view value) {
         EnsureOpen();
         ParseInternalKey(internal_key);  // validates the encoding
-        if (num_entries_ > 0 && CompareInternalKeys(internal_key, last_key_) <= 0) {
+        if (num_entries_ > 0 && CompareInternalKeys(options_.comparator, internal_key, last_key_) <= 0) {
             throw std::invalid_argument("TableBuilder::Add: keys must be strictly increasing");
         }
 
@@ -129,6 +130,9 @@ public:
             metaindex.emplace(std::string(name), std::move(encoded));
         };
 
+        if (!options_.comparator->IsBytewise()) {
+            properties.emplace(std::string(kPropComparator), options_.comparator->Name());
+        }
         auto filter_properties = [&] {
             properties.emplace(std::string(kPropWholeKeyFiltering), options_.whole_key_filtering ? "1" : "0");
             if (options_.prefix_extractor) {
@@ -141,7 +145,7 @@ public:
             // them, right after the data: a reader that only wants the data
             // needs nothing past the top-level index.
             CutPartition();
-            BlockBuilder top(1);
+            BlockBuilder top(1, 0, options_.comparator);
             std::string value;
             for (const Partition& partition : partitions_) {
                 value.clear();

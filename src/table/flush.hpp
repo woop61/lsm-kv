@@ -125,8 +125,9 @@ public:
             const InternalKey first(fragments.front().begin, fragments.front().seqs.front(),
                                     ValueType::kTypeRangeDeletion);
             const InternalKey sentinel = RangeTombstoneSentinel(fragments.back().end);
-            if (meta_.num_entries == 0 || first < meta_.smallest) meta_.smallest = first;
-            if (meta_.num_entries == 0 || meta_.largest < sentinel) meta_.largest = sentinel;
+            const InternalKeyLess less{options_.comparator};
+            if (meta_.num_entries == 0 || less(first, meta_.smallest)) meta_.smallest = first;
+            if (meta_.num_entries == 0 || less(meta_.largest, sentinel)) meta_.largest = sentinel;
             for (const auto& f : fragments) meta_.max_sequence = std::max(meta_.max_sequence, f.seqs.front());
             meta_.num_range_deletions = range_tombstones_.NumTombstones();
         }
@@ -193,7 +194,7 @@ inline std::optional<FileMetaData> FlushMemTable(const MemTable& mem,
         writer.Add(EncodeInternalKey(key.user_key(), key.sequence_number(), type), value);
     }
     if (mem.HasRangeTombstones()) {
-        writer.SetRangeTombstones(FragmentedRangeTombstones(mem.RangeTombstones()));
+        writer.SetRangeTombstones(FragmentedRangeTombstones(mem.RangeTombstones(), mem.comparator()));
     }
     return writer.Finish();
 }

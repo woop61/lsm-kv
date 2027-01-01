@@ -79,6 +79,12 @@ An embedded key-value store for C++20, built as a log-structured merge tree
 - **Checkpoints and incremental backups.** `CreateCheckpoint` makes an
   openable copy with hard links. `BackupEngine` keeps verified, deduplicated
   backups and restores them.
+- **Custom key order.** `Options::comparator` sets how keys sort, for
+  reads, scans, range deletes, compaction and everything else. Bytewise is
+  the default, a reverse-bytewise order is built in, and you can write your
+  own. The order's name is stored in the manifest and in each table, so
+  opening the database with another order fails instead of returning wrong
+  answers.
 - **Tiered storage.** `db_paths` keeps the upper levels in the database
   directory and the deeper ones on other disks; every table is written where
   its level belongs.
@@ -222,6 +228,7 @@ every option and method.
 
 | Option | Default | Notes |
 |---|---|---|
+| `comparator` | bytewise | The key order: `sstable::ReverseBytewiseComparator()`, or your own subclass of [`sstable::Comparator`](src/table/comparator.hpp) (it must return 0 only for identical keys, and outlive the DB). Fixed for the life of the database: opening it with another comparator, or ingesting a table written with another one, throws `std::invalid_argument`. Not combinable with `prefix_extractor`. Older builds can't read a manifest that names a non-bytewise order. |
 | `write_buffer_size` | 4 MiB | Memtable size. Larger means fewer, bigger flushes. |
 | `memtable_bloom_size_ratio` | 0 (off) | Gives each memtable a Bloom filter of this share of `write_buffer_size` (0.02 is about 16 bits per key at 100-byte entries), so point lookups skip memtables that don't hold the key: 8x faster lookups of missing keys in a full memtable, 22% faster random reads over tables. Per column family. |
 | `block_cache_size` | 8 MiB | Cache of uncompressed data blocks. Several DBs can share one through `table_options.block_cache`. |
@@ -330,9 +337,9 @@ large compaction doesn't free gigabytes in one burst of I/O. Past
 | File | Contents |
 |---|---|
 | `NNNNNN.log` | WAL shared by every column family's memtable. CRC32-framed records; a batch is one record, and its updates of non-default families carry the family's id. Two-phase commit adds named prepare, commit and rollback records, and `wal_compression` adds compressed records (older builds can't read a WAL that has either). |
-| `NNNNNN.sst` | Sorted table: data blocks, index, then meta blocks found through a metaindex (bloom filter, range tombstones, zstd dictionary, properties such as the codec and the prefix extractor's name), and a footer. Each block is checksummed; data blocks may be compressed (with the table's dictionary, if it has one). Format v3 tables have a partitioned index (and filter) under a top-level index; v1 tables (no metaindex) are still read. |
+| `NNNNNN.sst` | Sorted table: data blocks, index, then meta blocks found through a metaindex (bloom filter, range tombstones, zstd dictionary, properties such as the codec, the prefix extractor's name and a non-bytewise comparator's name), and a footer. Each block is checksummed; data blocks may be compressed (with the table's dictionary, if it has one). Format v3 tables have a partitioned index (and filter) under a top-level index; v1 tables (no metaindex) are still read. |
 | `NNNNNN.blob` | Blob file: large values, each record checksummed and optionally compressed, with its key. Tables point into it; it is deleted once no table does. |
-| `MANIFEST-NNNNNN` | Log of version edits: column families, live tables per family and level (with creation time, blob references and, while periodic compaction and file checksums are on, write time and whole-file checksum), the oldest WAL each family still needs, sequence. |
+| `MANIFEST-NNNNNN` | Log of version edits: column families, live tables per family and level (with creation time, blob references and, while periodic compaction and file checksums are on, write time and whole-file checksum), the oldest WAL each family still needs, sequence, and the comparator's name unless it is bytewise. |
 | `<db_paths>/NNNNNN.sst` | With `db_paths`: the tables of the levels that path holds. The manifest records each table's path. |
 | `archive/NNNNNN.log` | With `wal_ttl_seconds`: WALs whose data is flushed, kept for `GetUpdatesSince` until the TTL passes. |
 | `CURRENT` | Name of the live manifest, replaced atomically. |
@@ -405,6 +412,7 @@ What the suite covers:
   families (one of them universal, one storing values in blob files with
   relocation GC), writes atomic batches across them, and
   creates and drops scratch column families while the other threads write.
+  One seed in seven keeps its keys in reverse order.
 - **Concurrency.** Parallel compactions are checked with gated background
   threads (a flush completes while a compaction is stuck; three
   compactions run at once), and with concurrent writers against a model.
@@ -412,7 +420,8 @@ What the suite covers:
   next to a TSan `db_stress`, before it is merged.
 - **Model tests.** Randomized operation sequences (including merges, range
   deletes, snapshots, flushes, compactions and reopens) are checked against
-  an in-memory model in `test_delete_range.cpp` and `test_merge.cpp`.
+  an in-memory model in `test_delete_range.cpp` and `test_merge.cpp`, and
+  under reverse and custom key orders in `test_comparator.cpp`.
 - **Fuzzing.** [`fuzz/fuzz_targets.hpp`](fuzz/fuzz_targets.hpp) fuzzes the
   WAL, SSTable, block and manifest parsers.
   - Every build runs them on thousands of deterministic mutations

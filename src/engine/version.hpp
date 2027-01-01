@@ -106,6 +106,8 @@ struct FileMeta {
     std::vector<BlobFileRef> blob_files{};
     // The file, if not in the database directory (Options::db_paths).
     std::filesystem::path file_path{};
+    // The user-key order (Options::comparator; null: bytewise).
+    const sstable::Comparator* cmp = nullptr;
 
     // The open table. Hold on to the result while reading from it: the
     // cache may close its own reference at any time.
@@ -121,8 +123,16 @@ struct FileMeta {
     [[nodiscard]] bool largest_is_exclusive() const { return sstable::IsRangeTombstoneSentinel(info.largest); }
     // Whether no key of the table is >= `key` (the table lies before it).
     [[nodiscard]] bool EndsBefore(std::string_view key) const {
-        const std::string_view largest = largest_user_key();
-        return largest < key || (largest == key && largest_is_exclusive());
+        const int c = sstable::CompareUserKeys(cmp, largest_user_key(), key);
+        return c < 0 || (c == 0 && largest_is_exclusive());
+    }
+    // Whether every key of the table is > `key` (the table lies after it).
+    [[nodiscard]] bool StartsAfter(std::string_view key) const {
+        return sstable::CompareUserKeys(cmp, smallest_user_key(), key) > 0;
+    }
+    // Whether the table's first key is >= `key` (nothing of it lies before).
+    [[nodiscard]] bool StartsAtOrAfter(std::string_view key) const {
+        return sstable::CompareUserKeys(cmp, smallest_user_key(), key) >= 0;
     }
 };
 using FileRef = std::shared_ptr<const FileMeta>;
@@ -131,9 +141,10 @@ using FileRef = std::shared_ptr<const FileMeta>;
 using KeyBound = std::optional<std::string_view>;
 
 // Does [smallest, largest] intersect [begin, end] (all inclusive)?
-inline bool RangeOverlaps(std::string_view smallest, std::string_view largest, KeyBound begin, KeyBound end) {
-    if (begin && largest < *begin) return false;
-    if (end && smallest > *end) return false;
+inline bool RangeOverlaps(std::string_view smallest, std::string_view largest, KeyBound begin, KeyBound end,
+                          const sstable::Comparator* cmp) {
+    if (begin && sstable::CompareUserKeys(cmp, largest, *begin) < 0) return false;
+    if (end && sstable::CompareUserKeys(cmp, smallest, *end) > 0) return false;
     return true;
 }
 
@@ -152,7 +163,7 @@ public:
                 LookupMemo* memo = nullptr) const {
         const std::string_view key = state.key();
         for (const FileRef& f : levels[0]) {
-            if (key < f->smallest_user_key() || f->EndsBefore(key)) continue;
+            if (f->StartsAfter(key) || f->EndsBefore(key)) continue;
             if (Probe(*f, state, fill_cache, row_cache, memo)) return;
         }
         for (int level = 1; level < kNumLevels; ++level) {
@@ -180,7 +191,7 @@ public:
                                          });
         };
         for (const FileRef& f : levels[0]) {
-            if (key < f->smallest_user_key() || f->EndsBefore(key)) continue;
+            if (f->StartsAfter(key) || f->EndsBefore(key)) continue;
             if (probe(*f)) return newest;
         }
         for (int level = 1; level < kNumLevels; ++level) {
@@ -207,7 +218,7 @@ public:
         const auto& files = levels[static_cast<size_t>(level)];
         auto it = std::lower_bound(files.begin(), files.end(), key,
                                    [](const FileRef& f, std::string_view k) { return f->EndsBefore(k); });
-        if (it == files.end() || key < (*it)->smallest_user_key()) return nullptr;
+        if (it == files.end() || (*it)->StartsAfter(key)) return nullptr;
         return &*it;
     }
 
@@ -215,7 +226,7 @@ public:
     [[nodiscard]] std::vector<FileRef> Overlapping(int level, KeyBound begin, KeyBound end) const {
         std::vector<FileRef> out;
         for (const FileRef& f : levels[static_cast<size_t>(level)]) {
-            if (RangeOverlaps(f->smallest_user_key(), f->largest_user_key(), begin, end)) out.push_back(f);
+            if (RangeOverlaps(f->smallest_user_key(), f->largest_user_key(), begin, end, f->cmp)) out.push_back(f);
         }
         return out;
     }
@@ -225,7 +236,7 @@ public:
     [[nodiscard]] bool RangeMayExistBelow(int level, std::string_view begin, std::string_view end) const {
         for (int l = level + 1; l < kNumLevels; ++l) {
             for (const FileRef& f : levels[static_cast<size_t>(l)]) {
-                if (!f->EndsBefore(begin) && f->smallest_user_key() < end) return true;
+                if (!f->EndsBefore(begin) && !f->StartsAtOrAfter(end)) return true;
             }
         }
         return false;
@@ -292,7 +303,7 @@ public:
         for (int level = 1; level < kNumLevels; ++level) {
             auto& files = levels[static_cast<size_t>(level)];
             std::sort(files.begin(), files.end(), [](const FileRef& a, const FileRef& b) {
-                return a->smallest_user_key() < b->smallest_user_key();
+                return sstable::CompareUserKeys(a->cmp, a->smallest_user_key(), b->smallest_user_key()) < 0;
             });
             for (size_t i = 1; i < files.size(); ++i) {
                 // Disjoint: the previous table ends before this one starts

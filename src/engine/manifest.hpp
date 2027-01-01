@@ -19,6 +19,7 @@
 #include "engine/posix_io.hpp"
 #include "engine/crc32.hpp"
 #include "engine/version_edit.hpp"
+#include "table/comparator.hpp"
 
 #include <cerrno>
 #include <algorithm>
@@ -29,6 +30,7 @@
 #include <filesystem>
 #include <map>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -162,6 +164,8 @@ struct VersionState {
     std::map<uint64_t, TableFileInfo> files;  // live tables (all column families) by file number
     std::map<uint32_t, ColumnFamily> column_families;  // live ones other than the default
     uint32_t max_column_family = 0;
+    // Options::comparator's name; empty = the bytewise one (never recorded).
+    std::string comparator;
 
     // WALs older than this hold nothing that isn't in a table.
     [[nodiscard]] uint64_t MinLogNumber() const {
@@ -176,6 +180,20 @@ struct VersionState {
     }
     [[nodiscard]] bool HasColumnFamily(uint32_t id) const { return id == 0 || column_families.contains(id); }
 
+    // What `comparator` holds for `cmp`: nothing for the bytewise order.
+    static std::string RecordedName(const sstable::Comparator* cmp) {
+        const std::string_view name = cmp->Name();
+        return name == sstable::BytewiseComparator()->Name() ? std::string() : std::string(name);
+    }
+    // Throws std::invalid_argument unless the database was created with
+    // `cmp`'s key order: its tables are sorted by it.
+    void CheckComparator(const sstable::Comparator* cmp) const {
+        if (comparator == RecordedName(cmp)) return;
+        const std::string recorded = comparator.empty() ? std::string(sstable::BytewiseComparator()->Name()) : comparator;
+        throw std::invalid_argument("the database was created with comparator " + recorded + ", not " +
+                                    std::string(cmp->Name()));
+    }
+
     // Applies `edit` on top of this state. Throws ManifestCorruptionError if
     // the edit is inconsistent with the state.
     void Apply(const VersionEdit& edit) {
@@ -183,6 +201,12 @@ struct VersionState {
         if (edit.next_file_number) next_file_number = *edit.next_file_number;
         if (edit.last_sequence) last_sequence = *edit.last_sequence;
         if (edit.max_column_family) max_column_family = std::max(max_column_family, *edit.max_column_family);
+        if (edit.comparator) {
+            if (!comparator.empty() && comparator != *edit.comparator) {
+                throw ManifestCorruptionError("comparator changes from " + comparator + " to " + *edit.comparator);
+            }
+            comparator = *edit.comparator;
+        }
         for (const auto& [id, name] : edit.added_column_families) {
             if (HasColumnFamily(id)) {
                 throw ManifestCorruptionError("column family " + std::to_string(id) + " added twice");
@@ -227,6 +251,7 @@ struct VersionState {
         edit.next_file_number = next_file_number;
         edit.last_sequence = last_sequence;
         if (max_column_family > 0) edit.max_column_family = max_column_family;
+        if (!comparator.empty()) edit.comparator = comparator;
         for (const auto& [id, cf] : column_families) {
             edit.added_column_families.emplace(id, cf.name);
             edit.column_family_log_numbers.emplace(id, cf.log_number);

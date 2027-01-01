@@ -108,6 +108,8 @@ Options WithBlockCache(Options options) {
     if (!options.table_options.prefix_extractor) {
         options.table_options.prefix_extractor = options.prefix_extractor;
     }
+    if (options.comparator == nullptr) options.comparator = sstable::BytewiseComparator();
+    options.table_options.comparator = options.comparator;
     // Flushes use table_options: the limiter only belongs to compaction.
     if (!options.rate_limiter) options.rate_limiter = options.table_options.rate_limiter;
     options.table_options.rate_limiter.reset();
@@ -426,6 +428,11 @@ void ValidateOpen(const Options& options, const std::vector<ColumnFamilyDescript
     if (options.max_open_files <= 0) {
         throw std::invalid_argument("max_open_files must be > 0");
     }
+    if (options.comparator != nullptr && !options.comparator->IsBytewise() &&
+        (options.prefix_extractor || options.table_options.prefix_extractor)) {
+        // Keys sharing a prefix are one run only in the bytewise order.
+        throw std::invalid_argument("prefix_extractor needs the bytewise comparator");
+    }
     if (!sstable::CompressionSupported(options.table_options.compression)) {
         throw std::invalid_argument(std::string("compression '") +
                                     sstable::CompressionName(options.table_options.compression) +
@@ -566,6 +573,7 @@ DB::LoadedState DB::LoadState(const std::map<uint64_t, FileRef>& open_tables) co
     s.manifest_name = *current;
     const manifest::ReadResult read = manifest::ReadManifest(dir_ / *current);  // a torn tail is skipped
     s.state = read.state;
+    s.state.CheckComparator(cmp_);
     SequenceNumber last = s.state.last_sequence;
 
     s.versions[kDefaultColumnFamilyId] = std::make_shared<Version>();
@@ -577,7 +585,7 @@ DB::LoadedState DB::LoadState(const std::map<uint64_t, FileRef>& open_tables) co
         } else if (mode_ == OpenMode::kSecondary) {
             std::shared_ptr<const sstable::Table> table =
                     sstable::Table::Open(FindTableFile(info), options_.table_options);
-            f = std::make_shared<const FileMeta>(FileMeta{info, std::move(table), nullptr, nullptr, BlobFilesFor(info)});
+            f = std::make_shared<const FileMeta>(FileMeta{.info = info, .pinned_table = std::move(table), .blob_files = BlobFilesFor(info), .cmp = cmp_});
         } else {
             f = OpenTable(info);  // never marked obsolete here, so never deleted
         }
@@ -779,7 +787,7 @@ FileRef DB::OpenTable(const TableFileInfo& info) const {
     (void)table_cache_->Get(info.number, path);
     return std::make_shared<const FileMeta>(FileMeta{info, nullptr, table_cache_,
                                                      std::make_shared<TableFileLifetime>(path, info.number, table_cache_, sfm_),
-                                                     BlobFilesFor(info), path});
+                                                     BlobFilesFor(info), path, cmp_});
 }
 
 std::vector<BlobFileRef> DB::BlobFilesFor(const TableFileInfo& info) const {
@@ -937,6 +945,7 @@ void DB::Recover() {
         // are all >= log_number 0 and get replayed below).
         manifest::VersionState initial;
         initial.next_file_number = max_seen + 2;
+        initial.comparator = manifest::VersionState::RecordedName(cmp_);
         const uint64_t number = max_seen + 1;
         {
             manifest::Writer writer_file(manifest::ManifestFileName(dir_, number));
@@ -948,6 +957,7 @@ void DB::Recover() {
         max_seen = number;
     }
     const manifest::ReadResult read = manifest::ReadManifest(dir_ / *current);
+    read.state.CheckComparator(cmp_);
     std::unique_lock work(work_mutex_);
     version_ = read.state;
     next_file_number_ = std::max({version_.next_file_number, max_seen + 1, uint64_t{1}});
@@ -1044,7 +1054,7 @@ void DB::Recover() {
                         ++skipped;
                         return;
                     }
-                    mems[r.column_family].Add(r.sequence, r.type, r.key, r.value);
+                    mems.try_emplace(r.column_family, 0, cmp_).first->second.Add(r.sequence, r.type, r.key, r.value);
                 },
                 recovery, &markers);
         Logf(log(), "Recovery: replayed WAL #%llu: %llu records (%llu skipped), %llu bytes dropped%s",
@@ -2711,7 +2721,7 @@ void DB::DeleteRange(const WriteOptions& options, ColumnFamilyHandle* column_fam
                      std::string_view end) {
     const ColumnFamilyData* cfd = Cfd(column_family);
     CheckSizes(begin, end);
-    if (begin > end) throw std::invalid_argument("DeleteRange: begin > end");
+    if (sstable::CompareUserKeys(cmp_, begin, end) > 0) throw std::invalid_argument("DeleteRange: begin > end");
     if (begin == end) return;
     WriteBatch batch;
     batch.DeleteRange(&cfd->handle, begin, end);
@@ -2842,7 +2852,8 @@ std::vector<std::optional<std::string>> DB::MultiGet(const ReadOptions& options,
     const ReadView view = GetReadView(options, cfd);
     std::vector<size_t> order(keys.size());
     for (size_t i = 0; i < order.size(); ++i) order[i] = i;
-    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return keys[a] < keys[b]; });
+    std::sort(order.begin(), order.end(),
+              [&](size_t a, size_t b) { return sstable::CompareUserKeys(cmp_, keys[a], keys[b]) < 0; });
     LookupMemo memo;  // in key order, neighbours often share a data block
     for (size_t n = 0; n < order.size(); ++n) {
         const size_t i = order[n];
@@ -2863,7 +2874,7 @@ std::unique_ptr<DBIterator> DB::NewIterator(const ReadOptions& options, ColumnFa
     const ColumnFamilyData& cfd = *Cfd(column_family);
     ReadView view = GetReadView(options, cfd);
     auto it = NewDBIterator(view.memtables, view.version, view.snapshot, options.lower_bound, options.upper_bound,
-                            options.fill_cache, options_.table_options.prefix_extractor, options.prefix_same_as_start,
+                            cmp_, options.fill_cache, options_.table_options.prefix_extractor, options.prefix_same_as_start,
                             cfd.options.merge_operator, &blob_resolver_, options.readahead_size);
     if (!options.snapshot) {
         it->SetRefresher([alive = std::weak_ptr<const DB* const>(alive_), options, column_family] {
@@ -3095,7 +3106,8 @@ void DB::RunCompactionLocked(std::unique_lock<std::mutex>& work, ColumnFamilyDat
         edit.AddFile(moved);
         const FileMeta& source = *c.inputs[0][0];
         added.push_back(std::make_shared<const FileMeta>(
-                FileMeta{moved, source.pinned_table, source.table_cache, source.lifetime, source.blob_files}));
+                FileMeta{moved, source.pinned_table, source.table_cache, source.lifetime, source.blob_files,
+                         source.file_path, source.cmp}));
     } else {
         // Step 1.
         const std::shared_ptr<const Version> base = cfd.current;
@@ -3442,9 +3454,11 @@ IngestInfo DB::IngestExternalFiles(ColumnFamilyHandle* column_family, const std:
     }
     std::vector<size_t> order(inputs.size());
     for (size_t i = 0; i < order.size(); ++i) order[i] = i;
-    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return inputs[a].smallest < inputs[b].smallest; });
+    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        return sstable::CompareUserKeys(cmp_, inputs[a].smallest, inputs[b].smallest) < 0;
+    });
     for (size_t i = 1; i < order.size(); ++i) {
-        if (inputs[order[i - 1]].largest >= inputs[order[i]].smallest) {
+        if (sstable::CompareUserKeys(cmp_, inputs[order[i - 1]].largest, inputs[order[i]].smallest) >= 0) {
             throw std::invalid_argument("cannot ingest overlapping files: " + inputs[order[i - 1]].path.string() +
                                         " and " + inputs[order[i]].path.string());
         }
@@ -3574,7 +3588,7 @@ DeleteFilesInfo DB::DeleteFilesInRange(ColumnFamilyHandle* column_family, std::s
     ThrowIfNotWritable();
     ColumnFamilyData& cfd = *Cfd(column_family);
     CheckSizes(begin, end);
-    if (begin > end) throw std::invalid_argument("DeleteFilesInRange: begin > end");
+    if (sstable::CompareUserKeys(cmp_, begin, end) > 0) throw std::invalid_argument("DeleteFilesInRange: begin > end");
     DeleteFilesInfo info;
     if (begin == end) return info;
 
@@ -3609,8 +3623,9 @@ DeleteFilesInfo DB::DeleteFilesInRange(ColumnFamilyHandle* column_family, std::s
             const std::string_view largest = f->info.largest.user_key();
             // A largest key that is a range tombstone's sentinel is
             // exclusive: the table ends just before it.
-            const bool below_end = largest < end || (largest == end && f->largest_is_exclusive());
-            if (smallest >= begin && below_end && f->info.max_sequence <= newest) {
+            const int vs_end = sstable::CompareUserKeys(cmp_, largest, end);
+            const bool below_end = vs_end < 0 || (vs_end == 0 && f->largest_is_exclusive());
+            if (sstable::CompareUserKeys(cmp_, smallest, begin) >= 0 && below_end && f->info.max_sequence <= newest) {
                 edit.DeleteFile(f->info.number);
                 dropped.push_back(f);
             }
@@ -3660,16 +3675,16 @@ std::vector<uint64_t> DB::GetApproximateSizes(
     out.reserve(ranges.size());
     for (const auto& [begin, end] : ranges) {
         uint64_t total = 0;
-        if (begin && end && *begin >= *end) {
+        if (begin && end && sstable::CompareUserKeys(cmp_, *begin, *end) >= 0) {
             out.push_back(0);
             continue;
         }
         for (const auto& level : version->levels) {
             for (const FileRef& f : level) {
-                if (end && f->smallest_user_key() >= *end) continue;
+                if (end && f->StartsAtOrAfter(*end)) continue;
                 if (begin && f->EndsBefore(*begin)) continue;
-                const bool starts_inside = !begin || f->smallest_user_key() >= *begin;
-                const bool ends_inside = !end || f->largest_user_key() < *end;
+                const bool starts_inside = !begin || f->StartsAtOrAfter(*begin);
+                const bool ends_inside = !end || sstable::CompareUserKeys(cmp_, f->largest_user_key(), *end) < 0;
                 if (starts_inside && ends_inside) {
                     total += f->info.file_size;
                     continue;

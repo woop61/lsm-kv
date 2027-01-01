@@ -6,6 +6,8 @@
 #include <cstring>
 #include <compare>
 
+#include "table/comparator.hpp"
+
 enum class ValueType : uint8_t {
     kTypeDeletion = 0x00,
     kTypeValue = 0x01,
@@ -83,7 +85,8 @@ public:
     [[nodiscard]] SequenceNumber sequence_number() const noexcept { return sequence_number_; }
     [[nodiscard]] ValueType type() const noexcept { return type_; }
 
-    // Comparator for SkipList:
+    // The bytewise order only (tests); the engine compares through
+    // InternalKeyLess, which follows Options::comparator:
     // 1. user_key in ascending order
     // 2. sequence_number in descending order (more recent entries come first)
     // 3. type in descending order (same rule as LevelDB's packed seq|type tag),
@@ -108,4 +111,16 @@ private:
     std::string user_key_;
     SequenceNumber sequence_number_;
     ValueType type_;
+};
+
+// InternalKey order under a user-key comparator (null: bytewise, the same
+// as InternalKey::operator<).
+struct InternalKeyLess {
+    const sstable::Comparator* cmp = nullptr;
+    bool operator()(const InternalKey& a, const InternalKey& b) const {
+        const int r = sstable::CompareUserKeys(cmp, a.user_key(), b.user_key());
+        if (r != 0) return r < 0;
+        if (a.sequence_number() != b.sequence_number()) return a.sequence_number() > b.sequence_number();
+        return static_cast<uint8_t>(a.type()) > static_cast<uint8_t>(b.type());
+    }
 };

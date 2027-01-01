@@ -48,7 +48,7 @@ TEST(InternalKeyFormatTest, ComparatorMatchesMemTableOrdering) {
     std::vector<std::string> encoded;
     for (const auto& k : keys) encoded.push_back(EncodeInternalKey(k));
     std::sort(encoded.begin(), encoded.end(), [](const std::string& x, const std::string& y) {
-        return CompareInternalKeys(x, y) < 0;
+        return CompareInternalKeys(BytewiseComparator(), x, y) < 0;
     });
 
     ASSERT_EQ(encoded.size(), by_memtable.size());
@@ -58,9 +58,9 @@ TEST(InternalKeyFormatTest, ComparatorMatchesMemTableOrdering) {
 }
 
 TEST(InternalKeyFormatTest, NewerVersionSortsFirst) {
-    EXPECT_LT(CompareInternalKeys(EncodeInternalKey("k", 5, ValueType::kTypeValue),
+    EXPECT_LT(CompareInternalKeys(BytewiseComparator(), EncodeInternalKey("k", 5, ValueType::kTypeValue),
                                   EncodeInternalKey("k", 4, ValueType::kTypeValue)), 0);
-    EXPECT_EQ(CompareInternalKeys(EncodeInternalKey("k", 5, ValueType::kTypeValue),
+    EXPECT_EQ(CompareInternalKeys(BytewiseComparator(), EncodeInternalKey("k", 5, ValueType::kTypeValue),
                                   EncodeInternalKey("k", 5, ValueType::kTypeValue)), 0);
 }
 

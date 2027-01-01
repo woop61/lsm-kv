@@ -140,6 +140,13 @@ public:
         };
         if (auto props = block(kPropertiesBlockName)) {
             table->properties_ = DecodeMetaBlock(*props);
+            auto cmp = table->properties_.find(kPropComparator);
+            const std::string_view recorded =
+                    cmp == table->properties_.end() ? BytewiseComparator()->Name() : std::string_view(cmp->second);
+            if (recorded != table->options_.comparator->Name()) {
+                throw std::invalid_argument("table " + path.string() + " is sorted by " + std::string(recorded) +
+                                            ", not " + table->options_.comparator->Name());
+            }
         }
         if (auto dict = block(kCompressionDictBlockName)) {
             table->dictionary_ = std::make_unique<ZstdDictDecompressor>(*dict);
@@ -159,7 +166,7 @@ public:
                                             prefix->second == table->options_.prefix_extractor->Name();
         }
         if (auto range_del = block(kRangeDelBlockName)) {
-            auto tombstones = FragmentedRangeTombstones::Decode(*range_del);
+            auto tombstones = FragmentedRangeTombstones::Decode(*range_del, table->options_.comparator);
             if (!tombstones.empty()) {
                 table->range_tombstones_ = std::make_shared<const FragmentedRangeTombstones>(std::move(tombstones));
             }
@@ -232,7 +239,7 @@ public:
         std::string previous;
         if (partitioned_index_) {
             // Partitions and filter partitions, checksums verified.
-            auto top = index_block_->NewIterator();
+            auto top = index_block_->NewIterator(options_.comparator);
             for (top.SeekToFirst(); top.Valid(); top.Next()) {
                 std::string_view input = top.value();
                 (void)Block(ReadBlock(BlockHandle::DecodeFrom(input), true));
@@ -244,10 +251,10 @@ public:
             std::string_view handle_input = index.value();
             const BlockHandle handle = BlockHandle::DecodeFrom(handle_input);
             const Block block(ReadBlock(handle, /*verify=*/true));
-            auto it = block.NewIterator();
+            auto it = block.NewIterator(options_.comparator);
             for (it.SeekToFirst(); it.Valid(); it.Next()) {
                 (void)ParseInternalKey(it.key());  // throws on a malformed key
-                if (entries > 0 && CompareInternalKeys(previous, it.key()) >= 0) {
+                if (entries > 0 && CompareInternalKeys(options_.comparator, previous, it.key()) >= 0) {
                     throw CorruptionError("keys out of order in " + file_->path().string());
                 }
                 previous.assign(it.key());
@@ -281,12 +288,12 @@ public:
         }
         const std::string target =
                 EncodeInternalKey(user_key, std::min(snapshot, kMaxSequenceNumber), kValueTypeForSeek);
-        if (memo != nullptr && memo->block != nullptr && CompareInternalKeys(target, memo->last_target) >= 0 &&
-            CompareInternalKeys(target, memo->limit) <= 0) {
+        if (memo != nullptr && memo->block != nullptr && CompareInternalKeys(options_.comparator, target, memo->last_target) >= 0 &&
+            CompareInternalKeys(options_.comparator, target, memo->limit) <= 0) {
             // The first entry >= target is in the remembered block.
             PerfCount(&PerfContext::block_memo_hits);
             memo->last_target = target;
-            auto bit = memo->block->NewIterator();
+            auto bit = memo->block->NewIterator(options_.comparator);
             if (!bit.SeekForGet(target)) return false;
             for (; bit.Valid(); bit.Next()) {
                 const ParsedInternalKey parsed = ParseInternalKey(bit.key());
@@ -296,7 +303,7 @@ public:
             // The key's versions go on in the next blocks.
             Iterator it(this, fill_cache);
             it.Seek(memo->limit);
-            while (it.Valid() && CompareInternalKeys(it.key(), memo->limit) <= 0) it.Next();
+            while (it.Valid() && CompareInternalKeys(options_.comparator, it.key(), memo->limit) <= 0) it.Next();
             for (; it.Valid(); it.Next()) {
                 const ParsedInternalKey parsed = ParseInternalKey(it.key());
                 if (parsed.user_key != user_key) return false;
@@ -340,7 +347,7 @@ public:
                 if (extractor == nullptr || !extractor->InDomain(user_key)) return true;
                 probe = extractor->Transform(user_key);
             }
-            auto top = index_block_->NewIterator();
+            auto top = index_block_->NewIterator(options_.comparator);
             top.Seek(EncodeInternalKey(user_key, kMaxSequenceNumber, kValueTypeForSeek));
             if (!top.Valid()) return false;
             return PartitionMayMatch(top.value(), probe);
@@ -360,7 +367,7 @@ public:
     [[nodiscard]] bool PrefixMayMatch(std::string_view prefix) const {
         if (MatchingPrefixExtractor() == nullptr) return true;
         if (partitioned_filter_) {
-            auto top = index_block_->NewIterator();
+            auto top = index_block_->NewIterator(options_.comparator);
             for (top.Seek(EncodeInternalKey(prefix, kMaxSequenceNumber, kValueTypeForSeek)); top.Valid();
                  top.Next()) {
                 if (PartitionMayMatch(top.value(), prefix)) return true;
@@ -402,7 +409,7 @@ public:
     class IndexIterator {
     public:
         IndexIterator(const Table* table, bool fill_cache)
-            : table_(table), top_(table->index_block_->NewIterator()), fill_cache_(fill_cache) {}
+            : table_(table), top_(table->index_block_->NewIterator(table->options_.comparator)), fill_cache_(fill_cache) {}
 
         [[nodiscard]] bool Valid() const noexcept {
             return table_->partitioned_index_ ? part_iter_ && part_iter_->Valid() : top_.Valid();
@@ -451,7 +458,7 @@ public:
             if (!top_.Valid()) return;
             std::string_view input = top_.value();
             partition_ = table_->ReadMetaBlock(BlockHandle::DecodeFrom(input), fill_cache_);
-            part_iter_.emplace(partition_->NewIterator());
+            part_iter_.emplace(partition_->NewIterator(table_->options_.comparator));
         }
         void SkipEmptyForward() {
             while (part_iter_ && !part_iter_->Valid()) {
@@ -557,7 +564,7 @@ public:
             std::string_view handle_input = index_iter_.value();
             const BlockHandle handle = BlockHandle::DecodeFrom(handle_input);
             data_block_ = table_->ReadDataBlock(handle, fill_cache_, limiter_, &readahead_);
-            data_iter_.emplace(data_block_->NewIterator());
+            data_iter_.emplace(data_block_->NewIterator(table_->options_.comparator));
         }
 
         void SkipEmptyDataBlocksForward() {
@@ -697,7 +704,7 @@ private:
         (void)BlockHandle::DecodeFrom(top_value);
         const BlockHandle filter_handle = BlockHandle::DecodeFrom(top_value);
         const auto block = ReadMetaBlock(filter_handle, /*fill_cache=*/true);
-        auto it = block->NewIterator();
+        auto it = block->NewIterator(options_.comparator);
         it.SeekToFirst();
         if (!it.Valid() || it.value().empty()) return true;
         return filter::KeyMayMatch(probe, it.value());

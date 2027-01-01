@@ -40,7 +40,11 @@ public:
         std::optional<std::string> entity;  // kPut by PutEntity: the encoded columns
         std::vector<std::string> operands;  // after the Put/Delete, oldest first
     };
-    using Index = std::map<std::string, Entry, std::less<>>;
+    // In the database's key order (see Options::comparator).
+    using Index = std::map<std::string, Entry, sstable::UserKeyLess>;
+
+    // `cmp` must be the database's comparator (Transaction passes it).
+    explicit WriteBatchWithIndex(const sstable::Comparator* cmp = sstable::BytewiseComparator()) : cmp_(cmp) {}
 
     void Put(std::string_view key, std::string_view value) { Put(nullptr, key, value); }
     void Delete(std::string_view key) { Delete(nullptr, key); }
@@ -50,7 +54,7 @@ public:
 
     void Put(const ColumnFamilyHandle* cf, std::string_view key, std::string_view value) {
         batch_.Put(cf, key, value);
-        Entry& e = indexes_[Id(cf)][std::string(key)];
+        Entry& e = IndexFor(cf)[std::string(key)];
         e.kind = Entry::Kind::kPut;
         e.value.assign(value);
         e.entity.reset();
@@ -63,7 +67,7 @@ public:
     void PutEntity(const ColumnFamilyHandle* cf, std::string_view key, const WideColumns& columns) {
         std::string encoded = EncodeWideColumns(columns);
         batch_.PutEntity(cf, key, columns);
-        Entry& e = indexes_[Id(cf)][std::string(key)];
+        Entry& e = IndexFor(cf)[std::string(key)];
         e.kind = Entry::Kind::kPut;
         e.value.assign(DefaultColumnOf(encoded));
         e.entity = std::move(encoded);
@@ -72,7 +76,7 @@ public:
 
     void Delete(const ColumnFamilyHandle* cf, std::string_view key) {
         batch_.Delete(cf, key);
-        Entry& e = indexes_[Id(cf)][std::string(key)];
+        Entry& e = IndexFor(cf)[std::string(key)];
         e.kind = Entry::Kind::kDelete;
         e.value.clear();
         e.entity.reset();
@@ -82,7 +86,7 @@ public:
     // Reads through the index see it as a Delete (see DB::SingleDelete).
     void SingleDelete(const ColumnFamilyHandle* cf, std::string_view key) {
         batch_.SingleDelete(cf, key);
-        Entry& e = indexes_[Id(cf)][std::string(key)];
+        Entry& e = IndexFor(cf)[std::string(key)];
         e.kind = Entry::Kind::kDelete;
         e.value.clear();
         e.entity.reset();
@@ -91,7 +95,7 @@ public:
 
     void Merge(const ColumnFamilyHandle* cf, std::string_view key, std::string_view operand) {
         batch_.Merge(cf, key, operand);
-        indexes_[Id(cf)][std::string(key)].operands.emplace_back(operand);  // a new entry starts as kMergeOnly
+        IndexFor(cf)[std::string(key)].operands.emplace_back(operand);  // a new entry starts as kMergeOnly
     }
 
     void Clear() {
@@ -182,6 +186,11 @@ private:
     static uint32_t Id(const ColumnFamilyHandle* cf) { return cf == nullptr ? kDefaultColumnFamilyId : cf->id(); }
 
     WriteBatch batch_;
+    Index& IndexFor(const ColumnFamilyHandle* cf) {
+        return indexes_.try_emplace(Id(cf), sstable::UserKeyLess{cmp_}).first->second;
+    }
+
+    const sstable::Comparator* cmp_;
     std::map<uint32_t, Index> indexes_;
 };
 
@@ -190,7 +199,7 @@ private:
 class WriteBatchWithIndex::Iterator {
 public:
     Iterator(std::unique_ptr<DBIterator> base, Index delta, std::shared_ptr<const MergeOperator> op)
-        : base_(std::move(base)), delta_(std::move(delta)), op_(std::move(op)) {}
+        : base_(std::move(base)), delta_(std::move(delta)), op_(std::move(op)), cmp_(delta_.key_comp().cmp) {}
 
     [[nodiscard]] bool Valid() const noexcept { return valid_; }
     [[nodiscard]] std::string_view key() const { return key_; }
@@ -230,7 +239,7 @@ public:
         if (!forward_) {
             base_->Seek(current);
         }
-        while (base_->Valid() && base_->key() <= current) base_->Next();
+        while (base_->Valid() && Compare(base_->key(), current) <= 0) base_->Next();
         d_ = delta_.upper_bound(current);
         ResolveForward();
     }
@@ -239,12 +248,16 @@ public:
         if (forward_) {
             base_->SeekForPrev(current);
         }
-        while (base_->Valid() && base_->key() >= current) base_->Prev();
+        while (base_->Valid() && Compare(base_->key(), current) >= 0) base_->Prev();
         PositionDeltaAtOrBefore(current, /*inclusive=*/false);
         ResolveBackward();
     }
 
 private:
+    [[nodiscard]] int Compare(std::string_view a, std::string_view b) const {
+        return sstable::CompareUserKeys(cmp_, a, b);
+    }
+
     // d_ = last entry <= (or <) target; "none" is d_backward_end_.
     void PositionDeltaAtOrBefore(std::string_view target, bool inclusive) {
         auto it = inclusive ? delta_.upper_bound(target) : delta_.lower_bound(target);
@@ -268,7 +281,7 @@ private:
                 valid_ = false;
                 return;
             }
-            if (has_delta && (!has_base || d_->first <= base_->key())) {
+            if (has_delta && (!has_base || Compare(d_->first, base_->key()) <= 0)) {
                 const bool same = has_base && base_->key() == d_->first;
                 if (Take(*d_, same)) return;
                 ++d_;  // deleted by the batch
@@ -289,7 +302,7 @@ private:
                 valid_ = false;
                 return;
             }
-            if (has_delta && (!has_base || d_->first >= base_->key())) {
+            if (has_delta && (!has_base || Compare(d_->first, base_->key()) >= 0)) {
                 const bool same = has_base && base_->key() == d_->first;
                 if (Take(*d_, same)) return;
                 if (d_ == delta_.begin()) {
@@ -335,6 +348,7 @@ private:
     std::unique_ptr<DBIterator> base_;
     Index delta_;
     std::shared_ptr<const MergeOperator> op_;
+    const sstable::Comparator* cmp_;
     Index::const_iterator d_ = delta_.end();
     bool d_backward_end_ = false;  // backward: no batch entry left
     bool forward_ = true;
@@ -350,8 +364,10 @@ inline std::unique_ptr<WriteBatchWithIndex::Iterator> WriteBatchWithIndex::NewIt
         const std::optional<std::string>& upper_bound, std::shared_ptr<const MergeOperator> op,
         const ColumnFamilyHandle* cf) const {
     const Index& index = GetIndex(cf);
-    Index delta;
+    Index delta(sstable::UserKeyLess{cmp_});
     auto it = lower_bound ? index.lower_bound(*lower_bound) : index.begin();
-    for (; it != index.end() && (!upper_bound || it->first < *upper_bound); ++it) delta.insert(*it);
+    for (; it != index.end() && (!upper_bound || sstable::CompareUserKeys(cmp_, it->first, *upper_bound) < 0); ++it) {
+        delta.insert(*it);
+    }
     return std::make_unique<Iterator>(std::move(base), std::move(delta), std::move(op));
 }

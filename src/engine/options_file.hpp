@@ -15,7 +15,7 @@
 //   ...
 //
 // Only plain values are written: objects (merge operator, compaction
-// filter, prefix extractor, caches, rate limiter, listeners, logger, clock,
+// filter, prefix extractor, a custom comparator (only its name is kept), caches, rate limiter, listeners, logger, clock,
 // managers) and db_paths are not, and the loaded options leave them at
 // their defaults; set them again before opening. Unknown keys (from a newer
 // build) are reported, not rejected; a malformed value is an error.
@@ -226,6 +226,19 @@ std::vector<Field<T>> ColumnFamilyFields() {
 inline std::vector<Field<Options>> DbFields() {
     using O = Options;
     return {
+            // The key order by name: the built-in ones load back, a custom
+            // one leaves the default, so Open reports the mismatch until the
+            // program sets it again.
+            Field<O>{"comparator",
+                     [](const O& o) {
+                         return std::string((o.comparator ? o.comparator : sstable::BytewiseComparator())->Name());
+                     },
+                     [](O& o, std::string_view v) {
+                         for (const sstable::Comparator* c :
+                              {sstable::BytewiseComparator(), sstable::ReverseBytewiseComparator()}) {
+                             if (v == c->Name()) o.comparator = c;
+                         }
+                     }},
             KV_OPT_BOOL(O, "create_if_missing", create_if_missing),
             KV_OPT_BOOL(O, "error_if_exists", error_if_exists),
             KV_OPT_BOOL(O, "create_missing_column_families", create_missing_column_families),

@@ -55,10 +55,11 @@ public:
     void SingleDelete(std::string_view key) { Add(0, ValueType::kTypeSingleDeletion, key, {}); }
     // A merge operand for `key` (see DB::Merge).
     void Merge(std::string_view key, std::string_view operand) { Add(0, ValueType::kTypeMerge, key, operand); }
-    // Deletes every key in [begin, end). Throws std::invalid_argument if
-    // begin > end; an empty range (begin == end) deletes nothing.
+    // Deletes every key in [begin, end). A batch doesn't know the key order
+    // (see Options::comparator), so it can't check the range: one that is
+    // empty or reversed in the database's order deletes nothing
+    // (DB::DeleteRange throws std::invalid_argument for begin > end).
     void DeleteRange(std::string_view begin, std::string_view end) {
-        if (begin > end) throw std::invalid_argument("DeleteRange: begin > end");
         Add(0, ValueType::kTypeRangeDeletion, begin, end);
     }
 
@@ -74,7 +75,6 @@ public:
         Add(Id(cf), ValueType::kTypeMerge, key, operand);
     }
     void DeleteRange(const ColumnFamilyHandle* cf, std::string_view begin, std::string_view end) {
-        if (begin > end) throw std::invalid_argument("DeleteRange: begin > end");
         Add(Id(cf), ValueType::kTypeRangeDeletion, begin, end);
     }
 

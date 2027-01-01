@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cstddef>
+#include <functional>
 #include <optional>
 #include <random>
 #include <utility>
@@ -23,7 +24,7 @@
 // A new node is fully built before it is linked in; links are published with
 // release stores and read with acquire loads, so a reader that sees a node
 // also sees its key and value.
-template <typename Key, typename Value>
+template <typename Key, typename Value, typename Less = std::less<Key>>
 class SkipList {
 public:
     static constexpr size_t kMaxHeight = 16;
@@ -43,8 +44,9 @@ public:
         Node* Next(size_t level) const { return forward[level].load(std::memory_order_acquire); }
     };
 
-    SkipList()
-            : head_(new Node(Key{}, Value{}, kMaxHeight)),
+    explicit SkipList(Less less = Less())
+            : less_(std::move(less)),
+              head_(new Node(Key{}, Value{}, kMaxHeight)),
               dist_(0.0, 1.0) {}
 
     ~SkipList() { Destroy(); }
@@ -54,7 +56,8 @@ public:
 
     // A moved-from SkipList may only be destroyed or assigned to.
     SkipList(SkipList&& other) noexcept
-            : head_(std::exchange(other.head_, nullptr)),
+            : less_(other.less_),
+              head_(std::exchange(other.head_, nullptr)),
               max_height_(other.max_height_.exchange(1, std::memory_order_relaxed)),
               size_(std::exchange(other.size_, 0)),
               node_memory_(std::exchange(other.node_memory_, 0)),
@@ -64,6 +67,7 @@ public:
     SkipList& operator=(SkipList&& other) noexcept {
         if (this != &other) {
             Destroy();
+            less_ = other.less_;
             head_ = std::exchange(other.head_, nullptr);
             max_height_.store(other.max_height_.exchange(1, std::memory_order_relaxed), std::memory_order_relaxed);
             size_ = std::exchange(other.size_, 0);
@@ -167,7 +171,7 @@ public:
     Iterator FindLessThan(const Key& target) const {
         Node* current = head_;
         for (size_t i = GetMaxHeight(); i-- > 0;) {
-            for (Node* next = current->Next(i); next != nullptr && next->key < target; next = current->Next(i)) {
+            for (Node* next = current->Next(i); next != nullptr && less_(next->key, target); next = current->Next(i)) {
                 current = next;
             }
         }
@@ -199,7 +203,7 @@ private:
         Node* current = head_;
         Node* next = nullptr;
         for (size_t i = GetMaxHeight(); i-- > 0;) {
-            for (next = current->Next(i); next != nullptr && next->key < target; next = current->Next(i)) {
+            for (next = current->Next(i); next != nullptr && less_(next->key, target); next = current->Next(i)) {
                 current = next;
             }
             if (prev != nullptr) prev[i] = current;
@@ -225,6 +229,7 @@ private:
         return height;
     }
 
+    Less less_;
     Node* head_;
     std::atomic<size_t> max_height_{1};
     size_t size_{0};

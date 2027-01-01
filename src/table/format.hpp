@@ -1,5 +1,7 @@
 #pragma once
 
+#include "table/comparator.hpp"
+
 // On-disk SSTable format.
 //
 // Format version 2 (written by this code):
@@ -81,6 +83,9 @@ class PrefixExtractor;  // table/prefix_extractor.hpp
 class RateLimiter;      // table/rate_limiter.hpp
 
 struct Options {
+    // Order of the user keys (see comparator.hpp). The DB sets it from
+    // Options::comparator; a table records its name.
+    const Comparator* comparator = BytewiseComparator();
     // Target uncompressed size of a data block.
     size_t block_size = 4 * 1024;
     // Number of keys between restart points for delta encoding of keys.
@@ -237,8 +242,8 @@ inline uint64_t ExtractTrailer(std::string_view encoded) {
 // Three-way comparison of encoded internal keys. Returns <0, 0, >0.
 // Total and memory-safe for any bytes, so a damaged block (read with
 // checksums off) can at worst yield wrong results, never a bad read.
-inline int CompareInternalKeys(std::string_view a, std::string_view b) {
-    const int r = ExtractUserKey(a).compare(ExtractUserKey(b));
+inline int CompareInternalKeys(const Comparator* cmp, std::string_view a, std::string_view b) {
+    const int r = CompareUserKeys(cmp, ExtractUserKey(a), ExtractUserKey(b));
     if (r != 0) {
         return r;
     }
