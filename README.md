@@ -215,7 +215,8 @@ every option and method.
 | `GetProperty(name)` | `"kv.stats"`, `"kv.levels"`, `"kv.sstables"`, `"kv.latency"`, `"kv.num-files-at-level<N>"`, `"kv.total-sst-size"`, `"kv.num-blob-files"`, `"kv.total-blob-file-size"`, `"kv.blob-garbage-size"`, `"kv.approximate-memory-usage"`, `"kv.cur-size-all-mem-tables"`, `"kv.estimate-table-readers-mem"`, `"kv.base-level"`, `"kv.read-only"`, ... |
 | `GetLatency(type)` | p50/p95/p99/p99.9 of `Get`, `MultiGet`, writes, flushes and compactions. |
 | `VerifyChecksums()` | Reads every block of every table and checks it. |
-| `IsReadOnly()`, `ReadOnlyReason()` | See [errors](#errors-and-durability). |
+| `IsReadOnly()`, `ReadOnlyReason()`, `Resume()` | See [errors](#errors-and-durability). |
+| `DB::LoadLatestOptions(dir)` | The options the database last ran with, from its `OPTIONS` file: database-wide, default and per-column-family settings, ready to pass to `Open`. |
 
 ### Important options
 
@@ -231,6 +232,8 @@ every option and method.
 | `compaction.compression_per_level` / `compaction.bottommost_compression` | empty / unset | Codec by level: entry *i* for level *i* (the last entry for deeper levels), and a separate codec for the deepest level with data. With dynamic level sizing, Snappy above and zstd at the bottom wrote 14% faster than zstd everywhere for 2% more space, and took 29% less space than Snappy everywhere. Tables moved down without a rewrite are rewritten when the codec differs. |
 | `table_options.zstd_dict_bytes` | 0 (off) | zstd only: train a dictionary of this size (16 KiB is a good start) from each table's first `zstd_max_train_bytes` of blocks (default 10x the dictionary) and compress every block with it. Cut the tables by 19% for 150-byte JSON values, and by 4% for random ones. Older builds can't read such tables. |
 | `write_buffer_manager` | none | `std::make_shared<WriteBufferManager>(bytes, allow_stall)`: one budget for the memtables of all column families, shareable between databases. Past 7/8 of it a writer freezes its database's largest memtable; with `allow_stall`, writes wait while the total is over budget and flushes are under way. `db_write_buffer_size` is the shorthand for one database. |
+| `sst_file_manager` | none | `std::make_shared<SstFileManager>(opts)`: a space limit for tables and blob files (`max_allowed_space`) and paced deletion (`delete_rate_bytes_per_sec`), shareable between databases; see [errors](#errors-and-durability). |
+| `max_auto_resume_attempts` / `auto_resume_interval` | 0 (off) / 1 s | Call `Resume()` automatically after a failed WAL or manifest write made the DB read-only. |
 | `secondary_cache_size` | 0 | A compressed second tier for the block cache (`secondary_cache_compression`, the build's default codec). Pays off only when table reads are expensive (slow or network disks, a small OS page cache): with the files in the page cache, splitting one memory budget between the two tiers was slower than one plain cache (see BENCHMARKS). |
 | `row_cache` | none | `std::make_shared<RowCache>(bytes)`: caches each table's versions of keys that point lookups read, so repeated reads skip the filter, index and data block. A hot set read 2.3x faster than from a block cache that held every block. May be shared between databases. |
 | `db_paths` | none | `{{"/hdd/db", 3}}`: tables of level 3 and deeper go to `/hdd/db` (the rest stay in the database directory). Each path belongs to one database. Older builds can't read a manifest that uses it. |
@@ -289,14 +292,38 @@ fails, the log may now end in half a record, or the kernel may have dropped
 unsynced pages, so a retry could falsely succeed. The DB therefore stops
 accepting writes: `IsReadOnly()` becomes true and later writes throw
 `DbWriteError`. Reads keep working. To recover, fix the cause (for example,
-free disk space), close the DB and reopen it. Recovery replays the WAL up to
-its last complete record, so every write that returned successfully is
-still there.
+free disk space) and call `Resume()`, or close the DB and reopen it:
+
+- `Resume()` continues in a fresh manifest and a fresh WAL and flushes every
+  memtable, so every write that returned successfully is in a table before
+  new writes are accepted. If the cause is still there it throws, and the
+  DB stays read-only (`ReadOnlyReason()` says why, and that the resume
+  failed). It is refused on a DB opened read-only or as a secondary.
+- With `max_auto_resume_attempts` set, the DB calls `Resume()` itself, first
+  after `auto_resume_interval`, then at doubling intervals (at most 32x),
+  and listeners get `OnResumed`. Turn it on where such errors clear by
+  themselves: a disk that something else frees, a network volume that
+  comes back.
+- Reopening replays the WAL up to its last complete record: every write
+  that returned successfully is still there.
 
 A failed flush or compaction (for example, disk full while writing a table)
 does **not** make the DB read-only. The partial file is removed, and the
 work is retried. If flushes keep failing, writers stall and then throw
 `DbWriteError("write stalled: ...")` instead of hanging.
+
+**Disk space limit.** An `SstFileManager` (`Options::sst_file_manager`,
+shareable between databases) caps the bytes of live tables and blob files:
+at the limit, flushes fail with `ENOSPC` before writing (the DB stays
+writable, as with a failed flush above), and a compaction whose output
+could not fit (its input size plus `compaction_buffer_size`) does not start.
+The limit is soft: WALs, manifests and tables only old iterators still read
+are not counted, so leave the disk some headroom. The same manager can pace
+deletions: with `delete_rate_bytes_per_sec`, tables and blob files the DB no
+longer needs are renamed to `*.trash` and deleted by the manager's thread at
+that rate, big files cut down a chunk (`delete_chunk_bytes`) at a time, so a
+large compaction doesn't free gigabytes in one burst of I/O. Past
+`max_trash_ratio` of the live bytes waiting, files go at once.
 
 ## On-disk layout
 
@@ -309,6 +336,8 @@ work is retried. If flushes keep failing, writers stall and then throw
 | `<db_paths>/NNNNNN.sst` | With `db_paths`: the tables of the levels that path holds. The manifest records each table's path. |
 | `archive/NNNNNN.log` | With `wal_ttl_seconds`: WALs whose data is flushed, kept for `GetUpdatesSince` until the TTL passes. |
 | `CURRENT` | Name of the live manifest, replaced atomically. |
+| `OPTIONS-NNNNNN` | The settings the DB runs with, as `key=value` text per section (`[DBOptions]`, `[CFOptions "name"]`). Rewritten at open and whenever options change or a column family comes or goes; `DB::LoadLatestOptions(dir)` reads it back (objects such as the merge operator or caches are not stored). |
+| `*.trash` | With paced deletion (`SstFileManager`): a file waiting to be deleted. Removed on the next open if the process ended first. |
 | `LOCK`, `LOG`, `LOG.old` | Process lock, info log. |
 
 The format comments are at the top of
@@ -334,6 +363,7 @@ take the lock, so the database must be closed:
 ./build/kv_tool commit_prepared /var/lib/myapp/db xid-42        # or rollback_prepared
 ./build/kv_tool delete_files_in_range /var/lib/myapp/db --from=log:2025 --to=log:2026
 ./build/kv_tool live_tables /var/lib/myapp/db      # level, number, size, key range, path
+./build/kv_tool options /var/lib/myapp/db          # the settings it last ran with
 ./build/kv_tool compact_files /var/lib/myapp/db 41 42 --level=3
 ./build/kv_tool get /var/lib/myapp/db user:1 --perf # also prints what the lookup touched
 ```
