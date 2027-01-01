@@ -143,7 +143,7 @@ public:
     }
 
     // Deletes a file the database no longer needs: at once, or paced.
-    void DeleteFile(const std::filesystem::path& path) noexcept {
+    void Remove(const std::filesystem::path& path) noexcept {
         try {
             std::unique_lock lock(mutex_);
             const uint64_t live = LiveLocked();

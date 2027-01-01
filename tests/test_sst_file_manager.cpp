@@ -179,8 +179,9 @@ TEST(OptionsFileTest, WrittenAtOpenAndOnChangesAndLoadsBack) {
     o.table_options.block_size = 8192;
     o.table_options.filter_type = filter::FilterType::kRibbon;
     o.compaction.style = CompactionStyle::kUniversal;
-    o.compaction.compression_per_level = {sstable::CompressionType::kNone, sstable::CompressionType::kZstd};
-    o.compaction.bottommost_compression = sstable::CompressionType::kZstd;
+    // Codecs this build has (no-codec builds reject the others at open).
+    o.compaction.compression_per_level = {sstable::CompressionType::kNone, sstable::DefaultCompression()};
+    o.compaction.bottommost_compression = sstable::DefaultCompression();
     o.memtable_bloom_size_ratio = 0.125;
     o.periodic_work_interval = std::chrono::milliseconds(2500);
     auto db = DB::Open(o, dir.path());
@@ -193,7 +194,7 @@ TEST(OptionsFileTest, WrittenAtOpenAndOnChangesAndLoadsBack) {
     EXPECT_EQ(loaded.options.table_options.filter_type, filter::FilterType::kRibbon);
     EXPECT_EQ(loaded.options.compaction.style, CompactionStyle::kUniversal);
     EXPECT_EQ(loaded.options.compaction.compression_per_level, o.compaction.compression_per_level);
-    EXPECT_EQ(loaded.options.compaction.bottommost_compression, sstable::CompressionType::kZstd);
+    EXPECT_EQ(loaded.options.compaction.bottommost_compression, sstable::DefaultCompression());
     EXPECT_EQ(loaded.options.memtable_bloom_size_ratio, 0.125);
     EXPECT_EQ(loaded.options.periodic_work_interval, std::chrono::milliseconds(2500));
     EXPECT_FALSE(loaded.options.use_background_thread);

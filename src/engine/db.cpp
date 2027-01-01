@@ -1258,7 +1258,7 @@ void DB::DeleteObsoleteFiles() {
         }
         if (!keep) {
             if (sfm_ && (parsed.type == FileType::kTable || parsed.type == FileType::kBlob)) {
-                sfm_->DeleteFile(path);  // maybe paced
+                sfm_->Remove(path);  // maybe paced
             } else {
                 std::error_code ec;
                 std::filesystem::remove(path, ec);
@@ -1273,7 +1273,7 @@ void DB::DeleteObsoleteFiles() {
         for (const auto& [parsed, path] : ListDbFiles(p.path)) {
             const bool table = parsed.type == FileType::kTable && !version_.files.contains(parsed.number);
             if (table && sfm_) {
-                sfm_->DeleteFile(path);
+                sfm_->Remove(path);
             } else if (table || parsed.type == FileType::kTableTemp) {
                 std::filesystem::remove(path, ec);
             }

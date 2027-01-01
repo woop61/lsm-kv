@@ -281,7 +281,7 @@ public:
         if (may_delete_ && may_delete_->load()) {
             reader_.reset();
             if (file_manager_) {
-                file_manager_->DeleteFile(path_);  // maybe paced
+                file_manager_->Remove(path_);  // maybe paced
                 return;
             }
             std::error_code ec;

@@ -60,7 +60,7 @@ public:
         if (!obsolete_.load()) return;
         if (auto cache = cache_.lock()) cache->Evict(number_);
         if (file_manager_) {
-            file_manager_->DeleteFile(path_);  // maybe paced
+            file_manager_->Remove(path_);  // maybe paced
             return;
         }
         std::error_code ec;
