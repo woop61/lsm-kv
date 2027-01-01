@@ -355,6 +355,135 @@ TEST_F(DiskErrorTest, DirectorySyncFailureDuringSwitchChangesNothing) {
     ExpectModel();
 }
 
+TEST_F(DiskErrorTest, ResumeAfterAFailedWalAppend) {
+    Open();
+    for (int i = 0; i < 20; ++i) Put("k" + std::to_string(i), "v" + std::to_string(i));
+    const uint64_t old_log = db_->CurrentLogNumber();
+    {
+        FaultInjector f({.op = io::Op::kWrite, .name_part = "", .error = ENOSPC, .partial = true});
+        EXPECT_THROW(db_->Put({}, "lost", "x"), std::system_error);
+        ASSERT_TRUE(db_->IsReadOnly());
+        // Still failing: Resume reports it and the database stays read-only.
+        EXPECT_THROW(db_->Resume(), std::system_error);
+        EXPECT_TRUE(db_->IsReadOnly());
+        EXPECT_NE(db_->ReadOnlyReason().find("resume failed"), std::string::npos) << db_->ReadOnlyReason();
+    }
+    db_->Resume();
+    EXPECT_FALSE(db_->IsReadOnly());
+    EXPECT_EQ(db_->ReadOnlyReason(), "");
+    EXPECT_GT(db_->CurrentLogNumber(), old_log);
+    EXPECT_FALSE(fs::exists(DB::LogFileName(dir_.path(), old_log)));  // everything it held is in tables
+    EXPECT_EQ(db_->NumImmutableMemTables(), 0u);
+    ExpectModel();
+    Put("after", "resume");
+    db_->Resume();  // healthy: no-op
+    Reopen();
+    ExpectModel();
+    EXPECT_EQ(Get("lost"), std::nullopt);
+}
+
+TEST_F(DiskErrorTest, ResumeAfterAFailedManifestWrite) {
+    Open();
+    for (int i = 0; i < 30; ++i) Put("k" + std::to_string(i), "v");
+    {
+        FaultInjector f({.op = io::Op::kWrite, .name_part = "MANIFEST", .error = ENOSPC, .partial = true});
+        EXPECT_THROW(db_->Flush(), std::system_error);
+    }
+    ASSERT_TRUE(db_->IsReadOnly());
+    db_->Resume();  // a new manifest: the old one may end in half a record
+    Put("x", "y");
+    db_->Flush();
+    Reopen();
+    ExpectModel();
+}
+
+TEST_F(DiskErrorTest, ResumeAfterAFailedWalSyncDuringASwitch) {
+    Open();
+    Put("a", "1");
+    {
+        FaultInjector f({.op = io::Op::kSync, .name_part = ".log", .error = EIO});
+        EXPECT_THROW(db_->Flush(), std::system_error);
+    }
+    ASSERT_TRUE(db_->IsReadOnly());
+    db_->Resume();
+    EXPECT_EQ(Get("a"), "1");
+    Put("b", "2", true);
+    Reopen();
+    ExpectModel();
+}
+
+namespace {
+struct ResumeListener : EventListener {
+    std::atomic<int> resumed{0};
+    std::mutex mu;
+    std::string reason;
+    void OnResumed(const std::string& why) override {
+        std::lock_guard lock(mu);
+        reason = why;
+        ++resumed;
+    }
+};
+}  // namespace
+
+TEST_F(DiskErrorTest, AutomaticResumeOnceTheFaultClears) {
+    auto listener = std::make_shared<ResumeListener>();
+    Options o = Opts(/*background=*/true);
+    o.max_auto_resume_attempts = 50;
+    o.auto_resume_interval = std::chrono::milliseconds(5);
+    o.listeners.push_back(listener);
+    Open(o);
+    for (int i = 0; i < 20; ++i) Put("k" + std::to_string(i), "v");
+    {
+        // The append and the first few resumes (their manifest writes) fail.
+        FaultInjector f({.op = io::Op::kWrite, .name_part = "", .error = ENOSPC, .times = 4});
+        EXPECT_THROW(db_->Put({}, "lost", "x"), std::system_error);
+        EXPECT_TRUE(db_->IsReadOnly());
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+        while (db_->IsReadOnly() && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        EXPECT_GE(f.injected(), 4);
+    }
+    ASSERT_FALSE(db_->IsReadOnly()) << db_->ReadOnlyReason();
+    EXPECT_EQ(listener->resumed.load(), 1);
+    {
+        std::lock_guard lock(listener->mu);
+        EXPECT_NE(listener->reason.find("WAL write failed"), std::string::npos) << listener->reason;
+    }
+    Put("after", "x");
+    ExpectModel();
+    db_.reset();
+    Open(o);
+    ExpectModel();
+}
+
+TEST_F(DiskErrorTest, AutomaticResumeGivesUp) {
+    Options o = Opts();
+    o.max_auto_resume_attempts = 3;
+    o.auto_resume_interval = std::chrono::milliseconds(1);
+    Open(o);
+    Put("a", "1");
+    FaultInjector f({.op = io::Op::kWrite, .name_part = "", .error = ENOSPC});
+    EXPECT_THROW(db_->Put({}, "b", "2"), std::system_error);
+    // Three resumes, each failing on its first write; then no more.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    while (f.injected() < 4 && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    EXPECT_EQ(f.injected(), 4);
+    EXPECT_TRUE(db_->IsReadOnly());
+    db_.reset();  // joins the resume thread
+}
+
+TEST_F(DiskErrorTest, ResumeIsRefusedWhereItCannotWork) {
+    Open();
+    Put("a", "1");
+    db_.reset();
+    db_ = DB::OpenForReadOnly(Opts(), dir_.path());
+    EXPECT_THROW(db_->Resume(), DbWriteError);
+}
+
 TEST_F(DiskErrorTest, OpenFailsCleanlyWhenTheManifestCantBeRead) {
     Open();
     Put("a", "1");
@@ -429,6 +558,7 @@ TEST_F(DiskErrorTest, RandomFaultsNeverLoseAcknowledgedWrites) {
 
     open_db();
     int reopens = 0;
+    int resumes = 0;
     for (int step = 0; step < 4000; ++step) {
         fault_permille = 3;
         const std::string key = "key" + std::to_string(rng() % 300);
@@ -455,7 +585,20 @@ TEST_F(DiskErrorTest, RandomFaultsNeverLoseAcknowledgedWrites) {
                 if (!model.contains(key)) model[key] = std::nullopt;
             }
         }
-        if (db_->IsReadOnly() || step % 500 == 499) {
+        if (db_->IsReadOnly() && step % 2 == 0) {
+            // Resume in place, faults still on for the first tries.
+            verify();
+            for (int attempt = 0; db_->IsReadOnly(); ++attempt) {
+                fault_permille = attempt < 10 ? 5 : 0;
+                try {
+                    db_->Resume();
+                } catch (const std::exception& e) {
+                    if (attempt >= 10) throw std::runtime_error(std::string("cannot resume without faults: ") + e.what());
+                }
+            }
+            ++resumes;
+            verify();
+        } else if (db_->IsReadOnly() || step % 500 == 499) {
             verify();
             db_.reset();
             open_db();
@@ -468,6 +611,7 @@ TEST_F(DiskErrorTest, RandomFaultsNeverLoseAcknowledgedWrites) {
     open_db();
     verify();
     EXPECT_GT(reopens, 3);
+    EXPECT_GE(resumes, 2);
 }
 
 }  // namespace

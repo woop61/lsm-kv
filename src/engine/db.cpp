@@ -284,6 +284,7 @@ void DB::SetOptions(const MutableOptions& options) {
 
 DB::~DB() {
     alive_.reset();  // iterators can no longer refresh
+    StopAutoResume();  // before anything it may use goes
     StopBackgroundThread();
     if (wbm_) wbm_->Unregister(this);
     *blob_may_delete_ = false;  // the versions are torn down, not the data
@@ -1258,6 +1259,53 @@ void DB::MarkReadOnly(const std::string& why) {
     *blob_may_delete_ = false;  // the manifest may not match memory any more
     state_changed_.notify_all();
     if (first) Notify([&](EventListener& l) { l.OnReadOnly(why); });
+    if (first && options_.max_auto_resume_attempts > 0 && mode_ == OpenMode::kReadWrite && !simulated_crash_) {
+        std::lock_guard lock(resume_mutex_);
+        if (!resume_active_ && !resume_stop_) {
+            resume_pending_ = true;
+            if (!resume_thread_.joinable()) resume_thread_ = std::thread([this] { AutoResumeLoop(); });
+            resume_cv_.notify_all();
+        }
+    }
+}
+
+void DB::AutoResumeLoop() {
+    std::unique_lock lock(resume_mutex_);
+    for (;;) {
+        resume_cv_.wait(lock, [&] { return resume_stop_ || resume_pending_; });
+        if (resume_stop_) return;
+        resume_pending_ = false;
+        resume_active_ = true;
+        auto delay = options_.auto_resume_interval;
+        for (int attempt = 1; attempt <= options_.max_auto_resume_attempts; ++attempt) {
+            if (resume_cv_.wait_for(lock, delay, [&] { return resume_stop_; })) {
+                resume_active_ = false;
+                return;
+            }
+            lock.unlock();
+            bool ok = false;
+            try {
+                Resume();
+                ok = true;
+            } catch (...) {
+                Logf(log(), "Automatic resume %d of %d failed: %s", attempt, options_.max_auto_resume_attempts,
+                     DescribeCurrentException().c_str());
+            }
+            lock.lock();
+            if (ok || simulated_crash_) break;
+            delay = std::min(delay * 2, options_.auto_resume_interval * 32);
+        }
+        resume_active_ = false;
+    }
+}
+
+void DB::StopAutoResume() {
+    {
+        std::lock_guard lock(resume_mutex_);
+        resume_stop_ = true;
+    }
+    resume_cv_.notify_all();
+    if (resume_thread_.joinable()) resume_thread_.join();
 }
 
 void DB::SetStallCondition(WriteStallCondition c) {
@@ -1278,14 +1326,14 @@ std::string DB::ReadOnlyReason() const {
 }
 
 // Requires writer_mutex_.
-void DB::SwitchMemTablesLocked(const std::vector<ColumnFamilyData*>* which) {
+void DB::SwitchMemTablesLocked(const std::vector<ColumnFamilyData*>* which, bool force_new_wal) {
     std::vector<ColumnFamilyData*> freeze;
     std::vector<ColumnFamilyData*> all;
     for (const auto& [id, cfd] : cfs_) all.push_back(cfd.get());  // writer_mutex_ is enough to read cfs_
     for (ColumnFamilyData* cfd : which != nullptr ? *which : all) {
         if (!cfd->mem->Empty()) freeze.push_back(cfd);  // the writer side owns Empty()
     }
-    if (freeze.empty()) {
+    if (freeze.empty() && !force_new_wal) {
         return;
     }
     // Open the new log first: if that fails, nothing has changed.
@@ -1302,7 +1350,7 @@ void DB::SwitchMemTablesLocked(const std::vector<ColumnFamilyData*>* which) {
         throw;
     }
     SyncDirectory(dir_);  // make the new file's directory entry durable
-    if (wal_) {
+    if (wal_ && !force_new_wal) {
         try {
             wal_->Sync();
         } catch (...) {
@@ -3100,6 +3148,82 @@ private:
     std::unique_lock<std::mutex> manual_;
 };
 
+void DB::Resume() {
+    ThrowIfNotWritable();
+    if (simulated_crash_) throw DbWriteError("cannot resume after a simulated crash: reopen the database");
+    // Writers first (no writer can then be stopped on level 0 while
+    // automatic compactions are paused), as in IngestExternalFiles.
+    std::lock_guard manual(manual_mutex_);
+    std::unique_lock writer(writer_mutex_);
+    ManualCompactionGuard guard(*this, /*serialize=*/false);  // running compactions finish first
+    std::lock_guard flush(flush_mutex_);
+    const bool was_read_only = write_failed_.load();
+    std::string reason;
+    if (was_read_only) {
+        // Stays read-only (write_failed_) until this succeeds: writers wait
+        // on writer_mutex_ meanwhile, and IsReadOnly() tells the truth.
+        {
+            std::lock_guard lock(read_only_mutex_);
+            reason = read_only_reason_;
+        }
+        // The first cause, without what earlier failed resumes added.
+        reason = reason.substr(0, reason.find(" (resume failed: "));
+        Logf(log(), "Resume: recovering from: %s", reason.c_str());
+        try {
+            FaultPoint("resume:start");
+            // The manifest may end in a partial record: continue in a new
+            // one. It holds what memory holds (edits that failed were never
+            // applied), so blob files may be deleted again.
+            {
+                std::lock_guard work(work_mutex_);
+                WriteNewManifestLocked(version_);
+                *blob_may_delete_ = true;
+            }
+            // The WAL may end in a partial record, or have lost pages to a
+            // failed sync: leave it. The memtables hold every write that
+            // returned successfully; once they are in tables, no live column
+            // family needs the old WALs.
+            SwitchMemTablesLocked(nullptr, /*force_new_wal=*/true);
+            FlushImmutableMemTablesLocked();
+        } catch (...) {
+            const std::string why = reason + " (resume failed: " + DescribeCurrentException() + ")";
+            *blob_may_delete_ = false;
+            {
+                std::lock_guard lock(read_only_mutex_);
+                read_only_reason_ = why;
+            }
+            Logf(log(), "Database is still read-only: %s", why.c_str());
+            throw;
+        }
+        {
+            std::lock_guard lock(read_only_mutex_);
+            read_only_reason_.clear();
+        }
+        write_failed_ = false;
+    }
+    {
+        std::unique_lock lock(mutex_);
+        bg_error_ = nullptr;
+        ++bg_epoch_;  // failures of units that started before this don't count
+    }
+    compactions_paused_ = false;
+    if (was_read_only) {
+        {
+            std::lock_guard lock(read_only_mutex_);
+            ++resumes_;
+        }
+        Logf(log(), "Resume: database is writable again, new WAL #%llu", static_cast<unsigned long long>(log_number_));
+        Notify([&](EventListener& l) { l.OnResumed(reason); });
+    }
+    writer.unlock();
+    DeleteObsoleteFiles();
+    if (!options_.use_background_thread) {
+        MaybeCompact();
+    }
+    ScheduleBackgroundWork();
+}
+
+
 namespace {
 
 // The deepest level an ingested table with user keys [smallest, largest]
@@ -3901,6 +4025,10 @@ std::optional<std::string> DB::GetProperty(ColumnFamilyHandle* column_family, st
                       static_cast<unsigned long long>(tables.opens), static_cast<unsigned long long>(tables.evictions));
         out += "Latency:\n" + *GetProperty("kv.latency");
         out += IsReadOnly() ? "State: READ-ONLY (" + ReadOnlyReason() + ")\n" : std::string("State: writable\n");
+        {
+            std::lock_guard lock(read_only_mutex_);
+            if (resumes_ > 0) out += "Resumed after errors: " + std::to_string(resumes_) + " times\n";
+        }
         return out;
     }
     return std::nullopt;

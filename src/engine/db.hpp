@@ -243,6 +243,15 @@ struct Options {
     // passing of time alone creates (FIFO compaction's TTL) when nothing else
     // wakes them. 0: only when writes, flushes or compactions do.
     std::chrono::milliseconds periodic_work_interval{std::chrono::seconds(60)};
+    // Automatic recovery: once a failed WAL or manifest write (or WAL sync)
+    // makes the database read-only, a thread of its own calls Resume() up to
+    // this many times, waiting auto_resume_interval before the first try and
+    // twice as long before each next one (at most 32x). Worth turning on when
+    // such errors can clear up by themselves: a full disk that something
+    // else frees, a network volume that comes back. 0 (the default): the
+    // database stays read-only until Resume() or a reopen.
+    int max_auto_resume_attempts = 0;
+    std::chrono::milliseconds auto_resume_interval{std::chrono::seconds(1)};
     // Wall clock in Unix seconds, for table creation times (FIFO TTL).
     // Defaults to std::chrono::system_clock; tests may substitute their own.
     std::function<uint64_t()> now_seconds;
@@ -1078,6 +1087,19 @@ public:
     // space), and reopen: recovery replays the WAL up to the last complete
     // record, so every write that returned successfully is kept.
     [[nodiscard]] bool IsReadOnly() const;
+
+    // Makes a read-only database writable again without closing it, once
+    // the cause (say, a full disk) is fixed: writes a fresh manifest, moves
+    // writes to a new WAL, and flushes every memtable, so every write that
+    // returned successfully is in a table before new writes are accepted (the
+    // old WALs are no longer needed and go). Also clears a failed background
+    // flush or compaction (see WaitForBackgroundWork) and lets background
+    // work run again. No-op on a healthy database. Throws the error that
+    // stopped it (the database then stays, or becomes again, read-only), or
+    // DbWriteError when the database can't resume: opened read-only or as a
+    // secondary, or stopped by a simulated crash. Options::
+    // max_auto_resume_attempts calls this automatically.
+    void Resume();
     // Why the DB became read-only (empty while it is writable).
     [[nodiscard]] std::string ReadOnlyReason() const;
 
@@ -1202,6 +1224,8 @@ private:
     void ThrowIfWriteFailedLocked() const;
     // Makes the DB read-only (first reason wins) and wakes stalled writers.
     void MarkReadOnly(const std::string& why);
+    void AutoResumeLoop();
+    void StopAutoResume();
     void MakeRoomForWrite();
     // Tells wbm_ what this database's memtables hold. Writer side (reads
     // the active memtables' counters); takes mutex_ shared.
@@ -1229,7 +1253,9 @@ private:
     bool CompactOrCount(std::unique_lock<std::mutex>& work, ColumnFamilyData& cfd, const Compaction& c);
     // Freezes the active memtable of each column family in `cfds` (null:
     // all) that has data, starting a new WAL. Requires writer_mutex_.
-    void SwitchMemTablesLocked(const std::vector<ColumnFamilyData*>* cfds = nullptr);
+    // force_new_wal: open a new WAL even if every memtable is empty, and
+    // don't sync the old one (Resume(): it is flushed from memory instead).
+    void SwitchMemTablesLocked(const std::vector<ColumnFamilyData*>* cfds = nullptr, bool force_new_wal = false);
     // Requires flush_mutex_ (takes work_mutex_ for each commit). Flushes
     // every immutable memtable of every column family.
     void FlushImmutableMemTablesLocked();
@@ -1425,6 +1451,15 @@ private:
     mutable std::mutex read_only_mutex_;  // leaf lock
     std::string read_only_reason_;
     mutable std::atomic<bool> simulated_crash_{false};  // a fault_injection_hook threw
+    // Automatic Resume() (Options::max_auto_resume_attempts): one thread,
+    // started the first time the database becomes read-only.
+    std::mutex resume_mutex_;  // leaf lock
+    std::condition_variable resume_cv_;
+    std::thread resume_thread_;
+    bool resume_pending_{false};   // became read-only; the thread should start trying
+    bool resume_active_{false};    // the thread is in its retry loop
+    bool resume_stop_{false};
+    uint64_t resumes_{0};          // successful Resume() calls (read_only_mutex_)
 
     // Background thread state (mutex_).
     std::vector<std::thread> bg_threads_;
