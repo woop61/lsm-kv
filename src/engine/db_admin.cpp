@@ -63,6 +63,14 @@ void DB::Destroy(const std::filesystem::path& dir) {
             std::error_code ec;
             std::filesystem::remove(dir / name, ec);
         }
+        // OPTIONS files, and files a paced deletion left (SstFileManager).
+        std::vector<std::filesystem::path> extra;
+        std::error_code ec;
+        for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+            const std::string file = entry.path().filename().string();
+            if (file.starts_with("OPTIONS-") || file.ends_with(".trash")) extra.push_back(entry.path());
+        }
+        for (const auto& path : extra) std::filesystem::remove(path, ec);
     }
     std::error_code ec;
     std::filesystem::remove_all(dir / "archive", ec);  // Options::wal_ttl_seconds

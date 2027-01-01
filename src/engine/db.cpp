@@ -1,10 +1,13 @@
 #include "engine/db.hpp"
+#include "engine/options_file.hpp"
 #include "engine/db_files.hpp"
 #include "engine/file_util.hpp"
 #include "engine/posix_io.hpp"
 #include "table/compression.hpp"
 
 #include <algorithm>
+#include <sstream>
+#include <fstream>
 #include <set>
 #include <cassert>
 #include <cstdarg>
@@ -246,6 +249,7 @@ void DB::SetColumnFamilyOptions(ColumnFamilyHandle* column_family, const Mutable
     }
     state_changed_.notify_all();
     ScheduleBackgroundWork();
+    WriteOptionsFile();
 }
 
 void DB::SetOptions(const MutableOptions& options) {
@@ -279,13 +283,99 @@ void DB::SetOptions(const MutableOptions& options) {
     }
     state_changed_.notify_all();
     ScheduleBackgroundWork();  // new budgets may call for compactions
+    WriteOptionsFile();
+}
+
+void DB::WriteOptionsFile() noexcept {
+    if (mode_ != OpenMode::kReadWrite) return;
+    try {
+        Options db = options_;
+        std::vector<ColumnFamilyDescriptor> families;
+        std::vector<CfdRef> others;
+        {
+            std::shared_lock cfs(mutex_);
+            for (const auto& [id, cfd] : cfs_) {
+                if (cfd.get() != default_cf_) others.push_back(cfd);
+            }
+        }
+        {
+            std::lock_guard lock(mutable_mutex_);  // a leaf: nothing else is taken under it
+            db.write_buffer_size = mutable_.write_buffer_size;
+            db.max_immutable_memtables = mutable_.max_immutable_memtables;
+            db.level0_slowdown_writes_trigger = mutable_.level0_slowdown_writes_trigger;
+            db.level0_stop_writes_trigger = mutable_.level0_stop_writes_trigger;
+            db.disable_auto_compactions = mutable_.disable_auto_compactions;
+            db.max_background_compactions = mutable_.max_background_compactions;
+            db.max_subcompactions = mutable_.max_subcompactions;
+            db.compaction = mutable_.compaction;
+            db.blob = mutable_.blob;
+            for (const CfdRef& cfd : others) {
+                ColumnFamilyOptions o = cfd->options;
+                o.write_buffer_size = cfd->mutable_options.write_buffer_size;
+                o.disable_auto_compactions = cfd->mutable_options.disable_auto_compactions;
+                o.compaction = cfd->mutable_options.compaction;
+                o.blob = cfd->mutable_options.blob;
+                families.push_back({cfd->name, std::move(o)});
+            }
+        }
+        const std::string text = options_file::Serialize(db, families);
+        std::lock_guard lock(options_file_mutex_);
+        const uint64_t number = next_file_number_++;
+        char name[32];
+        std::snprintf(name, sizeof(name), "OPTIONS-%06llu", static_cast<unsigned long long>(number));
+        const auto path = dir_ / name;
+        auto tmp = path;
+        tmp += ".tmp";
+        {
+            std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+            out << text;
+            out.close();
+            if (!out) throw std::runtime_error("cannot write " + tmp.string());
+        }
+        std::filesystem::rename(tmp, path);
+        std::vector<std::filesystem::path> older;
+        std::error_code ec;
+        for (const auto& entry : std::filesystem::directory_iterator(dir_, ec)) {
+            const std::string file = entry.path().filename().string();
+            if (file.starts_with("OPTIONS-") && entry.path() != path) older.push_back(entry.path());
+        }
+        for (const auto& old : older) std::filesystem::remove(old, ec);
+    } catch (const std::exception& e) {
+        Logf(log(), "Could not write the options file: %s", e.what());
+    }
+}
+
+LoadedOptions DB::LoadLatestOptions(const std::filesystem::path& dir) {
+    std::filesystem::path newest;
+    uint64_t newest_number = 0;
+    for (const auto& entry : std::filesystem::directory_iterator(dir)) {
+        const std::string file = entry.path().filename().string();
+        if (!file.starts_with("OPTIONS-") || file.ends_with(".tmp")) continue;
+        uint64_t number = 0;
+        const auto [p, ec] = std::from_chars(file.data() + 8, file.data() + file.size(), number);
+        if (ec != std::errc() || p != file.data() + file.size()) continue;
+        if (newest.empty() || number > newest_number) {
+            newest = entry.path();
+            newest_number = number;
+        }
+    }
+    if (newest.empty()) throw std::runtime_error("no OPTIONS file in " + dir.string());
+    std::ifstream in(newest, std::ios::binary);
+    std::stringstream text;
+    text << in.rdbuf();
+    if (!in && !in.eof()) throw std::runtime_error("cannot read " + newest.string());
+    LoadedOptions loaded = options_file::Parse(text.str());
+    loaded.file = newest;
+    return loaded;
 }
 
 
 DB::~DB() {
     alive_.reset();  // iterators can no longer refresh
+    StopAutoResume();  // before anything it may use goes
     StopBackgroundThread();
     if (wbm_) wbm_->Unregister(this);
+    if (sfm_) sfm_->Unregister(this);
     *blob_may_delete_ = false;  // the versions are torn down, not the data
     Logf(log(), "Closing database");
     std::lock_guard writer(writer_mutex_);
@@ -385,6 +475,7 @@ std::unique_ptr<DB> DB::Open(const Options& options, const std::filesystem::path
         throw;
     }
     *db->blob_may_delete_ = true;  // from now on, unreferenced blob files go
+    db->WriteOptionsFile();
     db->StartBackgroundThread();
     return db;
 }
@@ -687,7 +778,7 @@ FileRef DB::OpenTable(const TableFileInfo& info) const {
     // here, before anything refers to it, not on some later read.
     (void)table_cache_->Get(info.number, path);
     return std::make_shared<const FileMeta>(FileMeta{info, nullptr, table_cache_,
-                                                     std::make_shared<TableFileLifetime>(path, info.number, table_cache_),
+                                                     std::make_shared<TableFileLifetime>(path, info.number, table_cache_, sfm_),
                                                      BlobFilesFor(info), path});
 }
 
@@ -704,7 +795,7 @@ std::vector<BlobFileRef> DB::BlobFilesFor(const TableFileInfo& info) const {
                 throw ManifestCorruptionError("table " + std::to_string(info.number) + " references missing blob file " +
                                               path.string());
             }
-            file = std::make_shared<const BlobFile>(path, number, blob_may_delete_);
+            file = std::make_shared<const BlobFile>(path, number, blob_may_delete_, sfm_);
             // A secondary keeps them open: its primary may delete them.
             if (mode_ == OpenMode::kSecondary) file->Pin();
             slot = file;
@@ -1020,6 +1111,7 @@ void DB::Recover() {
     next.last_sequence = last_sequence;
     WriteNewManifestLocked(next);  // allocates the manifest number, switches CURRENT
     version_ = std::move(next);
+    ReportSpaceLocked();
 
     {
         std::unique_lock lock(mutex_);
@@ -1095,6 +1187,28 @@ void DB::LogAndApplyLocked(const VersionEdit& edit) {
         throw;
     }
     version_ = std::move(next);
+    ReportSpaceLocked();
+}
+
+void DB::ReportSpaceLocked() {
+    if (!sfm_) return;
+    uint64_t bytes = 0;
+    std::set<uint64_t> blobs;
+    for (const auto& [number, info] : version_.files) {
+        bytes += info.file_size;
+        blobs.insert(info.blob_files.begin(), info.blob_files.end());
+    }
+    std::erase_if(blob_file_sizes_, [&](const auto& e) { return !blobs.contains(e.first); });
+    for (uint64_t number : blobs) {
+        auto it = blob_file_sizes_.find(number);
+        if (it == blob_file_sizes_.end()) {
+            std::error_code ec;
+            const uint64_t size = std::filesystem::file_size(blob::BlobFileName(dir_, number), ec);
+            it = blob_file_sizes_.emplace(number, ec ? 0 : size).first;  // finished blob files don't change
+        }
+        bytes += it->second;
+    }
+    sfm_->Report(this, bytes);
 }
 
 // Deletes files that the current version does not need. Only files the DB
@@ -1143,17 +1257,41 @@ void DB::DeleteObsoleteFiles() {
                 break;
         }
         if (!keep) {
-            std::error_code ec;
-            std::filesystem::remove(path, ec);
+            if (sfm_ && (parsed.type == FileType::kTable || parsed.type == FileType::kBlob)) {
+                sfm_->Remove(path);  // maybe paced
+            } else {
+                std::error_code ec;
+                std::filesystem::remove(path, ec);
+            }
         }
     }
+    std::vector<std::filesystem::path> dirs{dir_};
     for (const DbPath& p : options_.db_paths) {
         std::error_code ec;
         if (!std::filesystem::is_directory(p.path, ec)) continue;
+        dirs.push_back(p.path);
         for (const auto& [parsed, path] : ListDbFiles(p.path)) {
-            const bool drop = (parsed.type == FileType::kTable && !version_.files.contains(parsed.number)) ||
-                              parsed.type == FileType::kTableTemp;
-            if (drop) std::filesystem::remove(path, ec);
+            const bool table = parsed.type == FileType::kTable && !version_.files.contains(parsed.number);
+            if (table && sfm_) {
+                sfm_->Remove(path);
+            } else if (table || parsed.type == FileType::kTableTemp) {
+                std::filesystem::remove(path, ec);
+            }
+        }
+    }
+    // Paced deletions the last process left unfinished (SstFileManager).
+    for (const auto& d : dirs) {
+        std::vector<std::filesystem::path> trash;
+        std::error_code ec;
+        for (const auto& entry : std::filesystem::directory_iterator(d, ec)) {
+            if (entry.path().extension() == ".trash") trash.push_back(entry.path());
+        }
+        for (const auto& t : trash) {
+            if (sfm_) {
+                sfm_->DeleteTrash(t);
+            } else {
+                std::filesystem::remove(t, ec);
+            }
         }
     }
 }
@@ -1258,6 +1396,53 @@ void DB::MarkReadOnly(const std::string& why) {
     *blob_may_delete_ = false;  // the manifest may not match memory any more
     state_changed_.notify_all();
     if (first) Notify([&](EventListener& l) { l.OnReadOnly(why); });
+    if (first && options_.max_auto_resume_attempts > 0 && mode_ == OpenMode::kReadWrite && !simulated_crash_) {
+        std::lock_guard lock(resume_mutex_);
+        if (!resume_active_ && !resume_stop_) {
+            resume_pending_ = true;
+            if (!resume_thread_.joinable()) resume_thread_ = std::thread([this] { AutoResumeLoop(); });
+            resume_cv_.notify_all();
+        }
+    }
+}
+
+void DB::AutoResumeLoop() {
+    std::unique_lock lock(resume_mutex_);
+    for (;;) {
+        resume_cv_.wait(lock, [&] { return resume_stop_ || resume_pending_; });
+        if (resume_stop_) return;
+        resume_pending_ = false;
+        resume_active_ = true;
+        auto delay = options_.auto_resume_interval;
+        for (int attempt = 1; attempt <= options_.max_auto_resume_attempts; ++attempt) {
+            if (resume_cv_.wait_for(lock, delay, [&] { return resume_stop_; })) {
+                resume_active_ = false;
+                return;
+            }
+            lock.unlock();
+            bool ok = false;
+            try {
+                Resume();
+                ok = true;
+            } catch (...) {
+                Logf(log(), "Automatic resume %d of %d failed: %s", attempt, options_.max_auto_resume_attempts,
+                     DescribeCurrentException().c_str());
+            }
+            lock.lock();
+            if (ok || simulated_crash_) break;
+            delay = std::min(delay * 2, options_.auto_resume_interval * 32);
+        }
+        resume_active_ = false;
+    }
+}
+
+void DB::StopAutoResume() {
+    {
+        std::lock_guard lock(resume_mutex_);
+        resume_stop_ = true;
+    }
+    resume_cv_.notify_all();
+    if (resume_thread_.joinable()) resume_thread_.join();
 }
 
 void DB::SetStallCondition(WriteStallCondition c) {
@@ -1278,14 +1463,14 @@ std::string DB::ReadOnlyReason() const {
 }
 
 // Requires writer_mutex_.
-void DB::SwitchMemTablesLocked(const std::vector<ColumnFamilyData*>* which) {
+void DB::SwitchMemTablesLocked(const std::vector<ColumnFamilyData*>* which, bool force_new_wal) {
     std::vector<ColumnFamilyData*> freeze;
     std::vector<ColumnFamilyData*> all;
     for (const auto& [id, cfd] : cfs_) all.push_back(cfd.get());  // writer_mutex_ is enough to read cfs_
     for (ColumnFamilyData* cfd : which != nullptr ? *which : all) {
         if (!cfd->mem->Empty()) freeze.push_back(cfd);  // the writer side owns Empty()
     }
-    if (freeze.empty()) {
+    if (freeze.empty() && !force_new_wal) {
         return;
     }
     // Open the new log first: if that fails, nothing has changed.
@@ -1302,7 +1487,7 @@ void DB::SwitchMemTablesLocked(const std::vector<ColumnFamilyData*>* which) {
         throw;
     }
     SyncDirectory(dir_);  // make the new file's directory entry durable
-    if (wal_) {
+    if (wal_ && !force_new_wal) {
         try {
             wal_->Sync();
         } catch (...) {
@@ -1400,6 +1585,7 @@ void DB::FlushImmutableMemTablesLocked() {
             }
         }
         if (!oldest) return;
+        if (sfm_) sfm_->CheckRoomForFlush();
         FlushOldestMemTableLocked(*oldest);
     }
 }
@@ -2896,6 +3082,9 @@ void DB::RunCompactionLocked(std::unique_lock<std::mutex>& work, ColumnFamilyDat
         }
     } release{*this, cfd, work, c};
 
+    // Outputs are written before the inputs go: room for up to their size.
+    if (sfm_ && !c.deletion && !c.IsTrivialMove()) sfm_->CheckRoomForCompaction(c.InputBytes());
+
     if (c.deletion) {
         // FIFO: the tables just leave the version.
         for (const FileRef& f : c.inputs[0]) edit.DeleteFile(f->info.number);
@@ -3099,6 +3288,82 @@ private:
     ForegroundWork work_;  // destroyed after the pause is lifted
     std::unique_lock<std::mutex> manual_;
 };
+
+void DB::Resume() {
+    ThrowIfNotWritable();
+    if (simulated_crash_) throw DbWriteError("cannot resume after a simulated crash: reopen the database");
+    // Writers first (no writer can then be stopped on level 0 while
+    // automatic compactions are paused), as in IngestExternalFiles.
+    std::lock_guard manual(manual_mutex_);
+    std::unique_lock writer(writer_mutex_);
+    ManualCompactionGuard guard(*this, /*serialize=*/false);  // running compactions finish first
+    std::lock_guard flush(flush_mutex_);
+    const bool was_read_only = write_failed_.load();
+    std::string reason;
+    if (was_read_only) {
+        // Stays read-only (write_failed_) until this succeeds: writers wait
+        // on writer_mutex_ meanwhile, and IsReadOnly() tells the truth.
+        {
+            std::lock_guard lock(read_only_mutex_);
+            reason = read_only_reason_;
+        }
+        // The first cause, without what earlier failed resumes added.
+        reason = reason.substr(0, reason.find(" (resume failed: "));
+        Logf(log(), "Resume: recovering from: %s", reason.c_str());
+        try {
+            FaultPoint("resume:start");
+            // The manifest may end in a partial record: continue in a new
+            // one. It holds what memory holds (edits that failed were never
+            // applied), so blob files may be deleted again.
+            {
+                std::lock_guard work(work_mutex_);
+                WriteNewManifestLocked(version_);
+                *blob_may_delete_ = true;
+            }
+            // The WAL may end in a partial record, or have lost pages to a
+            // failed sync: leave it. The memtables hold every write that
+            // returned successfully; once they are in tables, no live column
+            // family needs the old WALs.
+            SwitchMemTablesLocked(nullptr, /*force_new_wal=*/true);
+            FlushImmutableMemTablesLocked();
+        } catch (...) {
+            const std::string why = reason + " (resume failed: " + DescribeCurrentException() + ")";
+            *blob_may_delete_ = false;
+            {
+                std::lock_guard lock(read_only_mutex_);
+                read_only_reason_ = why;
+            }
+            Logf(log(), "Database is still read-only: %s", why.c_str());
+            throw;
+        }
+        {
+            std::lock_guard lock(read_only_mutex_);
+            read_only_reason_.clear();
+        }
+        write_failed_ = false;
+    }
+    {
+        std::unique_lock lock(mutex_);
+        bg_error_ = nullptr;
+        ++bg_epoch_;  // failures of units that started before this don't count
+    }
+    compactions_paused_ = false;
+    if (was_read_only) {
+        {
+            std::lock_guard lock(read_only_mutex_);
+            ++resumes_;
+        }
+        Logf(log(), "Resume: database is writable again, new WAL #%llu", static_cast<unsigned long long>(log_number_));
+        Notify([&](EventListener& l) { l.OnResumed(reason); });
+    }
+    writer.unlock();
+    DeleteObsoleteFiles();
+    if (!options_.use_background_thread) {
+        MaybeCompact();
+    }
+    ScheduleBackgroundWork();
+}
+
 
 namespace {
 
@@ -3901,6 +4166,10 @@ std::optional<std::string> DB::GetProperty(ColumnFamilyHandle* column_family, st
                       static_cast<unsigned long long>(tables.opens), static_cast<unsigned long long>(tables.evictions));
         out += "Latency:\n" + *GetProperty("kv.latency");
         out += IsReadOnly() ? "State: READ-ONLY (" + ReadOnlyReason() + ")\n" : std::string("State: writable\n");
+        {
+            std::lock_guard lock(read_only_mutex_);
+            if (resumes_ > 0) out += "Resumed after errors: " + std::to_string(resumes_) + " times\n";
+        }
         return out;
     }
     return std::nullopt;
@@ -3965,6 +4234,12 @@ std::vector<ColumnFamilyHandle*> DB::GetColumnFamilies() const {
 // A new column family is empty: it needs no WAL older than the current one
 // (its log number), and it is durable once the manifest edit is.
 ColumnFamilyHandle* DB::CreateColumnFamily(const std::string& name, const ColumnFamilyOptions& options) {
+    ColumnFamilyHandle* handle = CreateColumnFamilyLocked(name, options);
+    WriteOptionsFile();
+    return handle;
+}
+
+ColumnFamilyHandle* DB::CreateColumnFamilyLocked(const std::string& name, const ColumnFamilyOptions& options) {
     ValidateColumnFamilyName(name);
     ValidateColumnFamily(ColumnFamilyPart(options));
     std::lock_guard writer(writer_mutex_);
@@ -3990,6 +4265,11 @@ ColumnFamilyHandle* DB::CreateColumnFamily(const std::string& name, const Column
 // all its tables; the files go once no reader (iterator, snapshot read)
 // still uses them. Its WAL data is skipped by recovery from then on.
 void DB::DropColumnFamily(ColumnFamilyHandle* column_family) {
+    DropColumnFamilyLocked(column_family);
+    WriteOptionsFile();
+}
+
+void DB::DropColumnFamilyLocked(ColumnFamilyHandle* column_family) {
     ColumnFamilyData* cfd = Cfd(column_family);
     if (cfd->id == kDefaultColumnFamilyId) {
         throw std::invalid_argument("the default column family can't be dropped");

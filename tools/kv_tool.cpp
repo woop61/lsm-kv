@@ -8,6 +8,7 @@
 //   kv_tool approximate_size DIR [--from=K] [--to=K]
 //   kv_tool verify DIR                   check every block of every table
 //   kv_tool compact DIR [--from=K] [--to=K]
+//   kv_tool options DIR                  the settings it last ran with (OPTIONS file)
 //   kv_tool live_tables DIR              every table: level, number, size, key range, path
 //   kv_tool compact_files DIR N... --level=L   compact the numbered tables into level L
 //   kv_tool delete_files_in_range DIR --from=K --to=K [--delete_range=false]
@@ -52,6 +53,7 @@
 #include <iostream>
 #include <map>
 #include <string>
+#include <fstream>
 #include <vector>
 
 namespace {
@@ -107,7 +109,7 @@ void Usage() {
             "  get DIR KEY [--perf] | put DIR KEY VALUE | delete DIR KEY\n"
             "  scan DIR [--from=K] [--to=K] [--limit=N] [--reverse] [--perf]\n"
             "  stats DIR | verify DIR | compact DIR [--from=K] [--to=K]\n"
-            "  live_tables DIR | compact_files DIR NUMBER... --level=N\n"
+            "  live_tables DIR | compact_files DIR NUMBER... --level=N | options DIR\n"
             "  delete_files_in_range DIR --from=K --to=K [--delete_range=false]\n"
             "  prepared_transactions DIR | commit_prepared DIR NAME | rollback_prepared DIR NAME\n"
             "  approximate_size DIR [--from=K] [--to=K]\n"
@@ -137,6 +139,17 @@ int Run(const std::vector<std::string>& args, Flags& flags) {
     auto need = [&](size_t n) {
         if (args.size() != n + 1) throw std::invalid_argument(cmd + " takes " + std::to_string(n) + " argument(s)");
     };
+
+    if (cmd == "options") {
+        // The settings the database last ran with (its OPTIONS file).
+        need(1);
+        flags.CheckAllUsed();
+        const LoadedOptions loaded = DB::LoadLatestOptions(args[1]);
+        std::ifstream in(loaded.file, std::ios::binary);
+        std::cout << "# " << loaded.file.string() << "\n" << in.rdbuf();
+        for (const auto& key : loaded.unknown_keys) std::cerr << "warning: unknown option " << key << "\n";
+        return 0;
+    }
 
     if (cmd == "compact_files") {
         const int64_t level = flags.Int("level", -1);

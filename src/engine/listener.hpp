@@ -75,6 +75,9 @@ public:
     virtual void OnBackgroundError(const std::string& /*what*/, bool /*read_only*/) {}
     // The database became read-only after a failed WAL or manifest write.
     virtual void OnReadOnly(const std::string& /*reason*/) {}
+    // DB::Resume() (called by the application or automatically) made the
+    // database writable again after it became read-only for `reason`.
+    virtual void OnResumed(const std::string& /*reason*/) {}
     // Writers went from one stall condition to another.
     virtual void OnWriteStallChanged(WriteStallCondition /*from*/, WriteStallCondition /*to*/) {}
     // IngestExternalFiles() committed.

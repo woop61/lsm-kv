@@ -21,6 +21,7 @@
 #include "engine/internal_key.hpp"
 #include "engine/lookup.hpp"
 #include "engine/row_cache.hpp"
+#include "engine/sst_file_manager.hpp"
 #include "engine/table_cache.hpp"
 #include "engine/version_edit.hpp"
 #include "table/table.hpp"
@@ -51,12 +52,17 @@ inline constexpr int kNumLevels = VersionEdit::kNumLevels;
 // table cache, even after the cache evicted it.
 class TableFileLifetime {
 public:
-    TableFileLifetime(std::filesystem::path path, uint64_t number, std::weak_ptr<TableCache> cache)
-        : path_(std::move(path)), number_(number), cache_(std::move(cache)) {}
+    TableFileLifetime(std::filesystem::path path, uint64_t number, std::weak_ptr<TableCache> cache,
+                      std::shared_ptr<SstFileManager> file_manager = nullptr)
+        : path_(std::move(path)), number_(number), cache_(std::move(cache)), file_manager_(std::move(file_manager)) {}
 
     ~TableFileLifetime() {
         if (!obsolete_.load()) return;
         if (auto cache = cache_.lock()) cache->Evict(number_);
+        if (file_manager_) {
+            file_manager_->Remove(path_);  // maybe paced
+            return;
+        }
         std::error_code ec;
         std::filesystem::remove(path_, ec);  // a leftover file is removed on the next Open()
     }
@@ -70,6 +76,7 @@ private:
     const std::filesystem::path path_;
     const uint64_t number_;
     const std::weak_ptr<TableCache> cache_;
+    const std::shared_ptr<SstFileManager> file_manager_;
     std::atomic<bool> obsolete_{false};
 };
 

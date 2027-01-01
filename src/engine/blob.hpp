@@ -38,6 +38,7 @@
 #include "engine/coding.hpp"
 #include "engine/crc32.hpp"
 #include "engine/internal_key.hpp"
+#include "engine/sst_file_manager.hpp"
 #include "table/compression.hpp"
 #include "table/file.hpp"
 #include "table/format.hpp"
@@ -271,12 +272,18 @@ class BlobFile {
 public:
     // `may_delete`: whether the file is unlinked when the last reference
     // goes (checked then, so the DB can switch it off before closing).
-    BlobFile(std::filesystem::path path, uint64_t number, std::shared_ptr<const std::atomic<bool>> may_delete)
-        : path_(std::move(path)), number_(number), may_delete_(std::move(may_delete)) {}
+    BlobFile(std::filesystem::path path, uint64_t number, std::shared_ptr<const std::atomic<bool>> may_delete,
+             std::shared_ptr<SstFileManager> file_manager = nullptr)
+        : path_(std::move(path)), number_(number), may_delete_(std::move(may_delete)),
+          file_manager_(std::move(file_manager)) {}
 
     ~BlobFile() {
         if (may_delete_ && may_delete_->load()) {
             reader_.reset();
+            if (file_manager_) {
+                file_manager_->Remove(path_);  // maybe paced
+                return;
+            }
             std::error_code ec;
             std::filesystem::remove(path_, ec);  // a leftover file is removed on the next Open()
         }
@@ -332,6 +339,7 @@ private:
     const std::filesystem::path path_;
     const uint64_t number_;
     const std::shared_ptr<const std::atomic<bool>> may_delete_;
+    std::shared_ptr<SstFileManager> file_manager_;
     static constexpr uint64_t kUnknown = ~uint64_t{0};
     mutable std::atomic<uint64_t> record_bytes_{kUnknown};
     mutable std::mutex mu_;

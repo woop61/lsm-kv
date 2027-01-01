@@ -8,6 +8,7 @@
 #include "engine/histogram.hpp"
 #include "engine/listener.hpp"
 #include "engine/write_buffer_manager.hpp"
+#include "engine/sst_file_manager.hpp"
 #include "engine/db_iterator.hpp"
 #include "engine/internal_key.hpp"
 #include "engine/logger.hpp"
@@ -72,6 +73,8 @@ struct ColumnFamilyDescriptor {
 };
 
 // A directory for tables of deeper levels (Options::db_paths).
+struct Options;
+
 struct DbPath {
     std::filesystem::path path;
     // Tables written to this level or deeper go here (unless a later path
@@ -211,6 +214,10 @@ struct Options {
     // Each column family's write_buffer_size still applies. Null: none,
     // unless db_write_buffer_size is set.
     std::shared_ptr<WriteBufferManager> write_buffer_manager;
+    // Disk space limit for the table and blob files, and paced deletion of
+    // the ones no longer needed (engine/sst_file_manager.hpp); share it to
+    // cover several databases. Null: no limit, files deleted at once.
+    std::shared_ptr<SstFileManager> sst_file_manager;
     // Shorthand for a WriteBufferManager of this many bytes used by this
     // database alone (ignored when write_buffer_manager is set). 0: none.
     size_t db_write_buffer_size = 0;
@@ -243,6 +250,15 @@ struct Options {
     // passing of time alone creates (FIFO compaction's TTL) when nothing else
     // wakes them. 0: only when writes, flushes or compactions do.
     std::chrono::milliseconds periodic_work_interval{std::chrono::seconds(60)};
+    // Automatic recovery: once a failed WAL or manifest write (or WAL sync)
+    // makes the database read-only, a thread of its own calls Resume() up to
+    // this many times, waiting auto_resume_interval before the first try and
+    // twice as long before each next one (at most 32x). Worth turning on when
+    // such errors can clear up by themselves: a full disk that something
+    // else frees, a network volume that comes back. 0 (the default): the
+    // database stays read-only until Resume() or a reopen.
+    int max_auto_resume_attempts = 0;
+    std::chrono::milliseconds auto_resume_interval{std::chrono::seconds(1)};
     // Wall clock in Unix seconds, for table creation times (FIFO TTL).
     // Defaults to std::chrono::system_clock; tests may substitute their own.
     std::function<uint64_t()> now_seconds;
@@ -312,6 +328,15 @@ struct Options {
     // an I/O error at that step, handled exactly like a real one. May be
     // called from the background thread. Leave empty in production.
     std::function<void(std::string_view point)> fault_injection_hook;
+};
+
+// What DB::LoadLatestOptions read from a database's OPTIONS file
+// (engine/options_file.hpp).
+struct LoadedOptions {
+    Options options;                                    // database-wide and default column family settings
+    std::vector<ColumnFamilyDescriptor> column_families;  // the others
+    std::vector<std::string> unknown_keys;              // written by a newer build; ignored
+    std::filesystem::path file;
 };
 
 struct WriteOptions {
@@ -669,6 +694,14 @@ public:
     // Names of the column families of the (closed or open) database in
     // `dir`, "default" first. Reads the manifest only.
     static std::vector<std::string> ListColumnFamilies(const std::filesystem::path& dir);
+
+    // The settings the database last ran with, from the OPTIONS file it
+    // writes when it opens and whenever its options change or a column
+    // family comes or goes (the newest OPTIONS-NNNNNN in `dir`). Objects
+    // (merge operator, compaction filter, caches, listeners, ...) and
+    // db_paths are not stored: set them again before opening with these.
+    // Throws if there is none or it can't be parsed.
+    static LoadedOptions LoadLatestOptions(const std::filesystem::path& dir);
 
     // Read-only and secondary instances. Neither takes the directory lock
     // nor writes, renames or deletes any file (not even LOG: logging goes to
@@ -1078,6 +1111,19 @@ public:
     // space), and reopen: recovery replays the WAL up to the last complete
     // record, so every write that returned successfully is kept.
     [[nodiscard]] bool IsReadOnly() const;
+
+    // Makes a read-only database writable again without closing it, once
+    // the cause (say, a full disk) is fixed: writes a fresh manifest, moves
+    // writes to a new WAL, and flushes every memtable, so every write that
+    // returned successfully is in a table before new writes are accepted (the
+    // old WALs are no longer needed and go). Also clears a failed background
+    // flush or compaction (see WaitForBackgroundWork) and lets background
+    // work run again. No-op on a healthy database. Throws the error that
+    // stopped it (the database then stays, or becomes again, read-only), or
+    // DbWriteError when the database can't resume: opened read-only or as a
+    // secondary, or stopped by a simulated crash. Options::
+    // max_auto_resume_attempts calls this automatically.
+    void Resume();
     // Why the DB became read-only (empty while it is writable).
     [[nodiscard]] std::string ReadOnlyReason() const;
 
@@ -1202,6 +1248,8 @@ private:
     void ThrowIfWriteFailedLocked() const;
     // Makes the DB read-only (first reason wins) and wakes stalled writers.
     void MarkReadOnly(const std::string& why);
+    void AutoResumeLoop();
+    void StopAutoResume();
     void MakeRoomForWrite();
     // Tells wbm_ what this database's memtables hold. Writer side (reads
     // the active memtables' counters); takes mutex_ shared.
@@ -1229,7 +1277,9 @@ private:
     bool CompactOrCount(std::unique_lock<std::mutex>& work, ColumnFamilyData& cfd, const Compaction& c);
     // Freezes the active memtable of each column family in `cfds` (null:
     // all) that has data, starting a new WAL. Requires writer_mutex_.
-    void SwitchMemTablesLocked(const std::vector<ColumnFamilyData*>* cfds = nullptr);
+    // force_new_wal: open a new WAL even if every memtable is empty, and
+    // don't sync the old one (Resume(): it is flushed from memory instead).
+    void SwitchMemTablesLocked(const std::vector<ColumnFamilyData*>* cfds = nullptr, bool force_new_wal = false);
     // Requires flush_mutex_ (takes work_mutex_ for each commit). Flushes
     // every immutable memtable of every column family.
     void FlushImmutableMemTablesLocked();
@@ -1386,6 +1436,15 @@ private:
             : options_.db_write_buffer_size > 0 ? std::make_shared<WriteBufferManager>(options_.db_write_buffer_size)
                                                 : nullptr;  // archived WAL -> NowSeconds() when archived
     mutable std::map<uint64_t, SequenceNumber> wal_first_seq_;  // WAL -> its first update's sequence
+    const std::shared_ptr<SstFileManager> sfm_ = options_.sst_file_manager;
+    std::map<uint64_t, uint64_t> blob_file_sizes_;  // live blob file -> size, for sfm_ (work_mutex_)
+    void ReportSpaceLocked();  // requires work_mutex_ (or recovery)
+    // Writes OPTIONS-N with the current settings and removes older ones.
+    // Advisory: a failure is logged, not thrown.
+    void WriteOptionsFile() noexcept;
+    ColumnFamilyHandle* CreateColumnFamilyLocked(const std::string& name, const ColumnFamilyOptions& options);
+    void DropColumnFamilyLocked(ColumnFamilyHandle* column_family);
+    std::mutex options_file_mutex_;  // leaf lock
     MutableOptions mutable_;
     [[nodiscard]] MutableOptions Mutable() const {
         std::lock_guard lock(mutable_mutex_);
@@ -1425,6 +1484,15 @@ private:
     mutable std::mutex read_only_mutex_;  // leaf lock
     std::string read_only_reason_;
     mutable std::atomic<bool> simulated_crash_{false};  // a fault_injection_hook threw
+    // Automatic Resume() (Options::max_auto_resume_attempts): one thread,
+    // started the first time the database becomes read-only.
+    std::mutex resume_mutex_;  // leaf lock
+    std::condition_variable resume_cv_;
+    std::thread resume_thread_;
+    bool resume_pending_{false};   // became read-only; the thread should start trying
+    bool resume_active_{false};    // the thread is in its retry loop
+    bool resume_stop_{false};
+    uint64_t resumes_{0};          // successful Resume() calls (read_only_mutex_)
 
     // Background thread state (mutex_).
     std::vector<std::thread> bg_threads_;
