@@ -82,13 +82,18 @@ private:
 // the writer side.
 class MemTable {
 public:
-    using Table = SkipList<InternalKey, std::string>;
+    using Table = SkipList<InternalKey, std::string, InternalKeyLess>;
 
     MemTable() = default;
-    // With a Bloom filter of `bloom_bytes` over its keys (0: none). See
-    // ColumnFamilyOptions::memtable_bloom_size_ratio.
-    explicit MemTable(size_t bloom_bytes)
-        : bloom_(bloom_bytes > 0 ? std::make_unique<MemTableBloom>(bloom_bytes) : nullptr) {}
+    // With a Bloom filter of `bloom_bytes` over its keys (0: none; see
+    // ColumnFamilyOptions::memtable_bloom_size_ratio), keys ordered by `cmp`
+    // (null: bytewise).
+    explicit MemTable(size_t bloom_bytes, const sstable::Comparator* cmp = nullptr)
+        : cmp_(cmp),
+          bloom_(bloom_bytes > 0 ? std::make_unique<MemTableBloom>(bloom_bytes) : nullptr),
+          table_(InternalKeyLess{cmp}),
+          range_dels_(InternalKeyLess{cmp}) {}
+    [[nodiscard]] const sstable::Comparator* comparator() const noexcept { return cmp_; }
     ~MemTable() = default;
 
     MemTable(const MemTable&) = delete;
@@ -130,7 +135,7 @@ public:
 
     // Range tombstone [begin, end)@seq. An empty range is ignored.
     void AddRangeTombstone(SequenceNumber seq, std::string_view begin, std::string_view end) {
-        if (begin >= end) return;
+        if (sstable::CompareUserKeys(cmp_, begin, end) >= 0) return;
         range_dels_.Put(InternalKey(begin, seq, ValueType::kTypeRangeDeletion), std::string(end));
         payload_memory_ += HeapBytes(begin.size()) + HeapBytes(end.size());
         ++num_range_dels_;
@@ -146,9 +151,9 @@ public:
         SequenceNumber best = 0;
         for (auto it = range_dels_.begin(); it.Valid(); ++it) {
             const InternalKey& begin = it.key();
-            if (begin.user_key() > key) break;
+            if (sstable::CompareUserKeys(cmp_, begin.user_key(), key) > 0) break;
             const SequenceNumber seq = begin.sequence_number();
-            if (seq <= snapshot && seq > best && key < it.value()) best = seq;
+            if (seq <= snapshot && seq > best && sstable::CompareUserKeys(cmp_, key, it.value()) < 0) best = seq;
         }
         return best;
     }
@@ -244,10 +249,11 @@ private:
         return len > kSsoCapacity ? len + 1 : 0;
     }
 
+    const sstable::Comparator* cmp_ = nullptr;
     std::unique_ptr<MemTableBloom> bloom_;
     Table table_;
     // Range tombstones: (begin, seq) -> end. Same concurrency rules as table_.
-    SkipList<InternalKey, std::string> range_dels_;
+    SkipList<InternalKey, std::string, InternalKeyLess> range_dels_;
     size_t num_range_dels_{0};
     size_t payload_memory_{0};
     SequenceNumber max_seq_{0};

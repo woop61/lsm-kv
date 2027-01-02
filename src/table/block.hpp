@@ -38,8 +38,9 @@ class BlockBuilder {
 public:
     // `hash_util_ratio` > 0: keys are internal keys, and the block gets a
     // hash index over their user keys with that many keys per bucket.
-    explicit BlockBuilder(int restart_interval = 16, double hash_util_ratio = 0)
-        : restart_interval_(std::max(1, restart_interval)), hash_util_ratio_(hash_util_ratio) {
+    explicit BlockBuilder(int restart_interval = 16, double hash_util_ratio = 0,
+                          const Comparator* cmp = BytewiseComparator())
+        : restart_interval_(std::max(1, restart_interval)), hash_util_ratio_(hash_util_ratio), cmp_(cmp) {
         restarts_.push_back(0);
     }
 
@@ -56,7 +57,7 @@ public:
     // Keys must be added in strictly increasing internal-key order.
     void Add(std::string_view key, std::string_view value) {
         assert(!finished_);
-        assert(buffer_.empty() || CompareInternalKeys(key, last_key_) > 0);
+        assert(buffer_.empty() || CompareInternalKeys(cmp_, key, last_key_) > 0);
 
         size_t shared = 0;
         if (counter_ < restart_interval_) {
@@ -131,6 +132,7 @@ private:
 
     const int restart_interval_;
     const double hash_util_ratio_;
+    const Comparator* cmp_;
     std::vector<std::pair<uint32_t, uint8_t>> hashes_;  // per distinct user key: hash, restart run
     std::string buffer_;
     std::vector<uint32_t> restarts_;
@@ -176,7 +178,7 @@ public:
 
     class Iterator {
     public:
-        explicit Iterator(const Block* block) : block_(block) {}
+        Iterator(const Block* block, const Comparator* cmp) : block_(block), cmp_(cmp) {}
 
         [[nodiscard]] bool Valid() const noexcept { return current_ < block_->restart_offset_; }
         [[nodiscard]] std::string_view key() const { assert(Valid()); return key_; }
@@ -241,7 +243,7 @@ public:
             // The key's first entry is in that run: scan forward from it.
             SeekToRestartPoint(run);
             while (ParseNextEntry()) {
-                if (CompareInternalKeys(key_, target) >= 0) return true;
+                if (CompareInternalKeys(cmp_, key_, target) >= 0) return true;
             }
             return true;
         }
@@ -258,7 +260,7 @@ public:
             while (left < right) {
                 const uint32_t mid = left + (right - left + 1) / 2;
                 const std::string_view mid_key = RestartKey(mid);
-                if (CompareInternalKeys(mid_key, target) < 0) {
+                if (CompareInternalKeys(cmp_, mid_key, target) < 0) {
                     left = mid;
                 } else {
                     right = mid - 1;
@@ -267,7 +269,7 @@ public:
 
             SeekToRestartPoint(left);
             while (ParseNextEntry()) {
-                if (CompareInternalKeys(key_, target) >= 0) {
+                if (CompareInternalKeys(cmp_, key_, target) >= 0) {
                     return;
                 }
             }
@@ -333,6 +335,7 @@ public:
         }
 
         const Block* block_;
+        const Comparator* cmp_;
         size_t current_ = SIZE_MAX;  // offset of current entry; >= restart_offset_ means invalid
         size_t next_ = 0;
         uint32_t restart_index_ = 0;  // restart run of the current entry
@@ -340,7 +343,8 @@ public:
         std::string_view value_;
     };
 
-    [[nodiscard]] Iterator NewIterator() const { return Iterator(this); }
+    // Keys are internal keys ordered by `cmp`'s user-key order.
+    [[nodiscard]] Iterator NewIterator(const Comparator* cmp = BytewiseComparator()) const { return Iterator(this, cmp); }
 
 private:
     std::string data_;

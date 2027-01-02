@@ -316,7 +316,7 @@ private:
     const std::chrono::milliseconds lock_timeout_;
     uint64_t id_;
     std::shared_ptr<const Snapshot> snapshot_;
-    WriteBatchWithIndex batch_;
+    WriteBatchWithIndex batch_{db_.GetOptions().comparator};
     std::vector<Op> ops_;                  // the writes in order, to rebuild batch_ for savepoints
     std::vector<size_t> savepoints_;       // ops_.size() at each SetSavePoint
     std::set<std::string> locked_;         // tagged keys

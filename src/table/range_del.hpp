@@ -52,24 +52,28 @@ public:
     FragmentedRangeTombstones() = default;
 
     // Fragments `tombstones` (any order; empty ranges are ignored).
-    explicit FragmentedRangeTombstones(const std::vector<RangeTombstone>& tombstones) {
+    // Keys are ordered by `cmp` (the column family's comparator).
+    explicit FragmentedRangeTombstones(const std::vector<RangeTombstone>& tombstones,
+                                       const Comparator* cmp = BytewiseComparator())
+        : cmp_(cmp) {
+        const UserKeyLess less{cmp};
         std::vector<const RangeTombstone*> sorted;
         std::vector<std::string_view> points;
         for (const auto& t : tombstones) {
-            if (t.begin >= t.end) continue;
+            if (!less(t.begin, t.end)) continue;
             sorted.push_back(&t);
             points.push_back(t.begin);
             points.push_back(t.end);
         }
         if (sorted.empty()) return;
         std::sort(sorted.begin(), sorted.end(),
-                  [](const RangeTombstone* a, const RangeTombstone* b) { return a->begin < b->begin; });
-        std::sort(points.begin(), points.end());
+                  [&](const RangeTombstone* a, const RangeTombstone* b) { return less(a->begin, b->begin); });
+        std::sort(points.begin(), points.end(), less);
         points.erase(std::unique(points.begin(), points.end()), points.end());
 
         // Sweep the boundary points left to right, keeping the tombstones
         // that cover the current gap.
-        std::multimap<std::string_view, SequenceNumber> active;  // end -> seq
+        std::multimap<std::string_view, SequenceNumber, UserKeyLess> active(less);  // end -> seq
         size_t next = 0;
         for (size_t i = 0; i + 1 < points.size(); ++i) {
             const std::string_view at = points[i];
@@ -77,7 +81,7 @@ public:
                 active.emplace(sorted[next]->end, sorted[next]->seq);
                 ++next;
             }
-            while (!active.empty() && active.begin()->first <= at) active.erase(active.begin());
+            while (!active.empty() && !less(at, active.begin()->first)) active.erase(active.begin());
             if (active.empty()) continue;
             std::vector<SequenceNumber> seqs;
             seqs.reserve(active.size());
@@ -90,8 +94,10 @@ public:
 
     // Takes fragments that are already sorted, non-overlapping and valid
     // (decoded from a table: see Decode()).
-    static FragmentedRangeTombstones FromFragments(std::vector<Fragment> fragments) {
+    static FragmentedRangeTombstones FromFragments(std::vector<Fragment> fragments,
+                                                   const Comparator* cmp = BytewiseComparator()) {
         FragmentedRangeTombstones out;
+        out.cmp_ = cmp;
         out.fragments_ = std::move(fragments);
         return out;
     }
@@ -114,9 +120,10 @@ public:
 
     // The fragment covering `key`, or nullptr.
     [[nodiscard]] const Fragment* Find(std::string_view key) const {
+        const UserKeyLess less{cmp_};
         auto it = std::upper_bound(fragments_.begin(), fragments_.end(), key,
-                                   [](std::string_view k, const Fragment& f) { return k < f.end; });
-        if (it == fragments_.end() || key < it->begin) return nullptr;
+                                   [&](std::string_view k, const Fragment& f) { return less(k, f.end); });
+        if (it == fragments_.end() || less(key, it->begin)) return nullptr;
         return &*it;
     }
 
@@ -154,7 +161,8 @@ public:
     }
 
     // Validates everything the lookups rely on. Throws CorruptionError.
-    static FragmentedRangeTombstones Decode(std::string_view input) {
+    static FragmentedRangeTombstones Decode(std::string_view input, const Comparator* cmp = BytewiseComparator()) {
+        const UserKeyLess less{cmp};
         auto count = coding::GetVarint32(input);
         if (!count || *count > input.size()) throw CorruptionError("bad range deletion block");
         std::vector<Fragment> fragments;
@@ -164,8 +172,8 @@ public:
             auto end = begin ? coding::GetLengthPrefixed(input) : std::nullopt;
             auto n = end ? coding::GetVarint32(input) : std::nullopt;
             if (!n || *n == 0 || *n > input.size()) throw CorruptionError("bad range tombstone");
-            if (*begin >= *end) throw CorruptionError("empty range tombstone");
-            if (!fragments.empty() && *begin < fragments.back().end) {
+            if (!less(*begin, *end)) throw CorruptionError("empty range tombstone");
+            if (!fragments.empty() && less(*begin, fragments.back().end)) {
                 throw CorruptionError("range tombstones out of order");
             }
             Fragment f{std::string(*begin), std::string(*end), {}};
@@ -179,8 +187,10 @@ public:
             fragments.push_back(std::move(f));
         }
         if (!input.empty()) throw CorruptionError("trailing bytes in range deletion block");
-        return FromFragments(std::move(fragments));
+        return FromFragments(std::move(fragments), cmp);
     }
+
+    [[nodiscard]] const Comparator* comparator() const noexcept { return cmp_; }
 
 private:
     void Append(std::string begin, std::string end, std::vector<SequenceNumber> seqs) {
@@ -192,6 +202,7 @@ private:
         fragments_.push_back(Fragment{std::move(begin), std::move(end), std::move(seqs)});
     }
 
+    const Comparator* cmp_ = BytewiseComparator();
     std::vector<Fragment> fragments_;
 };
 

@@ -791,3 +791,20 @@ far below it, level 0 goes in pieces that each rewrite level 1 (8 MiB: 2.4x
 the write amplification), and a single oldest table with its overlaps can
 still exceed the cap.
 
+
+## Custom key order
+
+db_bench `fillrandom,readrandom,seekrandom,readseq`, 400K keys, defaults
+otherwise, release builds; microseconds per op, three runs each for main
+before the comparator and the branch with it, alternating.
+
+| build | fillrandom | readrandom | seekrandom | readseq |
+|---|---:|---:|---:|---:|
+| before (bytewise compare built in) | 2.55-2.63 | 6.24-6.48 | 11.18-11.60 | 0.355-0.368 |
+| after, bytewise (default) | 2.44-2.52 | 6.16-6.33 | 11.08-11.36 | 0.359-0.399 |
+| after, `--comparator=reverse` (two runs) | 2.50-2.57 | 6.12-6.24 | 11.01-11.08 | 0.362-0.363 |
+
+No cost for the default: every key comparison checks `IsBytewise()` (a
+plain bool) and compares inline, so the virtual call happens only for
+other orders. The reverse order costs about 3% on `readseq`, the most
+comparison-bound benchmark, and nothing measurable elsewhere.

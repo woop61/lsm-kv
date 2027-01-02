@@ -149,6 +149,10 @@ public:
         // Follows the new-file record it belongs to: file number, path id
         // (TableFileInfo::path_id, Options::db_paths).
         kFilePath = 19,
+        // The name of the key order (Options::comparator). Written only for
+        // a comparator other than the bytewise one, so a bytewise database's
+        // manifest stays readable by older builds.
+        kComparator = 20,
     };
 
     // Levels a table may live in. Kept here because the manifest validates it.
@@ -164,6 +168,7 @@ public:
     std::set<uint32_t> dropped_column_families;
     std::map<uint32_t, uint64_t> column_family_log_numbers;
     std::optional<uint32_t> max_column_family;
+    std::optional<std::string> comparator;  // kComparator
 
     void AddFile(TableFileInfo file) { new_files.push_back(std::move(file)); }
     void DeleteFile(uint64_t number) { deleted_files.insert(number); }
@@ -178,6 +183,10 @@ public:
 
     [[nodiscard]] std::string Encode() const {
         std::string out;
+        if (comparator) {
+            coding::PutVarint32(out, kComparator);
+            coding::PutLengthPrefixed(out, *comparator);
+        }
         if (log_number) {
             coding::PutVarint32(out, kLogNumber);
             coding::PutVarint64(out, *log_number);
@@ -387,6 +396,12 @@ public:
                         fail("file deletions");
                     }
                     edit.new_files.back().num_deletions = count;
+                    break;
+                }
+                case kComparator: {
+                    auto name = coding::GetLengthPrefixed(input);
+                    if (!name || name->empty() || edit.comparator) fail("comparator");
+                    edit.comparator.emplace(*name);
                     break;
                 }
                 case kFilePath: {

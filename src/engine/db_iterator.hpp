@@ -80,7 +80,8 @@ private:
 class LevelIterator final : public sstable::InternalIterator {
 public:
     explicit LevelIterator(std::vector<FileRef> files, bool fill_cache = true, size_t readahead_size = 0)
-        : all_files_(std::move(files)), fill_cache_(fill_cache), readahead_size_(readahead_size) {
+        : all_files_(std::move(files)), fill_cache_(fill_cache), readahead_size_(readahead_size),
+          cmp_(all_files_.empty() ? nullptr : all_files_.front()->cmp) {
         SetView(all_files_);
     }
 
@@ -96,7 +97,7 @@ public:
         std::vector<FileRef> view;
         for (const FileRef& f : all_files_) {
             if (f->EndsBefore(*prefix)) continue;
-            if (end && f->smallest_user_key() >= *end) break;
+            if (end && f->StartsAtOrAfter(*end)) break;
             if (f->table()->PrefixMayMatch(*prefix)) view.push_back(f);
         }
         SetView(std::move(view));
@@ -122,7 +123,7 @@ public:
         size_t hi = files_.size();
         while (lo < hi) {
             const size_t mid = lo + (hi - lo) / 2;
-            if (sstable::CompareInternalKeys(largest_[mid], internal_key) < 0) {
+            if (sstable::CompareInternalKeys(cmp_, largest_[mid], internal_key) < 0) {
                 lo = mid + 1;
             } else {
                 hi = mid;
@@ -193,6 +194,7 @@ private:
     std::vector<std::string> largest_;  // encoded largest key per table in view
     bool fill_cache_;
     size_t readahead_size_;
+    const sstable::Comparator* cmp_;
     std::unique_ptr<sstable::TableIterator> table_;
     size_t index_ = 0;
 };
@@ -219,11 +221,13 @@ public:
     // `prefix_extractor` with `prefix_same_as_start`: prefix mode, see Seek().
     DBIterator(std::unique_ptr<sstable::InternalIterator> iter, SequenceNumber sequence,
                std::optional<std::string> lower_bound, std::optional<std::string> upper_bound,
+               const sstable::Comparator* cmp,
                std::shared_ptr<const sstable::PrefixExtractor> prefix_extractor = nullptr,
                bool prefix_same_as_start = false, sstable::RangeTombstonesRef range_tombstones = nullptr,
                std::shared_ptr<const MergeOperator> merge_operator = nullptr,
                const LookupState::BlobResolver* resolve_blob = nullptr)
-        : range_tombstones_(std::move(range_tombstones)),
+        : cmp_(cmp),
+          range_tombstones_(std::move(range_tombstones)),
           merge_operator_(std::move(merge_operator)),
           resolve_blob_(resolve_blob),
           iter_(std::move(iter)),
@@ -315,7 +319,7 @@ public:
         SetPrefixFor(target);
         direction_ = kForward;
         ClearSaved();
-        if (lo_ && target < *lo_) target = *lo_;
+        if (lo_ && Less(target, *lo_)) target = *lo_;
         // Versions newer than the snapshot sort first; skip them right away.
         iter_->Seek(sstable::EncodeInternalKey(target, sequence_, kValueTypeForSeek));
         FindNextUserEntry(false);
@@ -324,13 +328,13 @@ public:
     // Last key <= target (and within bounds). Prefix mode as for Seek().
     void SeekForPrev(std::string_view target) {
         SetPrefixFor(target);
-        if (hi_ && target >= *hi_) {
+        if (hi_ && !Less(target, *hi_)) {
             PositionAtLast();
             return;
         }
         direction_ = kReverse;
         ClearSaved();
-        if (lo_ && target < *lo_) {
+        if (lo_ && Less(target, *lo_)) {
             Invalidate();
             return;
         }
@@ -428,8 +432,9 @@ private:
         lo_ = lower_;
         hi_ = upper_;
         if (prefix_) {
-            if (!lo_ || *lo_ < *prefix_) lo_ = *prefix_;
-            if (auto end = sstable::PrefixSuccessor(*prefix_); end && (!hi_ || *end < *hi_)) hi_ = std::move(end);
+            // (Prefix mode needs the bytewise comparator: see DB::Open.)
+            if (!lo_ || Less(*lo_, *prefix_)) lo_ = *prefix_;
+            if (auto end = sstable::PrefixSuccessor(*prefix_); end && (!hi_ || Less(*end, *hi_))) hi_ = std::move(end);
         }
         iter_->SetPrefix(prefix_);
     }
@@ -504,12 +509,12 @@ private:
         entity_.reset();
         for (; iter_->Valid(); iter_->Next()) {
             const sstable::ParsedInternalKey e = sstable::ParseInternalKey(iter_->key());
-            if (hi_ && e.user_key >= *hi_) break;
+            if (hi_ && !Less(e.user_key, *hi_)) break;
             if (e.sequence > sequence_) {  // newer than our snapshot
                 PerfCount(&PerfContext::internal_keys_skipped);
                 continue;
             }
-            if (skipping && e.user_key <= skip_key_) {  // older version of a handled key
+            if (skipping && !Less(skip_key_, e.user_key)) {  // older version of a handled key
                 PerfCount(&PerfContext::internal_keys_skipped);
                 continue;
             }
@@ -565,9 +570,9 @@ private:
         ClearSaved();
         while (iter_->Valid()) {
             const sstable::ParsedInternalKey e = sstable::ParseInternalKey(iter_->key());
-            if (lo_ && e.user_key < *lo_) break;
+            if (lo_ && Less(e.user_key, *lo_)) break;
             if (e.sequence <= sequence_) {
-                if (live && e.user_key < saved_key_) {
+                if (live && Less(e.user_key, saved_key_)) {
                     break;  // saved_key_ is live; e belongs to an earlier key
                 }
                 if (IsPointDeletion(e.type) || RangeDeleted(e)) {
@@ -619,7 +624,10 @@ private:
         direction_ = kReverse;
     }
 
+    bool Less(std::string_view a, std::string_view b) const { return sstable::CompareUserKeys(cmp_, a, b) < 0; }
+
     std::shared_ptr<const Version> version_;  // declared first: destroyed after iter_
+    const sstable::Comparator* cmp_;
     sstable::RangeTombstonesRef range_tombstones_;  // of every source, merged
     const std::shared_ptr<const MergeOperator> merge_operator_;
     const LookupState::BlobResolver* resolve_blob_;  // owned by the DB
@@ -649,6 +657,7 @@ inline std::unique_ptr<DBIterator> NewDBIterator(const std::vector<std::shared_p
                                                  const std::shared_ptr<const Version>& version,
                                                  SequenceNumber sequence, std::optional<std::string> lower_bound,
                                                  std::optional<std::string> upper_bound,
+                                                 const sstable::Comparator* cmp,
                                                  bool fill_cache = true,
                                                  std::shared_ptr<const sstable::PrefixExtractor> prefix_extractor = nullptr,
                                                  bool prefix_same_as_start = false,
@@ -678,7 +687,7 @@ inline std::unique_ptr<DBIterator> NewDBIterator(const std::vector<std::shared_p
     // Tables entirely outside [lower, upper) can't contribute.
     auto in_bounds = [&](const FileRef& f) {
         if (lower_bound && f->EndsBefore(*lower_bound)) return false;
-        if (upper_bound && f->smallest_user_key() >= *upper_bound) return false;
+        if (upper_bound && f->StartsAtOrAfter(*upper_bound)) return false;
         return true;
     };
     for (const FileRef& f : version->levels[0]) {
@@ -697,12 +706,12 @@ inline std::unique_ptr<DBIterator> NewDBIterator(const std::vector<std::shared_p
             children.push_back(std::make_unique<LevelIterator>(std::move(files), fill_cache, readahead_size));
         }
     }
-    auto it = std::make_unique<DBIterator>(std::make_unique<sstable::MergingIterator>(std::move(children)), sequence,
-                                           std::move(lower_bound), std::move(upper_bound),
+    auto it = std::make_unique<DBIterator>(std::make_unique<sstable::MergingIterator>(std::move(children), cmp),
+                                           sequence, std::move(lower_bound), std::move(upper_bound), cmp,
                                            std::move(prefix_extractor), prefix_same_as_start,
                                            tombstones.empty() ? nullptr
                                                               : std::make_shared<const sstable::FragmentedRangeTombstones>(
-                                                                        tombstones),
+                                                                        tombstones, cmp),
                                            std::move(merge_operator), resolve_blob);
     it->PinVersion(version);
     return it;

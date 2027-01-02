@@ -29,7 +29,7 @@ std::string IKey(const std::string& user_key, SequenceNumber seq, ValueType type
     return sstable::EncodeInternalKey(user_key, seq, type);
 }
 
-bool InternalLess(const KV& a, const KV& b) { return sstable::CompareInternalKeys(a.first, b.first) < 0; }
+bool InternalLess(const KV& a, const KV& b) { return sstable::CompareInternalKeys(sstable::BytewiseComparator(), a.first, b.first) < 0; }
 
 std::vector<KV> SortedEntries(std::vector<KV> v) {
     std::sort(v.begin(), v.end(), InternalLess);

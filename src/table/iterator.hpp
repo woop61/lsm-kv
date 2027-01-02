@@ -98,8 +98,9 @@ private:
 // unique sequence number. If they did, the child added first would win.
 class MergingIterator final : public InternalIterator {
 public:
-    explicit MergingIterator(std::vector<std::unique_ptr<InternalIterator>> children)
-        : children_(std::move(children)) {}
+    explicit MergingIterator(std::vector<std::unique_ptr<InternalIterator>> children,
+                             const Comparator* cmp = BytewiseComparator())
+        : children_(std::move(children)), cmp_(cmp) {}
 
     [[nodiscard]] bool Valid() const override { return current_ != nullptr; }
 
@@ -129,7 +130,7 @@ public:
             for (auto& child : children_) {
                 if (child.get() == current_) continue;
                 child->Seek(target);
-                if (child->Valid() && CompareInternalKeys(child->key(), target) == 0) child->Next();
+                if (child->Valid() && CompareInternalKeys(cmp_, child->key(), target) == 0) child->Next();
             }
             direction_ = kForward;
         }
@@ -170,7 +171,7 @@ private:
     void FindSmallest() {
         current_ = nullptr;
         for (auto& child : children_) {
-            if (child->Valid() && (current_ == nullptr || CompareInternalKeys(child->key(), current_->key()) < 0)) {
+            if (child->Valid() && (current_ == nullptr || CompareInternalKeys(cmp_, child->key(), current_->key()) < 0)) {
                 current_ = child.get();
             }
         }
@@ -180,13 +181,14 @@ private:
         current_ = nullptr;
         for (auto it = children_.rbegin(); it != children_.rend(); ++it) {
             auto& child = *it;
-            if (child->Valid() && (current_ == nullptr || CompareInternalKeys(child->key(), current_->key()) > 0)) {
+            if (child->Valid() && (current_ == nullptr || CompareInternalKeys(cmp_, child->key(), current_->key()) > 0)) {
                 current_ = child.get();
             }
         }
     }
 
     std::vector<std::unique_ptr<InternalIterator>> children_;
+    const Comparator* cmp_;
     InternalIterator* current_ = nullptr;
     Direction direction_ = kForward;
 };

@@ -246,8 +246,8 @@ inline std::pair<std::string, std::string> KeyRange(const std::vector<FileRef>& 
     std::string smallest(files.front()->smallest_user_key());
     std::string largest(files.front()->largest_user_key());
     for (const FileRef& f : files) {
-        if (f->smallest_user_key() < smallest) smallest = f->smallest_user_key();
-        if (f->largest_user_key() > largest) largest = f->largest_user_key();
+        if (sstable::CompareUserKeys(f->cmp, f->smallest_user_key(), smallest) < 0) smallest = f->smallest_user_key();
+        if (sstable::CompareUserKeys(f->cmp, f->largest_user_key(), largest) > 0) largest = f->largest_user_key();
     }
     return {smallest, largest};
 }
@@ -347,7 +347,7 @@ public:
         for (const Running& r : running_) {
             if (c.level == 0 && r.level == 0) return true;
             if (SpansMeet(c.level, c.output_level, r.level, r.output_level) &&
-                RangeOverlaps(r.smallest, r.largest, smallest, largest)) {
+                RangeOverlaps(r.smallest, r.largest, smallest, largest, c.inputs[0].front()->cmp)) {
                 return true;
             }
         }
@@ -448,9 +448,9 @@ inline std::vector<FileRef> ByOverlappingRatio(const Version& version, int level
     size_t first = 0;  // first table below that can still overlap
     for (size_t i = 0; i < files.size(); ++i) {
         const FileRef& f = files[i];
-        while (first < below.size() && below[first]->largest_user_key() < f->smallest_user_key()) ++first;
+        while (first < below.size() && below[first]->EndsBefore(f->smallest_user_key())) ++first;
         uint64_t overlap = 0;
-        for (size_t j = first; j < below.size() && !(below[j]->smallest_user_key() > f->largest_user_key()); ++j) {
+        for (size_t j = first; j < below.size() && !below[j]->StartsAfter(f->largest_user_key()); ++j) {
             overlap += below[j]->info.file_size;
         }
         ratios.emplace_back(static_cast<double>(overlap) / static_cast<double>(std::max<uint64_t>(f->info.file_size, 1)),
@@ -525,7 +525,10 @@ inline std::optional<Compaction> PickCompaction(const Version& version, const Co
         // Start after the pointer, wrap around.
         size_t start = 0;
         if (!pointer.empty()) {
-            while (start < files.size() && !(files[start]->largest_user_key() > pointer)) ++start;
+            while (start < files.size() &&
+                   sstable::CompareUserKeys(files[start]->cmp, files[start]->largest_user_key(), pointer) <= 0) {
+                ++start;
+            }
             if (start == files.size()) start = 0;
         }
         for (size_t i = 0; i < files.size(); ++i) {
@@ -1039,7 +1042,7 @@ inline sstable::FragmentedRangeTombstones CompactRangeTombstones(const sstable::
             kept.push_back(sstable::RangeTombstone{f.begin, f.end, seq});
         }
     }
-    return sstable::FragmentedRangeTombstones(kept);
+    return sstable::FragmentedRangeTombstones(kept, input.comparator());
 }
 
 // The part of `tombstones` inside [begin, end) (nullopt = unbounded).
@@ -1050,11 +1053,12 @@ inline sstable::FragmentedRangeTombstones ClipRangeTombstones(const sstable::Fra
     for (const auto& f : tombstones.fragments()) {
         std::string b = f.begin;
         std::string e = f.end;
-        if (begin && b < *begin) b = *begin;
-        if (end && e > *end) e = *end;
-        if (b < e) out.push_back({std::move(b), std::move(e), f.seqs});
+        const sstable::Comparator* cmp = tombstones.comparator();
+        if (begin && sstable::CompareUserKeys(cmp, b, *begin) < 0) b = *begin;
+        if (end && sstable::CompareUserKeys(cmp, e, *end) > 0) e = *end;
+        if (sstable::CompareUserKeys(cmp, b, e) < 0) out.push_back({std::move(b), std::move(e), f.seqs});
     }
-    return sstable::FragmentedRangeTombstones::FromFragments(std::move(out));
+    return sstable::FragmentedRangeTombstones::FromFragments(std::move(out), tombstones.comparator());
 }
 
 // Merge operator and compaction filter for a compaction (both optional).
@@ -1396,7 +1400,8 @@ inline CompactionResult RunCompaction(const Compaction& c, const Version& versio
                                                                         hooks.readahead_size));
         }
     }
-    sstable::MergingIterator input(std::move(children));
+    const sstable::Comparator* const cmp = table_options.comparator;
+    sstable::MergingIterator input(std::move(children), cmp);
     const size_t num_snapshots = [&] {
         std::vector<SequenceNumber> distinct = snapshots;
         std::sort(distinct.begin(), distinct.end());
@@ -1404,7 +1409,7 @@ inline CompactionResult RunCompaction(const Compaction& c, const Version& versio
     }();
     EntryDropper dropper(std::move(snapshots));
     KeyCompactor compactor(dropper, num_snapshots, hooks, c.output_level);
-    const sstable::FragmentedRangeTombstones all_tombstones(input_tombstones);
+    const sstable::FragmentedRangeTombstones all_tombstones(input_tombstones, cmp);
 
     // Whether data older than the output may exist outside this compaction:
     // in a deeper level, or (a universal compaction writing level 0) in an
@@ -1422,12 +1427,12 @@ inline CompactionResult RunCompaction(const Compaction& c, const Version& versio
     };
     auto key_may_exist_below = [&](std::string_view key) {
         return version.KeyMayExistBelow(c.output_level, key) || other_l0([&](const FileMeta& f) {
-                   return !(key < f.smallest_user_key()) && !f.EndsBefore(key);
+                   return !f.StartsAfter(key) && !f.EndsBefore(key);
                });
     };
     auto range_may_exist_below = [&](std::string_view begin, std::string_view end) {
         return version.RangeMayExistBelow(c.output_level, begin, end) || other_l0([&](const FileMeta& f) {
-                   return !f.EndsBefore(begin) && f.smallest_user_key() < end;
+                   return !f.EndsBefore(begin) && !f.StartsAtOrAfter(end);
                });
     };
 
@@ -1526,7 +1531,9 @@ inline CompactionResult RunCompaction(const Compaction& c, const Version& versio
             input.SeekToFirst();
         }
         for (; input.Valid(); input.Next()) {
-            if (range.end && !(sstable::ParseInternalKey(input.key()).user_key < *range.end)) break;
+            if (range.end && sstable::CompareUserKeys(cmp, sstable::ParseInternalKey(input.key()).user_key, *range.end) >= 0) {
+                break;
+            }
             ++result.entries_read;
             if (should_stop && result.entries_read % 4096 == 0 && should_stop()) {
                 throw CompactionAborted();
@@ -1587,16 +1594,17 @@ inline std::vector<std::string> SubcompactionBoundaries(const Compaction& c, siz
     const uint64_t by_size = target_file_size == 0 ? 1 : total / target_file_size;
     const size_t n = static_cast<size_t>(std::min<uint64_t>(max_subcompactions, by_size));
     if (n <= 1) return {};
-    std::sort(files.begin(), files.end(), [](const FileMeta* a, const FileMeta* b) {
-        return a->smallest_user_key() < b->smallest_user_key();
+    const sstable::Comparator* const cmp = files.front()->cmp;
+    std::sort(files.begin(), files.end(), [cmp](const FileMeta* a, const FileMeta* b) {
+        return sstable::CompareUserKeys(cmp, a->smallest_user_key(), b->smallest_user_key()) < 0;
     });
     const std::string_view first = files.front()->smallest_user_key();
     std::vector<std::string> out;
     uint64_t seen = 0;
     for (const FileMeta* f : files) {
         // Split before f once the files before it hold the next share.
-        if (seen * n >= total * (out.size() + 1) && f->smallest_user_key() > first &&
-            (out.empty() || f->smallest_user_key() > out.back())) {
+        if (seen * n >= total * (out.size() + 1) && f->StartsAfter(first) &&
+            (out.empty() || f->StartsAfter(out.back()))) {
             out.emplace_back(f->smallest_user_key());
             if (out.size() + 1 == n) break;
         }

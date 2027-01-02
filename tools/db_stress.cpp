@@ -36,6 +36,7 @@
 #include "crash_ops.hpp"
 #include "flags.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -46,7 +47,10 @@
 #include <random>
 #include <set>
 #include <string>
+#include <string_view>
 #include <thread>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 #include "engine/posix_io.hpp"
@@ -124,12 +128,33 @@ std::string SingleDeleteKey(int t, int n) {
 }
 std::vector<std::map<int, std::string>> g_single_delete_models;
 
-// Iterators over the owned keys only ("k..."), not the counters.
-ReadOptions OwnedKeysOnly() {
+// Seeds with seed % 7 == 6 keep keys in reverse bytewise order
+// (Options::comparator): the checks below then expect descending keys.
+bool g_reverse = false;
+
+// Whether a sorts before b in the database's order.
+bool KeyLess(std::string_view a, std::string_view b) { return g_reverse ? b < a : a < b; }
+
+// Read bounds covering every key that starts with `prefix` (one character),
+// in the database's order.
+ReadOptions PrefixRange(char prefix) {
     ReadOptions ro;
-    ro.lower_bound = "k";
-    ro.upper_bound = "l";
+    const std::string first(1, prefix);
+    const std::string next(1, static_cast<char>(prefix + 1));
+    // Reverse: from next (exclusive in effect: no key equals it) down to,
+    // not including, the bare prefix, which no real key equals either.
+    ro.lower_bound = g_reverse ? next : first;
+    ro.upper_bound = g_reverse ? first : next;
     return ro;
+}
+
+// Iterators over the owned keys only ("k..."), not the counters.
+ReadOptions OwnedKeysOnly() { return PrefixRange('k'); }
+
+// The database range holding exactly Key(a) .. Key(b - 1) (a < b).
+std::pair<std::string, std::string> KeyIndexRange(int a, int b) {
+    if (!g_reverse) return {Key(a), Key(b)};
+    return {Key(b - 1), a == 0 ? std::string("k") : Key(a - 1)};
 }
 
 // The state of all keys: model[k] is the value of Key(k). Thread t only
@@ -208,6 +233,7 @@ Options MakeOptions(const Config& c, sstable::CompressionType codec) {
     // rest read ahead automatically, like every scan).
     if (c.seed % 3 == 1) o.compaction_readahead_size = 64 * 1024;
     o.max_subcompactions = 3;  // big compactions run in pieces, on threads of their own
+    if (c.seed % 7 == 6) o.comparator = sstable::ReverseBytewiseComparator();
     return o;
 }
 
@@ -365,12 +391,13 @@ void Worker(DB& db, const Config& c, int t, const std::vector<ColumnFamilyHandle
                 const int base = own_block() * kBlock;
                 const int a = static_cast<int>(rng() % kBlock);
                 const int b = a + 1 + static_cast<int>(rng() % static_cast<uint64_t>(kBlock - a));
+                const auto [begin, end] = KeyIndexRange(base + a, base + b);
                 if (rng() % 4 == 0) {
                     // Same effect for readers without snapshots, which is
                     // all the checks below use for these keys.
-                    db.DeleteFilesInRange(cf, Key(base + a), Key(base + b));
+                    db.DeleteFilesInRange(cf, begin, end);
                 } else {
-                    db.DeleteRange(wo, cf, Key(base + a), Key(base + b));
+                    db.DeleteRange(wo, cf, begin, end);
                 }
                 for (int k = base + a; k < base + b && k < c.keys; ++k) model[static_cast<size_t>(k)].reset();
                 ++counters.range_deletes;
@@ -434,18 +461,22 @@ void Worker(DB& db, const Config& c, int t, const std::vector<ColumnFamilyHandle
                     }
                 }
                 ReadOptions ro;
-                ro.lower_bound = Key(base);
-                ro.upper_bound = Key(limit);
+                std::tie(ro.lower_bound, ro.upper_bound) = KeyIndexRange(base, limit);
                 auto it = txn->NewIterator(ro, cf);
-                int expect = base;
+                // In key index order (the database's order may be reverse).
+                std::vector<std::pair<int, std::string>> seen;
                 for (it->SeekToFirst(); it->Valid(); it->Next()) {
-                    const int k = std::stoi(std::string(it->key().substr(1)));
+                    seen.emplace_back(std::stoi(std::string(it->key().substr(1))), std::string(it->value()));
+                }
+                if (g_reverse) std::reverse(seen.begin(), seen.end());
+                int expect = base;
+                for (const auto& [k, value] : seen) {
+                    if (k < expect) failures.Add("txn iterator out of order at " + Key(k));
                     for (; expect < k; ++expect) {
                         if (current(expect)) failures.Add("txn iterator skipped " + Key(expect));
                     }
-                    if (current(k) != std::string(it->value())) {
-                        failures.Add("txn iterator " + Key(k) + " = " + Show(std::string(it->value())) + ", want " +
-                                     Show(current(k)));
+                    if (current(k) != value) {
+                        failures.Add("txn iterator " + Key(k) + " = " + Show(value) + ", want " + Show(current(k)));
                     }
                     expect = k + 1;
                 }
@@ -498,9 +529,11 @@ void Worker(DB& db, const Config& c, int t, const std::vector<ColumnFamilyHandle
                     it->SeekForPrev(Key(start));
                 }
                 int expect = start;  // next owned key index we should meet
+                // The direction in key indexes: the database's order may be reverse.
+                const bool ascending = forward != g_reverse;
                 auto step_expect = [&](int k) {
                     // Owned keys strictly between `expect` and k must be absent.
-                    if (forward) {
+                    if (ascending) {
                         for (int j = expect; j < k; ++j) {
                             if (Owner(j, c.threads) == t && model[static_cast<size_t>(j)]) {
                                 failures.Add("scan skipped " + Key(j));
@@ -519,7 +552,7 @@ void Worker(DB& db, const Config& c, int t, const std::vector<ColumnFamilyHandle
                 std::string prev;
                 for (int n = 0; n < 30 && it->Valid(); ++n) {
                     const std::string key(it->key());
-                    if (!prev.empty() && (forward ? key <= prev : key >= prev)) {
+                    if (!prev.empty() && (forward ? !KeyLess(prev, key) : !KeyLess(key, prev))) {
                         failures.Add("scan out of order: " + prev + " then " + key);
                     }
                     prev = key;
@@ -533,7 +566,7 @@ void Worker(DB& db, const Config& c, int t, const std::vector<ColumnFamilyHandle
                     }
                     if (forward) it->Next(); else it->Prev();
                 }
-                if (!it->Valid()) step_expect(forward ? c.keys : -1);
+                if (!it->Valid()) step_expect(ascending ? c.keys : -1);
                 ++counters.scans;
                 if (rng() % 2 == 0) kept[ci] = std::move(it);
             } else if (dice < 99) {
@@ -584,8 +617,9 @@ void Worker(DB& db, const Config& c, int t, const std::vector<ColumnFamilyHandle
                 ++counters.snapshot_reads;
             } else if (t == 0 && rng() % 20 == 0) {
                 const int a = static_cast<int>(rng() % static_cast<uint64_t>(c.keys));
-                const std::string begin = Key(a);
-                const std::string end = Key(a + c.keys / 10);
+                std::string begin = Key(a);
+                std::string end = Key(a + c.keys / 10);
+                if (g_reverse) std::swap(begin, end);
                 const std::vector<LiveTableInfo> tables = db.GetLiveTables(cf);
                 if (rng() % 2 == 0 && !tables.empty()) {
                     // A random table one level down. Refusals (a level in
@@ -626,9 +660,7 @@ void VerifyAll(DB& db, const std::vector<ColumnFamilyHandle*>& cfs, const std::v
             }
         }
     }
-    ReadOptions sd_range;
-    sd_range.lower_bound = "s";
-    sd_range.upper_bound = "t";
+    const ReadOptions sd_range = PrefixRange('s');
     std::map<std::string, std::string> scanned;
     auto sd_it = db.NewIterator(sd_range);
     for (sd_it->SeekToFirst(); sd_it->Valid(); sd_it->Next()) scanned.emplace(sd_it->key(), sd_it->value());
@@ -653,7 +685,7 @@ void VerifyColumnFamily(DB& db, ColumnFamilyHandle* cf, const Model& model, Fail
         if (got != model[k]) failures.Add("verify Get(" + Key(static_cast<int>(k)) + ")" + where + " = " + Show(got) +
                                           ", want " + Show(model[k]));
     }
-    std::map<std::string, std::string> expected;
+    std::map<std::string, std::string, decltype(&KeyLess)> expected(&KeyLess);
     for (size_t k = 0; k < model.size(); ++k) {
         if (model[k]) expected.emplace(Key(static_cast<int>(k)), *model[k]);
     }
@@ -677,6 +709,7 @@ void VerifyColumnFamily(DB& db, ColumnFamilyHandle* cf, const Model& model, Fail
 }
 
 int RunStress(const Config& c) {
+    g_reverse = c.seed % 7 == 6;
     std::vector<sstable::CompressionType> codecs;
     for (auto t : {sstable::CompressionType::kNone, sstable::CompressionType::kSnappy,
                    sstable::CompressionType::kZstd}) {

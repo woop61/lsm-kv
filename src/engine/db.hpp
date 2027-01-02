@@ -83,6 +83,11 @@ struct DbPath {
 };
 
 struct Options {
+    // Order of the keys (table/comparator.hpp): bytewise by default;
+    // sstable::ReverseBytewiseComparator() or your own. Every column family
+    // uses it. Fixed for the life of the database: its name is recorded,
+    // and opening with another one fails. Must outlive the DB.
+    const sstable::Comparator* comparator = sstable::BytewiseComparator();
     // Create the database directory if it does not exist.
     bool create_if_missing = true;
     // Fail Open() if a database already exists in the directory.
@@ -657,11 +662,13 @@ public:
     [[nodiscard]] std::shared_ptr<MemTable> NewMemTable(size_t write_buffer_size) const {
         const double ratio = std::min(options.memtable_bloom_size_ratio, 0.25);
         return std::make_shared<MemTable>(
-                ratio > 0 ? static_cast<size_t>(static_cast<double>(write_buffer_size) * ratio) : 0);
+                ratio > 0 ? static_cast<size_t>(static_cast<double>(write_buffer_size) * ratio) : 0, cmp());
     }
+    // The user-key order (Options::comparator; the same for every column family).
+    [[nodiscard]] const sstable::Comparator* cmp() const noexcept { return table_options.comparator; }
 
     // Read state (DB::mutex_; see there for which other locks writers hold).
-    std::shared_ptr<MemTable> mem = std::make_shared<MemTable>();
+    std::shared_ptr<MemTable> mem;  // set by the constructor
     std::deque<ImmutableMemTable> imm;  // oldest first
     std::shared_ptr<const Version> current = std::make_shared<Version>();
     // Oldest WAL that may hold data of `mem`.
@@ -1437,6 +1444,7 @@ private:
                                                 : nullptr;  // archived WAL -> NowSeconds() when archived
     mutable std::map<uint64_t, SequenceNumber> wal_first_seq_;  // WAL -> its first update's sequence
     const std::shared_ptr<SstFileManager> sfm_ = options_.sst_file_manager;
+    const sstable::Comparator* const cmp_ = options_.table_options.comparator;
     std::map<uint64_t, uint64_t> blob_file_sizes_;  // live blob file -> size, for sfm_ (work_mutex_)
     void ReportSpaceLocked();  // requires work_mutex_ (or recovery)
     // Writes OPTIONS-N with the current settings and removes older ones.

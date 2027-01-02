@@ -85,7 +85,7 @@ public:
 private:
     void Add(std::string_view key, ValueType type, std::string_view value) {
         if (!builder_) throw std::logic_error("SstFileWriter: call Open first");
-        if (info_.num_entries > 0 && key <= info_.largest_key) {
+        if (info_.num_entries > 0 && sstable::CompareUserKeys(options_.comparator, key, info_.largest_key) <= 0) {
             throw std::invalid_argument("SstFileWriter: keys must be added in strictly increasing order");
         }
         builder_->Add(sstable::EncodeInternalKey(key, 0, type), value);

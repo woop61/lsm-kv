@@ -139,6 +139,6 @@ private:
     DB& db_;
     WriteOptions write_options_;
     std::shared_ptr<const Snapshot> snapshot_;
-    WriteBatchWithIndex batch_;
+    WriteBatchWithIndex batch_{db_.GetOptions().comparator};
     std::set<std::pair<uint32_t, std::string>> tracked_;
 };
