@@ -1,0 +1,482 @@
+// User-defined timestamps (sstable::BytewiseComparatorWithU64Ts): writes
+// with timestamps, reads as of a time (Get, MultiGet, GetEntity, iterators
+// in both directions with seeks, bounds and timestamp()), merges across
+// timestamps, a randomized model test with flushes, compactions and reopens
+// over table formats (hash index, partitioned index), the full-history
+// cutoff in compaction, and the features that refuse timestamps.
+
+#include <gtest/gtest.h>
+#include "engine/db.hpp"
+#include "engine/merge_operator.hpp"
+#include "engine/transaction_db.hpp"
+#include "support/temp_dir.hpp"
+#include "table/comparator.hpp"
+
+#include <cstdio>
+#include <map>
+#include <optional>
+#include <random>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <tuple>
+#include <atomic>
+#include <vector>
+
+namespace {
+
+Options TsOptions() {
+    Options o;
+    o.comparator = sstable::BytewiseComparatorWithU64Ts();
+    o.write_buffer_size = 8 * 1024;
+    o.table_options.block_size = 512;
+    o.table_options.sync = false;
+    o.table_options.compression = sstable::CompressionType::kNone;
+    o.compaction.level0_file_num_compaction_trigger = 3;
+    o.compaction.max_bytes_for_level_base = 24 * 1024;
+    o.compaction.level_size_multiplier = 3;
+    o.compaction.target_file_size = 4 * 1024;
+    o.use_background_thread = false;
+    o.merge_operator = std::make_shared<StringAppendOperator>(",");
+    o.info_log = std::make_shared<NullLogger>();
+    return o;
+}
+
+ReadOptions At(uint64_t ts) {
+    ReadOptions ro;
+    ro.timestamp = ts;
+    return ro;
+}
+
+// (key, value, timestamp) of a scan.
+using Row = std::tuple<std::string, std::string, uint64_t>;
+
+std::vector<Row> Scan(DB& db, ReadOptions ro) {
+    std::vector<Row> out;
+    auto it = db.NewIterator(ro);
+    for (it->SeekToFirst(); it->Valid(); it->Next()) out.emplace_back(it->key(), it->value(), it->timestamp());
+    return out;
+}
+
+std::vector<Row> ScanBackward(DB& db, ReadOptions ro) {
+    std::vector<Row> out;
+    auto it = db.NewIterator(ro);
+    for (it->SeekToLast(); it->Valid(); it->Prev()) out.emplace_back(it->key(), it->value(), it->timestamp());
+    return out;
+}
+
+// Every write of one key, oldest first (timestamps never decrease).
+struct Op {
+    uint64_t ts;
+    enum Kind { kPut, kDelete, kMerge } kind;
+    std::string value;
+};
+using History = std::map<std::string, std::vector<Op>>;
+
+// The key as of `ts`: value and the timestamp of its newest write <= ts.
+std::optional<std::pair<std::string, uint64_t>> ValueAt(const std::vector<Op>& ops, uint64_t ts) {
+    std::optional<std::string> value;
+    uint64_t newest = 0;
+    bool any = false;
+    for (const Op& op : ops) {
+        if (op.ts > ts) break;
+        any = true;
+        newest = op.ts;
+        switch (op.kind) {
+            case Op::kPut:
+                value = op.value;
+                break;
+            case Op::kDelete:
+                value.reset();
+                break;
+            case Op::kMerge:
+                value = value ? *value + "," + op.value : op.value;
+                break;
+        }
+    }
+    if (!any || !value) return std::nullopt;
+    return std::make_pair(*value, newest);
+}
+
+std::vector<Row> ModelScan(const History& h, uint64_t ts) {
+    std::vector<Row> out;
+    for (const auto& [key, ops] : h) {
+        if (auto v = ValueAt(ops, ts)) out.emplace_back(key, v->first, v->second);
+    }
+    return out;
+}
+
+std::string Key(int i) {
+    char buf[16];
+    std::snprintf(buf, sizeof(buf), "k%04d", i);
+    return buf;
+}
+
+// With `cutoff`, full_history_ts_low follows half the current time and
+// reads stay at or above it.
+void RunModel(Options options, uint32_t seed, bool cutoff = false) {
+    ScopedTempDir dir;
+    auto db = DB::Open(options, dir.path());
+    History history;
+    std::mt19937 rng(seed);
+    uint64_t now = 1;
+    uint64_t low = 0;
+    for (int round = 0; round < 6; ++round) {
+        if (cutoff && round > 0) {
+            low = now / 2;
+            MutableColumnFamilyOptions m = db->GetColumnFamilyOptions(nullptr);
+            m.compaction.full_history_ts_low = low;
+            db->SetColumnFamilyOptions(nullptr, m);
+        }
+        for (int i = 0; i < 800; ++i) {
+            const std::string key = Key(static_cast<int>(rng() % 150));
+            now += 1 + rng() % 3;
+            const auto dice = rng() % 100;
+            if (dice < 60) {
+                const std::string value = "v" + std::to_string(now);
+                db->Put({}, key, now, value);
+                history[key].push_back({now, Op::kPut, value});
+            } else if (dice < 80) {
+                db->Delete({}, key, now);
+                history[key].push_back({now, Op::kDelete, {}});
+            } else if (dice < 95) {
+                const std::string operand = "m" + std::to_string(now);
+                db->Merge({}, key, now, operand);
+                history[key].push_back({now, Op::kMerge, operand});
+            } else {
+                WriteBatch batch;
+                batch.Put(nullptr, key, now, "b" + std::to_string(now));
+                db->Write({}, batch);
+                history[key].push_back({now, Op::kPut, "b" + std::to_string(now)});
+            }
+        }
+        // Reads at the present and at random points of the past.
+        for (int r = 0; r < 8; ++r) {
+            const uint64_t ts = r == 0 ? now : std::max<uint64_t>(low, 1 + rng() % now);
+            const std::vector<Row> expected = ModelScan(history, ts);
+            ASSERT_EQ(Scan(*db, At(ts)), expected) << "round " << round << " ts " << ts;
+            ASSERT_EQ(ScanBackward(*db, At(ts)), std::vector<Row>(expected.rbegin(), expected.rend()))
+                    << "round " << round << " ts " << ts;
+            for (int k = 0; k < 20; ++k) {
+                const std::string key = Key(static_cast<int>(rng() % 160));
+                const auto it = history.find(key);
+                const auto want = it == history.end() ? std::nullopt : ValueAt(it->second, ts);
+                const auto got = db->Get(At(ts), key);
+                ASSERT_EQ(got.has_value(), want.has_value()) << key << " at " << ts;
+                if (got) ASSERT_EQ(*got, want->first) << key << " at " << ts;
+            }
+            // Seek / SeekForPrev and a direction switch.
+            auto iter = db->NewIterator(At(ts));
+            const std::string target = Key(static_cast<int>(rng() % 150));
+            iter->Seek(target);
+            auto first = std::find_if(expected.begin(), expected.end(),
+                                      [&](const Row& row) { return std::get<0>(row) >= target; });
+            if (first == expected.end()) {
+                EXPECT_FALSE(iter->Valid());
+            } else {
+                ASSERT_TRUE(iter->Valid());
+                EXPECT_EQ(Row(iter->key(), iter->value(), iter->timestamp()), *first);
+                iter->Next();
+                if (first + 1 != expected.end()) {
+                    ASSERT_TRUE(iter->Valid());
+                    EXPECT_EQ(std::string(iter->key()), std::get<0>(*(first + 1)));
+                    iter->Prev();
+                    ASSERT_TRUE(iter->Valid());
+                    EXPECT_EQ(Row(iter->key(), iter->value(), iter->timestamp()), *first);
+                }
+            }
+            // MultiGet agrees with Get.
+            std::vector<std::string> keys{Key(3), Key(77), Key(140), Key(3)};
+            const auto multi = db->MultiGet(At(ts), std::vector<std::string_view>(keys.begin(), keys.end()));
+            for (size_t n = 0; n < keys.size(); ++n) EXPECT_EQ(multi[n], db->Get(At(ts), keys[n])) << keys[n];
+        }
+        if (round % 2 == 1) db->CompactRange(std::nullopt, std::nullopt);
+        if (round % 3 == 2) {
+            db.reset();
+            db = DB::Open(options, dir.path());
+        }
+    }
+    db->CompactRange(std::nullopt, std::nullopt);
+    for (uint64_t ts : {now, now / 2, now / 7, uint64_t{1}}) {
+        if (ts >= low) EXPECT_EQ(Scan(*db, At(ts)), ModelScan(history, ts));
+    }
+}
+
+}  // namespace
+
+TEST(TimestampTest, ReadsAsOfATime) {
+    ScopedTempDir dir;
+    auto db = DB::Open(TsOptions(), dir.path());
+    db->Put({}, "k", 10, "v10");
+    db->Put({}, "k", 20, "v20");
+    db->Delete({}, "k", 30);
+    db->Put({}, "k", 40, "v40");
+    db->Put({}, "other", 15, "o15");
+    auto check = [&] {
+        EXPECT_EQ(db->Get(At(5), "k"), std::nullopt);
+        EXPECT_EQ(db->Get(At(10), "k"), "v10");
+        EXPECT_EQ(db->Get(At(19), "k"), "v10");
+        EXPECT_EQ(db->Get(At(20), "k"), "v20");
+        EXPECT_EQ(db->Get(At(35), "k"), std::nullopt);
+        EXPECT_EQ(db->Get(At(40), "k"), "v40");
+        EXPECT_EQ(db->Get({}, "k"), "v40");  // no timestamp: the newest
+        EXPECT_EQ(Scan(*db, At(25)), (std::vector<Row>{{"k", "v20", 20}, {"other", "o15", 15}}));
+        EXPECT_EQ(Scan(*db, At(35)), (std::vector<Row>{{"other", "o15", 15}}));
+        EXPECT_EQ(Scan(*db, At(12)), (std::vector<Row>{{"k", "v10", 10}}));
+    };
+    check();
+    db->Flush();
+    check();
+    db->CompactRange(std::nullopt, std::nullopt);
+    check();  // compaction keeps all history
+}
+
+TEST(TimestampTest, MergesStackAcrossTimestamps) {
+    ScopedTempDir dir;
+    auto db = DB::Open(TsOptions(), dir.path());
+    db->Put({}, "k", 1, "a");
+    db->Merge({}, "k", 2, "b");
+    db->Flush();
+    db->Merge({}, "k", 3, "c");
+    EXPECT_EQ(db->Get(At(1), "k"), "a");
+    EXPECT_EQ(db->Get(At(2), "k"), "a,b");
+    EXPECT_EQ(db->Get({}, "k"), "a,b,c");
+    auto it = db->NewIterator(At(2));
+    it->SeekToFirst();
+    ASSERT_TRUE(it->Valid());
+    EXPECT_EQ(it->value(), "a,b");
+    EXPECT_EQ(it->timestamp(), 2u);
+    db->CompactRange(std::nullopt, std::nullopt);
+    EXPECT_EQ(db->Get(At(2), "k"), "a,b");
+    EXPECT_EQ(db->Get({}, "k"), "a,b,c");
+}
+
+TEST(TimestampTest, BoundsAndSeeks) {
+    ScopedTempDir dir;
+    auto db = DB::Open(TsOptions(), dir.path());
+    for (int i = 0; i < 20; ++i) {
+        for (uint64_t ts = 1; ts <= 3; ++ts) db->Put({}, Key(i), ts * 10, Key(i) + "@" + std::to_string(ts * 10));
+    }
+    db->Flush();
+    ReadOptions ro = At(25);
+    ro.lower_bound = Key(5);
+    ro.upper_bound = Key(8);
+    EXPECT_EQ(Scan(*db, ro), (std::vector<Row>{{Key(5), Key(5) + "@20", 20},
+                                              {Key(6), Key(6) + "@20", 20},
+                                              {Key(7), Key(7) + "@20", 20}}));
+    EXPECT_EQ(ScanBackward(*db, ro).size(), 3u);
+    auto it = db->NewIterator(At(30));
+    it->SeekForPrev(Key(9) + "z");
+    ASSERT_TRUE(it->Valid());
+    EXPECT_EQ(it->key(), Key(9));
+    EXPECT_EQ(it->timestamp(), 30u);
+    it->Prev();
+    ASSERT_TRUE(it->Valid());
+    EXPECT_EQ(it->key(), Key(8));
+    it->Next();
+    ASSERT_TRUE(it->Valid());
+    EXPECT_EQ(it->key(), Key(9));
+    EXPECT_EQ(db->GetApproximateSizes({{Key(0), Key(20)}})[0] > 0, true);
+    db->CompactRange(Key(3), Key(6));
+    EXPECT_EQ(Scan(*db, At(10)).size(), 20u);
+}
+
+TEST(TimestampTest, ModelPlainTables) { RunModel(TsOptions(), 1); }
+
+TEST(TimestampTest, ModelHashIndexAndMemtableBloom) {
+    Options o = TsOptions();
+    o.table_options.data_block_hash_index = true;
+    o.memtable_bloom_size_ratio = 0.05;
+    RunModel(o, 2);
+}
+
+TEST(TimestampTest, ModelPartitionedIndexAndFilters) {
+    Options o = TsOptions();
+    o.table_options.index_partition_size = 256;
+    RunModel(o, 3);
+}
+
+TEST(TimestampTest, ModelWithCutoffAndSubcompactions) {
+    Options o = TsOptions();
+    o.max_subcompactions = 4;
+    RunModel(o, 4, /*cutoff=*/true);
+}
+
+// Writers on their own keys take timestamps from one counter while
+// background flushes and compactions run; then readers check past states
+// from several threads while compactions with a rising cutoff go on.
+TEST(TimestampTest, ConcurrentWritersAndReaders) {
+    ScopedTempDir dir;
+    Options options = TsOptions();
+    options.use_background_thread = true;
+    options.max_background_compactions = 2;
+    options.max_subcompactions = 2;
+    auto db = DB::Open(options, dir.path());
+    constexpr int kThreads = 4;
+    constexpr int kKeys = 200;
+    std::atomic<uint64_t> clock{0};
+    std::vector<History> histories(kThreads);  // thread t owns keys with i % kThreads == t
+    std::vector<std::thread> writers;
+    for (int t = 0; t < kThreads; ++t) {
+        writers.emplace_back([&, t] {
+            std::mt19937 rng(100 + t);
+            for (int n = 0; n < 3000; ++n) {
+                const std::string key = Key(static_cast<int>(rng() % (kKeys / kThreads)) * kThreads + t);
+                const uint64_t ts = ++clock;
+                const auto dice = rng() % 10;
+                if (dice < 6) {
+                    db->Put({}, key, ts, "v" + std::to_string(ts));
+                    histories[t][key].push_back({ts, Op::kPut, "v" + std::to_string(ts)});
+                } else if (dice < 8) {
+                    db->Delete({}, key, ts);
+                    histories[t][key].push_back({ts, Op::kDelete, {}});
+                } else {
+                    db->Merge({}, key, ts, "m" + std::to_string(ts));
+                    histories[t][key].push_back({ts, Op::kMerge, "m" + std::to_string(ts)});
+                }
+            }
+        });
+    }
+    for (auto& w : writers) w.join();
+    History all;
+    for (auto& h : histories) all.merge(h);
+    const uint64_t now = clock.load();
+
+    std::atomic<bool> stop{false};
+    std::thread compactor([&] {
+        for (uint64_t low = now / 8; low <= now / 2 && !stop; low += now / 8) {
+            MutableColumnFamilyOptions m = db->GetColumnFamilyOptions(nullptr);
+            m.compaction.full_history_ts_low = low;
+            db->SetColumnFamilyOptions(nullptr, m);
+            db->CompactRange(std::nullopt, std::nullopt);
+        }
+    });
+    std::vector<std::thread> readers;
+    std::atomic<int> mismatches{0};
+    for (int r = 0; r < 3; ++r) {
+        readers.emplace_back([&, r] {
+            std::mt19937 rng(200 + r);
+            for (int n = 0; n < 2000; ++n) {
+                const uint64_t ts = now / 2 + rng() % (now / 2 + 1);  // never below the final cutoff
+                const std::string key = Key(static_cast<int>(rng() % kKeys));
+                const auto it = all.find(key);
+                const auto want = it == all.end() ? std::nullopt : ValueAt(it->second, ts);
+                const auto got = db->Get(At(ts), key);
+                if (got.has_value() != want.has_value() || (got && *got != want->first)) ++mismatches;
+            }
+        });
+    }
+    for (auto& t : readers) t.join();
+    stop = true;
+    compactor.join();
+    EXPECT_EQ(mismatches.load(), 0);
+    for (uint64_t ts : {now, now / 2 + now / 4, now / 2}) EXPECT_EQ(Scan(*db, At(ts)), ModelScan(all, ts)) << ts;
+}
+
+TEST(TimestampTest, FullHistoryCutoffDropsOldVersions) {
+    ScopedTempDir dir;
+    Options options = TsOptions();
+    auto db = DB::Open(options, dir.path());
+    for (uint64_t ts = 1; ts <= 20; ++ts) {
+        for (int i = 0; i < 50; ++i) db->Put({}, Key(i), ts, std::string(50, 'a' + static_cast<char>(ts % 26)));
+    }
+    db->Delete({}, Key(0), 21);
+    db->Flush();
+    db->CompactRange(std::nullopt, std::nullopt);
+    auto entries = [&] {
+        uint64_t n = 0;
+        for (const auto& t : db->GetLiveTables()) n += t.num_entries;
+        return n;
+    };
+    EXPECT_EQ(entries(), 50u * 20 + 1);  // all history kept
+
+    MutableColumnFamilyOptions m = db->GetColumnFamilyOptions(nullptr);
+    m.compaction.full_history_ts_low = 15;
+    db->SetColumnFamilyOptions(nullptr, m);
+    db->CompactRange(std::nullopt, std::nullopt);
+    // Per key: versions 15..20 plus 14, the newest below the cutoff.
+    EXPECT_EQ(entries(), 49u * 7 + 8);
+    EXPECT_EQ(db->Get(At(15), Key(3)), std::string(50, 'a' + 15));
+    EXPECT_EQ(db->Get(At(17), Key(3)), std::string(50, 'a' + 17));
+    EXPECT_EQ(db->Get({}, Key(0)), std::nullopt);
+    EXPECT_THROW((void)db->Get(At(13), Key(3)), std::invalid_argument);
+    EXPECT_THROW((void)db->NewIterator(At(2)), std::invalid_argument);
+    m.compaction.full_history_ts_low = 10;
+    EXPECT_THROW(db->SetColumnFamilyOptions(nullptr, m), std::invalid_argument);
+
+    // Past the newest write: each key keeps its newest version only, and
+    // the deleted key disappears.
+    m.compaction.full_history_ts_low = 100;
+    db->SetColumnFamilyOptions(nullptr, m);
+    db->CompactRange(std::nullopt, std::nullopt);
+    EXPECT_EQ(entries(), 49u);
+    EXPECT_EQ(Scan(*db, At(100)).size(), 49u);
+    db.reset();
+    db = DB::Open(options, dir.path());  // the cutoff is in the OPTIONS file only
+    EXPECT_EQ(Scan(*db, {}).size(), 49u);
+}
+
+TEST(TimestampTest, CutoffKeepsWhatSnapshotsSee) {
+    ScopedTempDir dir;
+    auto db = DB::Open(TsOptions(), dir.path());
+    db->Put({}, "k", 1, "old");
+    auto snap = db->GetSnapshot();
+    db->Put({}, "k", 2, "new");
+    MutableColumnFamilyOptions m = db->GetColumnFamilyOptions(nullptr);
+    m.compaction.full_history_ts_low = 10;
+    db->SetColumnFamilyOptions(nullptr, m);
+    db->CompactRange(std::nullopt, std::nullopt);
+    ReadOptions ro;
+    ro.snapshot = snap->sequence();
+    EXPECT_EQ(db->Get(ro, "k"), "old");  // "new" isn't visible to the snapshot, so "old" stays
+    EXPECT_EQ(db->Get({}, "k"), "new");
+}
+
+TEST(TimestampTest, UnsupportedCallsAreRefused) {
+    ScopedTempDir dir;
+    auto db = DB::Open(TsOptions(), dir.path());
+    EXPECT_THROW(db->Put({}, "k", "v"), std::invalid_argument);
+    EXPECT_THROW(db->Delete({}, "k"), std::invalid_argument);
+    EXPECT_THROW(db->Merge({}, "k", "m"), std::invalid_argument);
+    EXPECT_THROW(db->SingleDelete({}, "k"), std::invalid_argument);
+    EXPECT_THROW(db->DeleteRange({}, "a", "b"), std::invalid_argument);
+    EXPECT_THROW(db->DeleteFilesInRange("a", "b"), std::invalid_argument);
+    EXPECT_THROW((void)db->BeginTransaction(), std::invalid_argument);
+    WriteBatch batch;
+    batch.Put("short", "v");  // no room for a timestamp
+    EXPECT_THROW(db->Write({}, batch), std::invalid_argument);
+    WriteBatch ranged;
+    ranged.DeleteRange("aaaaaaaaaa", "bbbbbbbbbb");
+    EXPECT_THROW(db->Write({}, ranged), std::invalid_argument);
+    db.reset();
+
+    Options bad = TsOptions();
+    bad.row_cache = std::make_shared<RowCache>(1 << 20);
+    EXPECT_THROW(DB::Open(bad, dir.path()), std::invalid_argument);
+    bad = TsOptions();
+    bad.blob.enable = true;
+    EXPECT_THROW(DB::Open(bad, dir.path()), std::invalid_argument);
+    EXPECT_THROW(TransactionDB::Open(TsOptions(), {}, dir.path()), std::invalid_argument);
+    Options plain = TsOptions();
+    plain.comparator = sstable::BytewiseComparator();
+    EXPECT_THROW(DB::Open(plain, dir.path()), std::invalid_argument);  // the order is recorded
+
+    ScopedTempDir other;
+    auto no_ts = DB::Open(plain, other.path());
+    EXPECT_THROW(no_ts->Put({}, "k", 1, "v"), std::invalid_argument);
+    EXPECT_THROW((void)no_ts->Get(At(1), "k"), std::invalid_argument);
+}
+
+TEST(TimestampTest, EncodingSortsNewestFirst) {
+    const sstable::Comparator* c = sstable::BytewiseComparatorWithU64Ts();
+    EXPECT_EQ(c->timestamp_size(), 8u);
+    const std::string a5 = "a" + sstable::EncodeTimestamp(5);
+    const std::string a9 = "a" + sstable::EncodeTimestamp(9);
+    const std::string b1 = "b" + sstable::EncodeTimestamp(1);
+    const std::string ab1 = "ab" + sstable::EncodeTimestamp(1);
+    EXPECT_LT(c->Compare(a9, a5), 0);  // newer first
+    EXPECT_LT(c->Compare(a5, ab1), 0);  // then by key
+    EXPECT_LT(c->Compare(ab1, b1), 0);
+    EXPECT_EQ(c->Compare(a5, a5), 0);
+    EXPECT_EQ(sstable::DecodeTimestamp(sstable::EncodeTimestamp(0x0102030405060708ull)), 0x0102030405060708ull);
+}

@@ -189,6 +189,28 @@ TEST(ComparatorTest, LengthFirstOrderModel) { RunModelTest(LengthFirst(), 7); }
 
 TEST(ComparatorTest, BytewiseOrderModel) { RunModelTest(sstable::BytewiseComparator(), 5); }
 
+TEST(ComparatorTest, DirectionSwitchesInReverseOrder) {
+    ScopedTempDir dir;
+    auto db = DB::Open(SmallOptions(sstable::ReverseBytewiseComparator()), dir.path());
+    for (const char* k : {"a", "b", "c", "d"}) db->Put({}, k, k);
+    db->Flush();
+    db->Put({}, "bb", "bb");
+    auto it = db->NewIterator({});
+    it->Seek("c");
+    ASSERT_TRUE(it->Valid());
+    EXPECT_EQ(it->key(), "c");
+    it->Next();  // reverse order: c, bb, b, a
+    EXPECT_EQ(it->key(), "bb");
+    it->Prev();
+    ASSERT_TRUE(it->Valid());
+    EXPECT_EQ(it->key(), "c");
+    it->Prev();
+    EXPECT_EQ(it->key(), "d");
+    it->Next();
+    it->Next();
+    EXPECT_EQ(it->key(), "bb");
+}
+
 TEST(ComparatorTest, WrongComparatorIsRefused) {
     ScopedTempDir dir;
     {

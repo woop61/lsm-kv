@@ -202,7 +202,7 @@ public:
             return {};
         }
         const ParsedInternalKey parsed = ParseInternalKey(it.key());
-        if (parsed.user_key != user_key) {
+        if (!SameKey(parsed.user_key, user_key)) {
             return {};
         }
         if (IsPointDeletion(parsed.type)) {
@@ -297,7 +297,8 @@ public:
             if (!bit.SeekForGet(target)) return false;
             for (; bit.Valid(); bit.Next()) {
                 const ParsedInternalKey parsed = ParseInternalKey(bit.key());
-                if (parsed.user_key != user_key) return false;
+                if (!SameKey(parsed.user_key, user_key)) return false;
+                if (parsed.sequence > snapshot) continue;  // (timestamps: a newer version of another timestamp)
                 if (fn(parsed.type, parsed.sequence, bit.value())) return true;
             }
             // The key's versions go on in the next blocks.
@@ -306,7 +307,8 @@ public:
             while (it.Valid() && CompareInternalKeys(options_.comparator, it.key(), memo->limit) <= 0) it.Next();
             for (; it.Valid(); it.Next()) {
                 const ParsedInternalKey parsed = ParseInternalKey(it.key());
-                if (parsed.user_key != user_key) return false;
+                if (!SameKey(parsed.user_key, user_key)) return false;
+                if (parsed.sequence > snapshot) continue;  // (timestamps: a newer version of another timestamp)
                 if (fn(parsed.type, parsed.sequence, it.value())) return true;
             }
             return false;
@@ -324,10 +326,19 @@ public:
         }
         for (; it.Valid(); it.Next()) {
             const ParsedInternalKey parsed = ParseInternalKey(it.key());
-            if (parsed.user_key != user_key) return false;
+            if (!SameKey(parsed.user_key, user_key)) return false;
+            if (parsed.sequence > snapshot) continue;  // (timestamps: a newer version of another timestamp)
             if (fn(parsed.type, parsed.sequence, it.value())) return true;
         }
         return false;
+    }
+
+    // Whether `entry` (a user key in the table) is a version of the key
+    // `target` looks up: the same key, or with timestamps the same key
+    // whatever its timestamp (target ends with the read timestamp).
+    [[nodiscard]] bool SameKey(std::string_view entry, std::string_view target) const {
+        const size_t ts = TimestampSize(options_.comparator);
+        return ts == 0 ? entry == target : StripTimestamp(entry, ts) == StripTimestamp(target, ts);
     }
 
     // Bloom filter probe only. False means the key is definitely absent.
@@ -341,7 +352,7 @@ public:
             // top-level index finds for it; if any version of user_key is
             // in the table, that entry is one, and the key is in that
             // partition's filter. Past every partition: nothing is there.
-            std::string_view probe = user_key;
+            std::string_view probe = StripTimestamp(user_key, TimestampSize(options_.comparator));
             if (!filter_whole_keys_) {
                 const PrefixExtractor* extractor = MatchingPrefixExtractor();
                 if (extractor == nullptr || !extractor->InDomain(user_key)) return true;
@@ -353,7 +364,9 @@ public:
             return PartitionMayMatch(top.value(), probe);
         }
         if (filter_.empty()) return true;
-        if (filter_whole_keys_) return filter::KeyMayMatch(user_key, filter_);
+        if (filter_whole_keys_) {
+            return filter::KeyMayMatch(StripTimestamp(user_key, TimestampSize(options_.comparator)), filter_);
+        }
         const PrefixExtractor* extractor = MatchingPrefixExtractor();
         if (extractor == nullptr || !extractor->InDomain(user_key)) return true;
         return filter::KeyMayMatch(extractor->Transform(user_key), filter_);

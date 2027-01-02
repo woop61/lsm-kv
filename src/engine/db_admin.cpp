@@ -310,7 +310,7 @@ RepairInfo DB::Repair(const std::filesystem::path& dir, const Options& options,
         CompactionResult result =
                 RunCompaction(c, nothing_below, {}, dir, options_of(cf), options.compaction.target_file_size,
                               [&] { return next_number++; }, {},
-                              CompactionHooks{merge_operator.get(), nullptr, nullptr, &blob_settings});
+                              CompactionHooks{merge_operator.get(), nullptr, nullptr, &blob_settings, 0, 0, std::nullopt});
         for (size_t i = 0; i < result.outputs.size(); ++i) {
             const auto& meta = result.outputs[i];
             TableFileInfo out = TableFileInfo::FromMeta(meta, 1, cf);

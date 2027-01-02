@@ -172,6 +172,7 @@ std::vector<Field<T>> ColumnFamilyFields() {
             KV_OPT_NUM(T, "compaction.target_file_size", compaction.target_file_size),
             KV_OPT_NUM(T, "compaction.max_grandparent_overlap_bytes", compaction.max_grandparent_overlap_bytes),
             KV_OPT_NUM(T, "compaction.max_compaction_bytes", compaction.max_compaction_bytes),
+            KV_OPT_NUM(T, "compaction.full_history_ts_low", compaction.full_history_ts_low),
             KV_OPT_NUM(T, "compaction.universal.size_ratio", compaction.universal.size_ratio),
             KV_OPT_NUM(T, "compaction.universal.min_merge_width", compaction.universal.min_merge_width),
             KV_OPT_NUM(T, "compaction.universal.max_merge_width", compaction.universal.max_merge_width),

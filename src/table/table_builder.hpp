@@ -73,13 +73,16 @@ public:
         }
 
         if (options_.bloom_bits_per_key > 0) {
-            const std::string_view user_key = ExtractUserKey(internal_key);
+            // With timestamps the filter holds keys without them: a lookup
+            // can't know the timestamps of the versions it looks for.
+            const size_t ts = TimestampSize(options_.comparator);
+            const std::string_view user_key = StripTimestamp(ExtractUserKey(internal_key), ts);
             // Consecutive versions of one user key share a single filter
             // entry, and consecutive keys with one prefix share the prefix's.
             // A key or prefix that continues into a new filter partition
             // goes into that partition's filter too.
             if (options_.whole_key_filtering &&
-                (num_entries_ == 0 || new_partition_ || ExtractUserKey(last_key_) != user_key)) {
+                (num_entries_ == 0 || new_partition_ || StripTimestamp(ExtractUserKey(last_key_), ts) != user_key)) {
                 filter_keys_.emplace_back(user_key);
             }
             const PrefixExtractor* extractor = options_.prefix_extractor.get();

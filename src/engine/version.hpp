@@ -162,15 +162,39 @@ public:
     void Lookup(LookupState& state, bool fill_cache = true, const RowCacheRef* row_cache = nullptr,
                 LookupMemo* memo = nullptr) const {
         const std::string_view key = state.key();
+        // With timestamps, `key` ends with the read timestamp and the
+        // versions to read run from it to the key's oldest timestamp (0).
+        const size_t ts = levels_ts_size();
+        std::string oldest_version;
+        if (ts > 0) {
+            oldest_version.assign(sstable::StripTimestamp(key, ts));
+            oldest_version.append(ts, '\0');
+        }
+        const std::string_view last = ts > 0 ? std::string_view(oldest_version) : key;
         for (const FileRef& f : levels[0]) {
-            if (f->StartsAfter(key) || f->EndsBefore(key)) continue;
+            if (f->StartsAfter(last) || f->EndsBefore(key)) continue;
             if (Probe(*f, state, fill_cache, row_cache, memo)) return;
         }
         for (int level = 1; level < kNumLevels; ++level) {
-            const FileRef* f = FindFile(level, key);
+            const FileRef* f = FindFile(level, key, last);
             if (f == nullptr) continue;
             if (Probe(**f, state, fill_cache, row_cache, memo)) return;
+            if (ts == 0) continue;
+            // Versions with other timestamps are other user keys, which
+            // may go on in the next tables of the level.
+            const auto& files = levels[static_cast<size_t>(level)];
+            for (auto next = f + 1; next != files.data() + files.size() && !(*next)->StartsAfter(last); ++next) {
+                if (Probe(**next, state, fill_cache, row_cache, memo)) return;
+            }
         }
+    }
+
+    // The timestamp size of the keys in this version (0 if empty).
+    [[nodiscard]] size_t levels_ts_size() const {
+        for (const auto& files : levels) {
+            if (!files.empty()) return sstable::TimestampSize(files.front()->cmp);
+        }
+        return 0;
     }
 
     // Sequence number of the newest entry in the tables that affects `key`:
@@ -214,11 +238,14 @@ public:
     }
 
     // Level >= 1 only: the file whose range contains `key`, or nullptr.
-    [[nodiscard]] const FileRef* FindFile(int level, std::string_view key) const {
+    [[nodiscard]] const FileRef* FindFile(int level, std::string_view key) const { return FindFile(level, key, key); }
+    // The first file of `level` (>= 1) that may hold a key of [key, last]
+    // (with timestamps: the versions of one key, newest to oldest).
+    [[nodiscard]] const FileRef* FindFile(int level, std::string_view key, std::string_view last) const {
         const auto& files = levels[static_cast<size_t>(level)];
         auto it = std::lower_bound(files.begin(), files.end(), key,
                                    [](const FileRef& f, std::string_view k) { return f->EndsBefore(k); });
-        if (it == files.end() || (*it)->StartsAfter(key)) return nullptr;
+        if (it == files.end() || (*it)->StartsAfter(last)) return nullptr;
         return &*it;
     }
 

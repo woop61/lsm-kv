@@ -148,6 +148,7 @@ if(KVSTORE_BUILD_TESTS)
             tests/test_internal_key_format.cpp
             tests/test_sst_file_manager.cpp
             tests/test_comparator.cpp
+            tests/test_timestamps.cpp
             tests/test_block.cpp
             tests/test_sstable.cpp
             tests/test_flush.cpp
@@ -201,6 +202,7 @@ if(KVSTORE_BUILD_TESTS)
 
     # A short multi-threaded stress run (several reopens, all codecs) as a test.
     add_test(NAME db_stress_short COMMAND db_stress --seconds=6 --rounds=3 --threads=4 --keys=4000 --seed=1)
+    add_test(NAME db_stress_timestamps COMMAND db_stress --mode=timestamps --seconds=6 --rounds=3 --threads=4 --keys=2000 --seed=3)
     add_test(NAME example_basic COMMAND example_basic ${CMAKE_CURRENT_BINARY_DIR}/example_basic_db)
 endif()
 

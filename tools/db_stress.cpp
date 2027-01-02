@@ -32,6 +32,7 @@
 
 #include "engine/db.hpp"
 #include "engine/transaction.hpp"
+#include "table/comparator.hpp"
 #include "table/compression.hpp"
 #include "crash_ops.hpp"
 #include "flags.hpp"
@@ -806,6 +807,294 @@ int RunStress(const Config& c) {
     return failures.failed() ? 1 : 0;
 }
 
+// --mode=timestamps (and stress seeds with seed % 9 == 8): one column
+// family ordered by sstable::BytewiseComparatorWithU64Ts. Every write takes
+// the next value of a shared clock; thread t owns the keys with
+// Owner(k) == t and keeps their whole history, so it can check its own keys
+// as of any past time: Get, MultiGet and scans in both directions (values
+// and timestamp()) while the other threads write, flush and compact, and
+// thread 0 keeps raising full_history_ts_low to half the clock. Reads below
+// the cutoff must throw. Each round reopens the database and checks every
+// key at the current time, at the cutoff and in between.
+namespace ts_stress {
+
+struct Op {
+    uint64_t ts;
+    enum Kind : uint8_t { kPut, kDelete, kMerge } kind;
+    std::string value;
+};
+using History = std::map<int, std::vector<Op>>;  // by key index, oldest first
+
+// The key as of `ts`: its value and the timestamp of its newest write <= ts.
+std::optional<std::pair<std::string, uint64_t>> ValueAt(const std::vector<Op>& ops, uint64_t ts) {
+    std::optional<std::string> value;
+    uint64_t newest = 0;
+    for (const Op& op : ops) {
+        if (op.ts > ts) break;
+        newest = op.ts;
+        if (op.kind == Op::kPut) value = op.value;
+        else if (op.kind == Op::kDelete) value.reset();
+        else value = value ? *value + "," + op.value : op.value;
+    }
+    if (!value) return std::nullopt;
+    return std::make_pair(*value, newest);
+}
+
+// Folds what lies below `low` into one op (reads never go there), so
+// histories stay small.
+void Trim(History& h, uint64_t low) {
+    for (auto& [k, ops] : h) {
+        size_t below = 0;
+        while (below < ops.size() && ops[below].ts < low) ++below;
+        if (below < 2) continue;
+        const uint64_t ts = ops[below - 1].ts;
+        const auto v = ValueAt(ops, ts);
+        Op folded{ts, v ? Op::kPut : Op::kDelete, v ? v->first : std::string()};
+        ops.erase(ops.begin(), ops.begin() + static_cast<std::ptrdiff_t>(below));
+        ops.insert(ops.begin(), std::move(folded));
+    }
+}
+
+ReadOptions At(uint64_t ts) {
+    ReadOptions ro;
+    ro.timestamp = ts;
+    return ro;
+}
+
+std::string Where(uint64_t ts) { return " at ts " + std::to_string(ts); }
+
+// Compares the owned keys (or all, for owner < 0) of a scan at `ts` with
+// the histories, in both directions.
+void CheckScan(DB& db, const std::vector<History>& histories, int owner, int threads, uint64_t ts, Failures& failures) {
+    std::vector<std::tuple<std::string, std::string, uint64_t>> want;
+    std::map<std::string, const std::vector<Op>*> keys;
+    for (size_t t = 0; t < histories.size(); ++t) {
+        if (owner >= 0 && static_cast<int>(t) != owner) continue;
+        for (const auto& [k, ops] : histories[t]) keys.emplace(Key(k), &ops);
+    }
+    for (const auto& [key, ops] : keys) {
+        if (auto v = ValueAt(*ops, ts)) want.emplace_back(key, v->first, v->second);
+    }
+    auto owned = [&](std::string_view key) {
+        return owner < 0 || Owner(std::stoi(std::string(key.substr(1))), threads) == owner;
+    };
+    auto it = db.NewIterator(At(ts));
+    size_t i = 0;
+    for (it->SeekToFirst(); it->Valid(); it->Next()) {
+        if (!owned(it->key())) continue;
+        if (i >= want.size() || std::get<0>(want[i]) != it->key() || std::get<1>(want[i]) != it->value() ||
+            std::get<2>(want[i]) != it->timestamp()) {
+            failures.Add("timestamp scan diverges at " + std::string(it->key()) + " ts " + std::to_string(it->timestamp()) +
+                         Where(ts) + " (want " + (i < want.size() ? std::get<0>(want[i]) : "<end>") + ")");
+            return;
+        }
+        ++i;
+    }
+    if (i != want.size()) failures.Add("timestamp scan ended early before " + std::get<0>(want[i]) + Where(ts));
+    i = want.size();
+    for (it->SeekToLast(); it->Valid(); it->Prev()) {
+        if (!owned(it->key())) continue;
+        if (i == 0 || std::get<0>(want[i - 1]) != it->key() || std::get<1>(want[i - 1]) != it->value() ||
+            std::get<2>(want[i - 1]) != it->timestamp()) {
+            failures.Add("reverse timestamp scan diverges at " + std::string(it->key()) + Where(ts));
+            return;
+        }
+        --i;
+    }
+    if (i != 0) failures.Add("reverse timestamp scan ended early" + Where(ts));
+}
+
+void Worker(DB& db, const Config& c, int t, History& history, std::atomic<uint64_t>& clock, std::atomic<uint64_t>& low,
+            const std::vector<History>& histories, Failures& failures, Counters& counters,
+            std::chrono::steady_clock::time_point deadline, uint64_t round) {
+    std::mt19937_64 rng(c.seed * 1000003 + round * 101 + static_cast<uint64_t>(t));
+    std::vector<int> mine;
+    for (int k = 0; k < c.keys; ++k) {
+        if (Owner(k, c.threads) == t) mine.push_back(k);
+    }
+    const std::string pad(static_cast<size_t>(std::max(c.value_size - 12, 0)), 'x');
+    auto pick = [&] { return mine[rng() % mine.size()]; };
+    auto write = [&](WriteBatch* batch) {
+        const int k = pick();
+        const uint64_t ts = ++clock;
+        const auto dice = rng() % 10;
+        Op op{ts, dice < 6 ? Op::kPut : dice < 8 ? Op::kDelete : Op::kMerge, {}};
+        if (op.kind == Op::kPut) op.value = "v" + std::to_string(ts) + pad;
+        if (op.kind == Op::kMerge) op.value = "m" + std::to_string(ts);
+        if (batch) {
+            if (op.kind == Op::kPut) batch->Put(nullptr, Key(k), ts, op.value);
+            else if (op.kind == Op::kDelete) batch->Delete(nullptr, Key(k), ts);
+            else batch->Merge(nullptr, Key(k), ts, op.value);
+        } else if (op.kind == Op::kPut) {
+            db.Put({}, Key(k), ts, op.value);
+        } else if (op.kind == Op::kDelete) {
+            db.Delete({}, Key(k), ts);
+        } else {
+            db.Merge({}, Key(k), ts, op.value);
+        }
+        (op.kind == Op::kPut ? counters.puts : op.kind == Op::kDelete ? counters.deletes : counters.merges)++;
+        return std::make_pair(k, std::move(op));
+    };
+    // A read time at or above the cutoff, at most the clock (all own writes
+    // up to it are done); nullopt-checked afterwards in case the cutoff rose.
+    auto read_time = [&] {
+        const uint64_t lo = std::max<uint64_t>(low.load(), 1);
+        const uint64_t hi = std::max(clock.load(), lo);
+        return rng() % 4 == 0 ? hi : lo + rng() % (hi - lo + 1);
+    };
+    auto stale = [&](uint64_t ts) { return ts < low.load(); };
+    while (std::chrono::steady_clock::now() < deadline && !failures.failed()) {
+        const auto dice = rng() % 100;
+        try {
+            if (dice < 50) {
+                auto [k, op] = write(nullptr);
+                history[k].push_back(std::move(op));
+            } else if (dice < 55) {
+                // A batch of own keys; same-key writes keep their order.
+                WriteBatch batch;
+                std::vector<std::pair<int, Op>> ops;
+                for (int n = 0; n < 4; ++n) ops.push_back(write(&batch));
+                db.Write({}, batch);
+                for (auto& [k, op] : ops) history[k].push_back(std::move(op));
+            } else if (dice < 80) {
+                const int k = pick();
+                const uint64_t ts = read_time();
+                const auto got = db.Get(At(ts), Key(k));
+                counters.gets++;
+                if (stale(ts)) continue;
+                const auto h = history.find(k);
+                const auto want = h == history.end() ? std::nullopt : ValueAt(h->second, ts);
+                if (got.has_value() != want.has_value() || (got && *got != want->first)) {
+                    failures.Add("Get " + Key(k) + Where(ts) + ": " + Show(got) + " want " +
+                                 Show(want ? std::optional(want->first) : std::nullopt));
+                }
+            } else if (dice < 88) {
+                std::vector<std::string> keys;
+                std::vector<int> idx;
+                for (int n = 0; n < 8; ++n) idx.push_back(pick());
+                for (int k : idx) keys.push_back(Key(k));
+                std::vector<std::string_view> views(keys.begin(), keys.end());
+                const uint64_t ts = read_time();
+                const auto got = db.MultiGet(At(ts), views);
+                counters.multi_gets++;
+                if (stale(ts)) continue;
+                for (size_t i = 0; i < idx.size(); ++i) {
+                    const auto h = history.find(idx[i]);
+                    const auto want = h == history.end() ? std::nullopt : ValueAt(h->second, ts);
+                    if (got[i].has_value() != want.has_value() || (got[i] && *got[i] != want->first)) {
+                        failures.Add("MultiGet " + keys[i] + Where(ts) + ": " + Show(got[i]));
+                    }
+                }
+            } else if (dice < 92) {
+                // Scans only check own keys; a scan racing a cutoff rise is
+                // not checked (the histories are read-only for others, but
+                // this thread's own is only changed by itself).
+                const uint64_t ts = read_time();
+                Failures local;
+                std::vector<History> just_mine(histories.size());
+                just_mine[static_cast<size_t>(t)] = history;
+                CheckScan(db, just_mine, t, c.threads, ts, local);
+                counters.scans++;
+                if (local.failed() && !stale(ts)) failures.Add("scan of thread " + std::to_string(t) + " keys" + Where(ts));
+            } else if (dice < 94) {
+                // Below the cutoff must be refused.
+                const uint64_t lo = low.load();
+                if (lo > 1) {
+                    bool threw = false;
+                    try {
+                        (void)db.Get(At(lo - 1), Key(pick()));
+                    } catch (const std::invalid_argument&) {
+                        threw = true;
+                    }
+                    if (!threw) failures.Add("read below full_history_ts_low " + std::to_string(lo) + " not refused");
+                }
+            } else if (dice < 96 && t == 0) {
+                const uint64_t next = clock.load() / 2;
+                if (next > low.load()) {
+                    MutableColumnFamilyOptions m = db.GetColumnFamilyOptions(nullptr);
+                    m.compaction.full_history_ts_low = next;
+                    db.SetColumnFamilyOptions(nullptr, m);
+                    low.store(next);
+                }
+            } else if (dice < 97) {
+                const int a = pick();
+                db.CompactRange(Key(a), Key(a + 64));
+                counters.compactions++;
+            }
+        } catch (const std::invalid_argument& e) {
+            // A read time the cutoff overtook while the read ran.
+            if (dice >= 50 && dice < 92) continue;
+            failures.Add(std::string("thread ") + std::to_string(t) + ": " + e.what());
+        } catch (const std::exception& e) {
+            failures.Add(std::string("thread ") + std::to_string(t) + ": " + e.what());
+        }
+    }
+}
+
+int Run(const Config& c) {
+    fs::path dir = c.db;
+    const bool temp_dir = dir.empty();
+    if (temp_dir) dir = fs::temp_directory_path() / ("db_stress_ts_" + std::to_string(io::ProcessId()));
+    fs::remove_all(dir);
+    std::vector<History> histories(static_cast<size_t>(c.threads));
+    std::atomic<uint64_t> clock{0}, low{0};
+    Failures failures;
+    Counters counters;
+    const auto round_time = std::chrono::duration<double>(c.seconds / c.rounds);
+    const auto start = std::chrono::steady_clock::now();
+    for (int round = 0; round < c.rounds && !failures.failed(); ++round) {
+        Options o = MakeOptions(c, sstable::DefaultCompression());
+        o.comparator = sstable::BytewiseComparatorWithU64Ts();
+        o.row_cache.reset();  // refused with timestamps
+        o.compaction.full_history_ts_low = low.load();
+        auto db = DB::Open(o, dir);
+        auto verify = [&] {
+            for (uint64_t ts : {clock.load(), std::max<uint64_t>(low.load(), 1), (clock.load() + low.load()) / 2 + 1}) {
+                if (ts >= low.load() && ts <= clock.load()) CheckScan(*db, histories, -1, c.threads, ts, failures);
+            }
+        };
+        verify();  // what the previous round left, after a reopen
+        const auto deadline =
+                std::chrono::steady_clock::now() + std::chrono::duration_cast<std::chrono::nanoseconds>(round_time);
+        std::vector<std::thread> threads;
+        for (int t = 0; t < c.threads; ++t) {
+            threads.emplace_back(Worker, std::ref(*db), std::cref(c), t, std::ref(histories[static_cast<size_t>(t)]),
+                                 std::ref(clock), std::ref(low), std::cref(histories), std::ref(failures),
+                                 std::ref(counters), deadline, static_cast<uint64_t>(round));
+        }
+        for (auto& th : threads) th.join();
+        db->WaitForBackgroundWork();
+        verify();
+        db->CompactRange(std::nullopt, std::nullopt);
+        verify();
+        try {
+            db->VerifyChecksums();
+        } catch (const std::exception& e) {
+            failures.Add(std::string("VerifyChecksums: ") + e.what());
+        }
+        for (auto& h : histories) Trim(h, low.load());
+        std::printf("timestamps round %d: levels [%s] clock %llu full_history_ts_low %llu\n", round,
+                    db->LevelSummary(nullptr).c_str(), static_cast<unsigned long long>(clock.load()),
+                    static_cast<unsigned long long>(low.load()));
+        std::fflush(stdout);
+    }
+    const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    std::printf("%s (timestamps): %llu puts, %llu merges, %llu deletes, %llu gets, %llu multigets, %llu scans, "
+                "%llu compact ranges in %.1fs\n",
+                failures.failed() ? "FAILED" : "OK", static_cast<unsigned long long>(counters.puts.load()),
+                static_cast<unsigned long long>(counters.merges.load()),
+                static_cast<unsigned long long>(counters.deletes.load()),
+                static_cast<unsigned long long>(counters.gets.load()),
+                static_cast<unsigned long long>(counters.multi_gets.load()),
+                static_cast<unsigned long long>(counters.scans.load()),
+                static_cast<unsigned long long>(counters.compactions.load()), secs);
+    if (temp_dir && !failures.failed()) fs::remove_all(dir);
+    if (failures.failed() && temp_dir) std::fprintf(stderr, "database kept in %s\n", dir.string().c_str());
+    return failures.failed() ? 1 : 0;
+}
+
+}  // namespace ts_stress
+
 int RunCrashWriter(const Config& c, uint64_t start, uint64_t num_keys) {
     if (c.db.empty()) throw std::invalid_argument("--db is required in crash_writer mode");
     Options o = MakeOptions(c, sstable::DefaultCompression());
@@ -854,7 +1143,7 @@ int main(int argc, char** argv) {
         Flags flags(argc, argv);
         if (flags.help()) {
             std::printf(
-                    "db_stress [--mode=stress|crash_writer] [--db=DIR] [--seconds=10] [--threads=4]\n"
+                    "db_stress [--mode=stress|timestamps|crash_writer] [--db=DIR] [--seconds=10] [--threads=4]\n"
                     "          [--keys=10000] [--rounds=3] [--value_size=100] [--seed=1]\n"
                     "          [--write_buffer_size=65536] [--cache_size=262144] [--background=true]\n"
                     "          [--sync=false] [--column_families=3] [--universal=true]\n"
@@ -884,6 +1173,7 @@ int main(int argc, char** argv) {
             throw std::invalid_argument(
                     "need threads >= 1, keys >= 16 * threads, rounds >= 1, seconds > 0, column_families >= 1");
         }
+        if (mode == "timestamps" || (mode == "stress" && c.seed % 9 == 8)) return ts_stress::Run(c);
         if (mode == "stress") return RunStress(c);
         if (mode == "crash_writer") return RunCrashWriter(c, start, crash_keys);
         throw std::invalid_argument("unknown --mode " + mode);

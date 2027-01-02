@@ -199,6 +199,88 @@ private:
     size_t index_ = 0;
 };
 
+// User-defined timestamps: presents the merged stream of keys with
+// timestamps as if they had none. Versions newer than the read timestamp
+// are hidden, and every other version of a key shows as an entry of the key
+// itself, so DBIterator sees each key's versions newest first, as without
+// timestamps (the order within a key is timestamp, then sequence number,
+// newest first; see DB::Put with a timestamp). Seeks take keys without
+// timestamps.
+class TimestampIterator final : public sstable::InternalIterator {
+public:
+    TimestampIterator(std::unique_ptr<sstable::InternalIterator> inner, size_t ts_size, uint64_t read_ts)
+        : inner_(std::move(inner)),
+          ts_size_(ts_size),
+          read_ts_(read_ts),
+          read_suffix_(sstable::EncodeTimestamp(read_ts)) {}
+
+    [[nodiscard]] bool Valid() const override { return inner_->Valid(); }
+    void SeekToFirst() override {
+        inner_->SeekToFirst();
+        SkipForward();
+    }
+    void SeekToLast() override {
+        inner_->SeekToLast();
+        SkipBackward();
+    }
+    void Seek(std::string_view internal_key) override {
+        const sstable::ParsedInternalKey target = sstable::ParseInternalKey(internal_key);
+        std::string user_key(target.user_key);
+        // (key, 0, deletion) asks for the position after every version of
+        // the key (DBIterator::SeekForPrev): the oldest timestamp. Anything
+        // else starts at the read timestamp: newer versions are hidden.
+        if (target.sequence == 0 && target.type == ValueType::kTypeDeletion) {
+            user_key.append(ts_size_, '\0');
+        } else {
+            user_key += read_suffix_;
+        }
+        inner_->Seek(sstable::EncodeInternalKey(user_key, target.sequence, target.type));
+        SkipForward();
+    }
+    void Next() override {
+        inner_->Next();
+        SkipForward();
+    }
+    void Prev() override {
+        inner_->Prev();
+        SkipBackward();
+    }
+    [[nodiscard]] std::string_view key() const override { return key_; }
+    [[nodiscard]] std::string_view value() const override { return inner_->value(); }
+    void SetPrefix(const std::optional<std::string>& prefix) override { inner_->SetPrefix(prefix); }
+
+    // The current entry's timestamp. Requires Valid().
+    [[nodiscard]] uint64_t timestamp() const {
+        const std::string_view user_key = sstable::ExtractUserKey(inner_->key());
+        return sstable::DecodeTimestamp(user_key.substr(user_key.size() - std::min(user_key.size(), ts_size_)));
+    }
+
+private:
+    bool Visible() const { return timestamp() <= read_ts_; }
+    void SkipForward() {
+        while (inner_->Valid() && !Visible()) inner_->Next();
+        BuildKey();
+    }
+    void SkipBackward() {
+        while (inner_->Valid() && !Visible()) inner_->Prev();
+        BuildKey();
+    }
+    // key_ = the current internal key without the timestamp.
+    void BuildKey() {
+        if (!inner_->Valid()) return;
+        const std::string_view internal = inner_->key();
+        const std::string_view user_key = sstable::ExtractUserKey(internal);
+        key_.assign(sstable::StripTimestamp(user_key, ts_size_));
+        key_.append(internal.substr(user_key.size()));  // the 8-byte trailer
+    }
+
+    std::unique_ptr<sstable::InternalIterator> inner_;
+    size_t ts_size_;
+    uint64_t read_ts_;
+    std::string read_suffix_;
+    std::string key_;
+};
+
 // Turns the merged internal stream into user-visible entries.
 //
 // For each user key the internal stream holds its versions newest first. The
@@ -254,6 +336,14 @@ public:
     [[nodiscard]] std::string_view value() const {
         return OnIterEntry() ? iter_->value() : std::string_view(saved_value_);
     }
+    // User-defined timestamps: the timestamp of the version shown (for a
+    // merge result, of its newest operand). 0 without timestamps.
+    [[nodiscard]] uint64_t timestamp() const {
+        if (ts_iter_ == nullptr) return 0;
+        return OnIterEntry() ? ts_iter_->timestamp() : saved_ts_;
+    }
+    // Used by NewDBIterator: iter_ is (or wraps) this TimestampIterator.
+    void SetTimestampSource(const TimestampIterator* source) { ts_iter_ = source; }
     // Every column of the entry (see DB::PutEntity): a wide-column entity's
     // columns, or a plain value as one default column.
     [[nodiscard]] WideColumns columns() const {
@@ -274,6 +364,7 @@ public:
         std::unique_ptr<DBIterator> fresh = refresher_();
         // The old internal iterator first, then what it reads from.
         iter_ = std::move(fresh->iter_);
+        ts_iter_ = fresh->ts_iter_;
         range_tombstones_ = std::move(fresh->range_tombstones_);
         version_ = std::move(fresh->version_);
         sequence_ = fresh->sequence_;
@@ -379,7 +470,7 @@ public:
             std::string shown(key());  // key() may view saved_key_ itself
             saved_key_ = std::move(shown);
             if (!iter_->Valid()) iter_->SeekToLast();
-            while (iter_->Valid() && sstable::ExtractUserKey(iter_->key()) >= saved_key_) iter_->Prev();
+            while (iter_->Valid() && !Less(sstable::ExtractUserKey(iter_->key()), saved_key_)) iter_->Prev();
             direction_ = kReverse;
             merged_ = false;
             if (!iter_->Valid()) {
@@ -481,6 +572,7 @@ private:
     // tombstone, or none), leaving iter_ just past what it consumed.
     void MergeForward() {
         saved_key_.assign(sstable::ExtractUserKey(iter_->key()));
+        SaveTimestamp();
         std::vector<std::string> operands{std::string(iter_->value())};  // newest first
         std::optional<std::string> base;
         for (iter_->Next(); iter_->Valid(); iter_->Next()) {
@@ -532,6 +624,7 @@ private:
             if (e.type == ValueType::kTypeWideColumnEntity) {
                 // Shown from saved_* (the default column), like a merge result.
                 saved_key_.assign(e.user_key);
+                SaveTimestamp();
                 entity_.emplace(iter_->value());
                 saved_value_ = DefaultColumnOf(*entity_);
                 iter_->Next();
@@ -542,6 +635,7 @@ private:
             if (e.type == ValueType::kTypeBlobIndex) {
                 // Shown from saved_*, like a merge result: iter_ moves past it.
                 saved_key_.assign(e.user_key);
+                SaveTimestamp();
                 saved_value_ = ResolveBlob(e.user_key, iter_->value());
                 iter_->Next();
                 merged_ = true;
@@ -591,6 +685,7 @@ private:
                     }
                     live = true;
                     saved_key_.assign(e.user_key);
+                    SaveTimestamp();
                     operands_.emplace_back(iter_->value());
                 } else {
                     if (live) PerfCount(&PerfContext::internal_keys_skipped);  // an older state it replaces
@@ -598,6 +693,7 @@ private:
                     has_base = true;
                     operands_.clear();
                     saved_key_.assign(e.user_key);
+                    SaveTimestamp();
                     saved_value_.assign(iter_->value());
                     base_is_blob = e.type == ValueType::kTypeBlobIndex;
                     base_is_entity = e.type == ValueType::kTypeWideColumnEntity;
@@ -625,6 +721,9 @@ private:
     }
 
     bool Less(std::string_view a, std::string_view b) const { return sstable::CompareUserKeys(cmp_, a, b) < 0; }
+    void SaveTimestamp() {
+        if (ts_iter_ != nullptr) saved_ts_ = ts_iter_->timestamp();
+    }
 
     std::shared_ptr<const Version> version_;  // declared first: destroyed after iter_
     const sstable::Comparator* cmp_;
@@ -649,6 +748,8 @@ private:
     std::optional<std::string> entity_;  // the shown entry's encoded entity, if it is one
     std::string skip_key_;
     std::vector<std::string> operands_;  // reverse: merge operands of the key being assembled
+    const TimestampIterator* ts_iter_ = nullptr;  // with timestamps: the stream, see timestamp()
+    uint64_t saved_ts_ = 0;                       // reverse / merged: timestamp of the shown version
 };
 
 // Builds the iterator stack over the given memtables (newest first) and
@@ -663,7 +764,17 @@ inline std::unique_ptr<DBIterator> NewDBIterator(const std::vector<std::shared_p
                                                  bool prefix_same_as_start = false,
                                                  std::shared_ptr<const MergeOperator> merge_operator = nullptr,
                                                  const LookupState::BlobResolver* resolve_blob = nullptr,
-                                                 size_t readahead_size = 0) {
+                                                 size_t readahead_size = 0,
+                                                 std::optional<uint64_t> read_timestamp = std::nullopt) {
+    // With timestamps the bounds (keys without timestamps) select tables by
+    // the first version of each bound key.
+    const size_t ts_size = sstable::TimestampSize(cmp);
+    auto newest_version = [&](const std::optional<std::string>& bound) -> std::optional<std::string> {
+        if (!bound || ts_size == 0) return bound;
+        return *bound + std::string(ts_size, '\xff');
+    };
+    const std::optional<std::string> lower_table_bound = newest_version(lower_bound);
+    const std::optional<std::string> upper_table_bound = newest_version(upper_bound);
     std::vector<std::unique_ptr<sstable::InternalIterator>> children;
     std::vector<sstable::RangeTombstone> tombstones;
     auto collect = [&](const std::vector<sstable::RangeTombstone>& from) {
@@ -686,8 +797,8 @@ inline std::unique_ptr<DBIterator> NewDBIterator(const std::vector<std::shared_p
 
     // Tables entirely outside [lower, upper) can't contribute.
     auto in_bounds = [&](const FileRef& f) {
-        if (lower_bound && f->EndsBefore(*lower_bound)) return false;
-        if (upper_bound && f->StartsAtOrAfter(*upper_bound)) return false;
+        if (lower_table_bound && f->EndsBefore(*lower_table_bound)) return false;
+        if (upper_table_bound && f->StartsAtOrAfter(*upper_table_bound)) return false;
         return true;
     };
     for (const FileRef& f : version->levels[0]) {
@@ -706,13 +817,25 @@ inline std::unique_ptr<DBIterator> NewDBIterator(const std::vector<std::shared_p
             children.push_back(std::make_unique<LevelIterator>(std::move(files), fill_cache, readahead_size));
         }
     }
-    auto it = std::make_unique<DBIterator>(std::make_unique<sstable::MergingIterator>(std::move(children), cmp),
-                                           sequence, std::move(lower_bound), std::move(upper_bound), cmp,
+    std::unique_ptr<sstable::InternalIterator> merged =
+            std::make_unique<sstable::MergingIterator>(std::move(children), cmp);
+    const TimestampIterator* ts_source = nullptr;
+    const sstable::Comparator* key_cmp = cmp;
+    if (ts_size > 0) {
+        auto wrapped = std::make_unique<TimestampIterator>(std::move(merged), ts_size,
+                                                           read_timestamp.value_or(UINT64_MAX));
+        ts_source = wrapped.get();
+        merged = std::move(wrapped);
+        key_cmp = sstable::BytewiseComparator();  // keys without timestamps
+    }
+    auto it = std::make_unique<DBIterator>(std::move(merged),
+                                           sequence, std::move(lower_bound), std::move(upper_bound), key_cmp,
                                            std::move(prefix_extractor), prefix_same_as_start,
                                            tombstones.empty() ? nullptr
                                                               : std::make_shared<const sstable::FragmentedRangeTombstones>(
                                                                         tombstones, cmp),
                                            std::move(merge_operator), resolve_blob);
     it->PinVersion(version);
+    it->SetTimestampSource(ts_source);
     return it;
 }

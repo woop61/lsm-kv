@@ -119,6 +119,13 @@ struct CompactionOptions {
     // one table at a time (max_grandparent_overlap_bytes keeps its overlaps
     // small). 0: 25 times target_file_size. UINT64_MAX: no limit.
     uint64_t max_compaction_bytes = 0;
+    // User-defined timestamps (Options::comparator with a timestamp size):
+    // history older than this timestamp may be dropped. For each key,
+    // compaction then keeps the versions at or above it plus the newest
+    // one below it, and reads at an older timestamp throw
+    // std::invalid_argument. 0 (default): all history is kept. It may only
+    // increase (SetOptions refuses to lower it).
+    uint64_t full_history_ts_low = 0;
     // CompactionStyle::kUniversal only (see column_family.hpp).
     UniversalCompactionOptions universal{};
     // CompactionStyle::kFifo only (see column_family.hpp).
@@ -1078,6 +1085,11 @@ struct CompactionHooks {
     // the output level (CompactionOptions::max_grandparent_overlap_bytes).
     // 0: no such cut.
     uint64_t max_grandparent_overlap = 0;
+    // User-defined timestamps: versions of a key older than its newest
+    // version below this timestamp are dropped, once that version is
+    // visible to every snapshot (ColumnFamilyOptions::full_history_ts_low).
+    // Unset: every version is kept.
+    std::optional<uint64_t> full_history_ts_low;
 };
 
 // Decides what survives of one user key's versions in a compaction.
@@ -1425,7 +1437,23 @@ inline CompactionResult RunCompaction(const Compaction& c, const Version& versio
         }
         return false;
     };
+    const size_t ts_size = sstable::TimestampSize(cmp);
+    // With timestamps: whether any version of `base` (a key without its
+    // timestamp) may lie outside this compaction, below its output.
+    auto any_version_below = [&](std::string_view base) {
+        const std::string newest = std::string(base) + std::string(ts_size, '\xff');
+        const std::string oldest = std::string(base) + std::string(ts_size, '\0');
+        for (int l = c.output_level + 1; l < kNumLevels; ++l) {
+            if (!version.Overlapping(l, newest, oldest).empty()) return true;
+        }
+        return other_l0([&](const FileMeta& f) { return !f.EndsBefore(newest) && !f.StartsAfter(oldest); });
+    };
     auto key_may_exist_below = [&](std::string_view key) {
+        // With timestamps, older versions of the key are other user keys,
+        // possibly later in this very compaction: a tombstone dropped, or
+        // merge operands resolved without their base, would let one show
+        // again. Only the full-history cutoff below removes history.
+        if (ts_size > 0) return true;
         return version.KeyMayExistBelow(c.output_level, key) || other_l0([&](const FileMeta& f) {
                    return !f.StartsAfter(key) && !f.EndsBefore(key);
                });
@@ -1437,6 +1465,35 @@ inline CompactionResult RunCompaction(const Compaction& c, const Version& versio
     };
 
     CompactionResult result;
+    // Full-history cutoff (hooks.full_history_ts_low): the key (without
+    // timestamp) being handled, and whether a version of it below the
+    // cutoff, visible to every snapshot, has been met: everything older of
+    // that key is then dropped.
+    std::string history_key;
+    bool history_covered = false;
+    auto apply_history_cutoff = [&](std::string_view key, std::vector<KeyCompactor::KeyVersion>& keep) {
+        if (ts_size == 0 || !hooks.full_history_ts_low || keep.empty()) return;
+        const std::string_view base = sstable::StripTimestamp(key, ts_size);
+        if (base != history_key) {
+            history_key.assign(base);
+            history_covered = false;
+        }
+        if (history_covered) {
+            result.entries_dropped += keep.size();
+            keep.clear();
+            return;
+        }
+        if (sstable::DecodeTimestamp(key.substr(base.size())) >= *hooks.full_history_ts_low) return;
+        const KeyCompactor::KeyVersion& newest = keep.front();
+        if (keep.size() != 1 || dropper.StripeOf(newest.seq) != 0 || newest.type == ValueType::kTypeMerge) return;
+        history_covered = true;
+        // A tombstone that covers nothing anymore goes too (reads below the
+        // cutoff are refused).
+        if (IsPointDeletion(newest.type) && !any_version_below(base)) {
+            ++result.entries_dropped;
+            keep.clear();
+        }
+    };
     sstable::FragmentedRangeTombstones kept_tombstones =
             CompactRangeTombstones(all_tombstones, dropper, range_may_exist_below, &result.entries_dropped);
     if (range.begin || range.end) {
@@ -1509,11 +1566,15 @@ inline CompactionResult RunCompaction(const Compaction& c, const Version& versio
                                   [&] { return key_may_exist_below(user_key); });
         result.entries_dropped += versions.size() - std::min(versions.size(), keep.size());
         versions.clear();
+        apply_history_cutoff(user_key, keep);
         if (keep.empty()) return;
         // Level 0 tables may overlap each other, so an L0 output is never cut.
         const bool overlaps_enough = grandparent_cut(user_key);
         if (out && c.output_level > 0 && (out->FileSize() >= target_file_size || overlaps_enough) &&
-            user_key != last_written_user_key) {
+            // With timestamps, never between versions of one key: each
+            // key's versions stay in one table, so a level never holds
+            // older versions of a key than a deeper level.
+            sstable::StripTimestamp(user_key, ts_size) != sstable::StripTimestamp(last_written_user_key, ts_size)) {
             if (overlaps_enough && out->FileSize() < target_file_size) ++result.grandparent_cuts;
             finish_output(user_key);
         }
@@ -1609,6 +1670,19 @@ inline std::vector<std::string> SubcompactionBoundaries(const Compaction& c, siz
             if (out.size() + 1 == n) break;
         }
         seen += f->info.file_size;
+    }
+    // With timestamps a range starts at the newest version of a key, so no
+    // key's versions are split between two subcompactions (their outputs
+    // would split them between tables).
+    if (const size_t ts = sstable::TimestampSize(cmp); ts > 0) {
+        std::vector<std::string> keys;
+        for (const std::string& b : out) {
+            std::string k(sstable::StripTimestamp(b, ts));
+            k.append(ts, '\xff');
+            if (keys.empty() || keys.back() != k) keys.push_back(std::move(k));
+        }
+        if (!keys.empty() && sstable::CompareUserKeys(cmp, keys.front(), first) <= 0) keys.erase(keys.begin());
+        out = std::move(keys);
     }
     return out;
 }

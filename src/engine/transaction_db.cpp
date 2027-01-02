@@ -120,6 +120,9 @@ size_t LockManager::NumLocks() const {
 std::unique_ptr<TransactionDB> TransactionDB::Open(const Options& options, const TransactionDBOptions& txn_options,
                                                    const std::filesystem::path& dir,
                                                    const std::vector<ColumnFamilyDescriptor>& column_families) {
+    if (sstable::TimestampSize(options.comparator) > 0) {
+        throw std::invalid_argument("TransactionDB doesn't support user-defined timestamps");
+    }
     auto db = DB::Open(options, dir, column_families);
     std::vector<DB::RecoveredTransaction> recovered = db->TakeRecoveredTransactions();
     std::unique_ptr<TransactionDB> tdb(new TransactionDB(std::move(db), txn_options));

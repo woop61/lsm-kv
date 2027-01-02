@@ -808,3 +808,23 @@ No cost for the default: every key comparison checks `IsBytewise()` (a
 plain bool) and compares inline, so the virtual call happens only for
 other orders. The reverse order costs about 3% on `readseq`, the most
 comparison-bound benchmark, and nothing measurable elsewhere.
+
+## User-defined timestamps
+
+A small release program, 400K random 100-byte puts, then 400K random gets
+and a full scan after a compaction; µs per operation, two runs agreed within
+3%.
+
+| database | put | get | get at an old timestamp | scan, per key |
+|---|---:|---:|---:|---:|
+| no timestamps | 2.33-2.36 | 5.86-5.91 | | 0.31-0.32 |
+| timestamps, one version per key | 2.53-2.55 | 6.96-6.98 | 6.93-6.97 | 0.57-0.62 |
+| timestamps, four versions per key (100K keys) | 2.59-2.61 | 10.16-10.26 | 10.16-10.18 | 1.40 |
+
+Timestamps cost 8% on writes and 18% on point reads: every comparison goes
+through the comparator's virtual call, and a lookup key is built per read.
+Scans pay most (about 2x), since each entry's key is rebuilt without its
+timestamp and older versions are stepped over. Reading the past costs the
+same as reading the present. Databases without timestamps run as before
+(db_bench fillrandom, readrandom, seekrandom and readseq within noise of the
+previous release).
