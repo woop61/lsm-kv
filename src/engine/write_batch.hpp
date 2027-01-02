@@ -89,9 +89,24 @@ public:
     void Merge(const ColumnFamilyHandle* cf, std::string_view key, uint64_t ts, std::string_view operand) {
         Merge(cf, WithTimestamp(key, ts), operand);
     }
+    // Deletes every version with a timestamp <= ts of the keys in
+    // [begin, end) (keys without timestamps), as seen by reads at ts or later.
+    void DeleteRange(const ColumnFamilyHandle* cf, std::string_view begin, std::string_view end, uint64_t ts) {
+        DeleteRange(cf, WithTimestamp(begin, ts), WithTimestamp(end, UINT64_MAX));
+    }
     static std::string WithTimestamp(std::string_view key, uint64_t ts) {
         std::string out(key);
         out += sstable::EncodeTimestamp(ts);
+        return out;
+    }
+
+    // A copy with `ts` appended to every key (for batches built without
+    // timestamps, such as a transaction's, committed at one timestamp).
+    [[nodiscard]] WriteBatch WithTimestamps(uint64_t ts) const {
+        WriteBatch out;
+        ForEach([&](uint32_t cf, ValueType type, std::string_view key, std::string_view value) {
+            out.Add(cf, type, WithTimestamp(key, ts), value);
+        });
         return out;
     }
 

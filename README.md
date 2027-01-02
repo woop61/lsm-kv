@@ -91,10 +91,13 @@ An embedded key-value store for C++20, built as a log-structured merge tree
   was at that time: `Get`, `MultiGet` and iterators (which report each
   entry's `timestamp()`). Compaction keeps all history until
   `compaction.full_history_ts_low` says which of it may go.
-  Timestamps of one key must not decrease from write to write. Not yet
-  supported with timestamps: DeleteRange, SingleDelete, transactions, blob
-  files, the row cache and DeleteFilesInRange (each refuses with
-  `std::invalid_argument`).
+  `DeleteRange(begin, end, ts)` hides older versions from reads at `ts` or
+  later; transactions (optimistic and `TransactionDB`, two-phase commit
+  included) read as of `SetReadTimestamp` and commit every write at
+  `SetCommitTimestamp`, and fail on a version newer than the read time.
+  Blob files and the row cache work too. Timestamps of one key must not
+  decrease from write to write. SingleDelete and DeleteFilesInRange refuse
+  timestamps (`std::invalid_argument`).
 - **Tiered storage.** `db_paths` keeps the upper levels in the database
   directory and the deeper ones on other disks; every table is written where
   its level belongs.
@@ -424,8 +427,10 @@ What the suite covers:
   relocation GC), writes atomic batches across them, and
   creates and drops scratch column families while the other threads write.
   One seed in seven keeps its keys in reverse order. `--mode=timestamps` (and one
-  seed in nine) writes with timestamps from a shared clock and checks
-  reads at random past times, with the history cutoff rising under them.
+  seed in nine) writes with timestamps from a shared clock (puts, merges,
+  deletes, range deletes, batches and transactions, some seeds with blob
+  files or the row cache) and checks reads at random past times, with the
+  history cutoff rising under them.
 - **Concurrency.** Parallel compactions are checked with gated background
   threads (a flush completes while a compaction is stuck; three
   compactions run at once), and with concurrent writers against a model.

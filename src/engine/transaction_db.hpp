@@ -55,6 +55,15 @@
 // GetPreparedTransactionNames() lists them and ResumePreparedTransaction()
 // hands one back to Commit or Rollback.
 //
+// User-defined timestamps (sstable::BytewiseComparatorWithU64Ts): keys are
+// given and locked without timestamps. SetReadTimestamp() makes reads see
+// the database as of that time, and locking a key that has a version with
+// a later timestamp throws TransactionConflict. Every write is committed at
+// the commit timestamp (SetCommitTimestamp, required before Commit, or
+// before Prepare for two-phase commit); it must not be below any existing
+// version's timestamp of a written key, nor below the read timestamp.
+// TransactionDB::Put and friends take the timestamp as an argument.
+//
 // A PessimisticTransaction is used by one thread at a time and must not
 // outlive its TransactionDB. Destroying it rolls it back, unless it is
 // prepared.
@@ -173,7 +182,17 @@ public:
                std::string_view operand);
     void PutEntity(const WriteOptions& options, ColumnFamilyHandle* column_family, std::string_view key,
                    const WideColumns& columns);
-    // Locks every key of the batch (DeleteRange entries are not allowed).
+    // With user-defined timestamps.
+    void Put(const WriteOptions& options, std::string_view key, uint64_t ts, std::string_view value) {
+        Put(options, nullptr, key, ts, value);
+    }
+    void Put(const WriteOptions& options, ColumnFamilyHandle* column_family, std::string_view key, uint64_t ts,
+             std::string_view value);
+    void Delete(const WriteOptions& options, ColumnFamilyHandle* column_family, std::string_view key, uint64_t ts);
+    void Merge(const WriteOptions& options, ColumnFamilyHandle* column_family, std::string_view key, uint64_t ts,
+               std::string_view operand);
+    // Locks every key of the batch (DeleteRange entries are not allowed;
+    // with timestamps, the batch's keys carry them and locks ignore them).
     void Write(const WriteOptions& options, const WriteBatch& batch);
 
     // Reads don't lock.
@@ -262,6 +281,15 @@ public:
     // it throws TransactionConflict.
     void SetSnapshot();
 
+    // User-defined timestamps (see the top of this file). Both throw
+    // std::invalid_argument if the comparator has none; Commit and Rollback
+    // clear them. The read timestamp applies to reads whose
+    // ReadOptions::timestamp is unset.
+    void SetReadTimestamp(uint64_t ts);
+    void SetCommitTimestamp(uint64_t ts);
+    [[nodiscard]] std::optional<uint64_t> read_timestamp() const noexcept { return read_ts_; }
+    [[nodiscard]] std::optional<uint64_t> commit_timestamp() const noexcept { return commit_ts_; }
+
     // Writes everything atomically, then releases the locks. The object
     // can be reused afterwards (empty, no locks, no snapshot unless
     // TransactionOptions::set_snapshot, no name). If the write itself fails
@@ -316,7 +344,14 @@ private:
     const std::chrono::milliseconds lock_timeout_;
     uint64_t id_;
     std::shared_ptr<const Snapshot> snapshot_;
-    WriteBatchWithIndex batch_{db_.GetOptions().comparator};
+    // The batch to write: with timestamps, batch_'s with the commit
+    // timestamp appended to every key. Throws std::invalid_argument without
+    // a commit timestamp.
+    WriteBatch BatchToWrite() const;
+    WriteBatchWithIndex batch_{db_.KeyComparator()};  // keys without timestamps
+    std::optional<uint64_t> read_ts_;
+    std::optional<uint64_t> commit_ts_;
+    std::optional<WriteBatch> prepared_batch_;  // what Prepare logged
     std::vector<Op> ops_;                  // the writes in order, to rebuild batch_ for savepoints
     std::vector<size_t> savepoints_;       // ops_.size() at each SetSavePoint
     std::set<std::string> locked_;         // tagged keys

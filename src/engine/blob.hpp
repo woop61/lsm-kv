@@ -314,15 +314,21 @@ public:
     void Pin() const { (void)Reader(); }
 
     // The value `index` points to; checks the record and that it belongs
-    // to `user_key`.
-    [[nodiscard]] std::string Get(const blob::BlobIndex& index, std::string_view user_key) const {
+    // to `user_key`. With timestamps (`ts_size` > 0) only the keys without
+    // them are compared, and user_key may have none.
+    [[nodiscard]] std::string Get(const blob::BlobIndex& index, std::string_view user_key, size_t ts_size = 0) const {
         const auto reader = Reader();
         if (index.offset + index.size > reader->size()) {
             throw sstable::CorruptionError("blob index past the end of " + path_.string());
         }
         const std::string data = reader->Read(index.offset, static_cast<size_t>(index.size));
         blob::ParsedRecord r = blob::ParseRecord(data, path_.string() + "@" + std::to_string(index.offset));
-        if (r.key != user_key) {
+        bool same = r.key == user_key;
+        if (!same && ts_size > 0 && r.key.size() >= ts_size) {
+            const std::string_view part = r.key.substr(0, r.key.size() - ts_size);
+            same = part == user_key || (user_key.size() >= ts_size && part == user_key.substr(0, user_key.size() - ts_size));
+        }
+        if (!same) {
             throw sstable::CorruptionError("blob record " + path_.string() + "@" + std::to_string(index.offset) +
                                            " belongs to another key");
         }

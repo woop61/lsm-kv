@@ -1029,24 +1029,36 @@ struct CompactionResult {
 // everything the older ones hide from the same readers), and dropping one in
 // the first stripe when no level below the output overlaps its range (every
 // version it covered was in this compaction and has been dropped).
+//
+// With timestamps, an older tombstone of the same stripe still matters to
+// reads between its timestamp and the newer one's, so it is only dropped
+// when the newer one's timestamp is at or below `history_low` (every read
+// allowed sees that one); likewise a tombstone is obsolete only once its
+// timestamp is at or below `history_low` (the versions it hid are gone).
 template <typename RangeMayExistBelow>
 inline sstable::FragmentedRangeTombstones CompactRangeTombstones(const sstable::FragmentedRangeTombstones& input,
                                                                  const EntryDropper& dropper,
                                                                  RangeMayExistBelow&& range_may_exist_below,
-                                                                 uint64_t* dropped = nullptr) {
+                                                                 uint64_t* dropped = nullptr,
+                                                                 uint64_t history_low = 0) {
     std::vector<sstable::RangeTombstone> kept;
     for (const auto& f : input.fragments()) {
         size_t last_stripe = SIZE_MAX;
-        for (SequenceNumber seq : f.seqs) {  // newest first
+        uint64_t last_ts = 0;
+        for (size_t i = 0; i < f.seqs.size(); ++i) {  // newest first
+            const SequenceNumber seq = f.seqs[i];
+            const uint64_t ts = f.tss.empty() ? 0 : f.tss[i];
             const size_t stripe = dropper.StripeOf(seq);
-            const bool shadowed = stripe == last_stripe;
-            last_stripe = stripe;
-            const bool obsolete = stripe == 0 && !range_may_exist_below(f.begin, f.end);
+            const bool shadowed = stripe == last_stripe && (f.tss.empty() || last_ts <= history_low);
+            const bool obsolete = stripe == 0 && (f.tss.empty() || ts <= history_low) &&
+                                  !range_may_exist_below(f.begin, f.end);
             if (shadowed || obsolete) {
                 if (dropped != nullptr) ++*dropped;
                 continue;
             }
-            kept.push_back(sstable::RangeTombstone{f.begin, f.end, seq});
+            last_stripe = stripe;
+            last_ts = ts;
+            kept.push_back(sstable::RangeTombstone{f.begin, f.end, seq, ts});
         }
     }
     return sstable::FragmentedRangeTombstones(kept, input.comparator());
@@ -1063,7 +1075,7 @@ inline sstable::FragmentedRangeTombstones ClipRangeTombstones(const sstable::Fra
         const sstable::Comparator* cmp = tombstones.comparator();
         if (begin && sstable::CompareUserKeys(cmp, b, *begin) < 0) b = *begin;
         if (end && sstable::CompareUserKeys(cmp, e, *end) > 0) e = *end;
-        if (sstable::CompareUserKeys(cmp, b, e) < 0) out.push_back({std::move(b), std::move(e), f.seqs});
+        if (sstable::CompareUserKeys(cmp, b, e) < 0) out.push_back({std::move(b), std::move(e), f.seqs, f.tss});
     }
     return sstable::FragmentedRangeTombstones::FromFragments(std::move(out), tombstones.comparator());
 }
@@ -1495,7 +1507,8 @@ inline CompactionResult RunCompaction(const Compaction& c, const Version& versio
         }
     };
     sstable::FragmentedRangeTombstones kept_tombstones =
-            CompactRangeTombstones(all_tombstones, dropper, range_may_exist_below, &result.entries_dropped);
+            CompactRangeTombstones(all_tombstones, dropper, range_may_exist_below, &result.entries_dropped,
+                                   hooks.full_history_ts_low.value_or(0));
     if (range.begin || range.end) {
         kept_tombstones = ClipRangeTombstones(kept_tombstones, range.begin, range.end);
     }
@@ -1561,8 +1574,26 @@ inline CompactionResult RunCompaction(const Compaction& c, const Version& versio
         if (versions.empty()) return;
         resolve_blobs(user_key, versions);
         const auto* fragment = all_tombstones.empty() ? nullptr : all_tombstones.Find(user_key);
+        const std::vector<SequenceNumber>* covering = fragment != nullptr ? &fragment->seqs : nullptr;
+        // With timestamps, a tombstone hides these versions from every read
+        // allowed (at or after both their timestamp and the cutoff) only if
+        // its own timestamp is at or below one of them. And one older than
+        // every version here is left out: the compactor would take it as
+        // hiding whatever lies below them, but the older versions of the key
+        // are other user keys, possibly newer than the tombstone.
+        std::vector<SequenceNumber> visible_covering;
+        if (covering != nullptr && !fragment->tss.empty()) {
+            const uint64_t limit = std::max(sstable::DecodeTimestamp(user_key.substr(user_key.size() - ts_size)),
+                                            hooks.full_history_ts_low.value_or(0));
+            SequenceNumber oldest = kMaxSequenceNumber;
+            for (const auto& v : versions) oldest = std::min(oldest, v.seq);
+            for (size_t i = 0; i < fragment->seqs.size(); ++i) {
+                if (fragment->tss[i] <= limit && fragment->seqs[i] > oldest) visible_covering.push_back(fragment->seqs[i]);
+            }
+            covering = visible_covering.empty() ? nullptr : &visible_covering;
+        }
         std::vector<KeyCompactor::KeyVersion> keep =
-                compactor.Compact(user_key, versions, fragment != nullptr ? &fragment->seqs : nullptr,
+                compactor.Compact(user_key, versions, covering,
                                   [&] { return key_may_exist_below(user_key); });
         result.entries_dropped += versions.size() - std::min(versions.size(), keep.size());
         versions.clear();
@@ -1576,7 +1607,12 @@ inline CompactionResult RunCompaction(const Compaction& c, const Version& versio
             // older versions of a key than a deeper level.
             sstable::StripTimestamp(user_key, ts_size) != sstable::StripTimestamp(last_written_user_key, ts_size)) {
             if (overlaps_enough && out->FileSize() < target_file_size) ++result.grandparent_cuts;
-            finish_output(user_key);
+            // With timestamps the cut is the key's newest possible version:
+            // a range tombstone clipped there leaves the previous output
+            // before every version of the key (a lookup at a time newer
+            // than the key's newest version must not land in it).
+            finish_output(ts_size > 0 ? std::string(sstable::StripTimestamp(user_key, ts_size)) + std::string(ts_size, '\xff')
+                                      : user_key);
         }
         if (!out) out.emplace(dir, new_file_number(), output_options);
         for (auto& v : keep) {

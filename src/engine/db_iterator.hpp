@@ -779,7 +779,17 @@ inline std::unique_ptr<DBIterator> NewDBIterator(const std::vector<std::shared_p
     std::vector<sstable::RangeTombstone> tombstones;
     auto collect = [&](const std::vector<sstable::RangeTombstone>& from) {
         for (const auto& t : from) {
-            if (t.seq <= sequence) tombstones.push_back(t);  // newer ones never apply
+            if (t.seq > sequence) continue;  // newer ones never apply
+            if (ts_size == 0) {
+                tombstones.push_back(t);
+                continue;
+            }
+            // With timestamps the iterator sees keys without them (see
+            // TimestampIterator below): tombstones after the read timestamp
+            // don't apply, the others cover [begin, end) of those keys.
+            if (t.ts > read_timestamp.value_or(UINT64_MAX)) continue;
+            tombstones.push_back(sstable::RangeTombstone{std::string(sstable::StripTimestamp(t.begin, ts_size)),
+                                                         std::string(sstable::StripTimestamp(t.end, ts_size)), t.seq});
         }
     };
     for (const auto& mem : memtables) {
@@ -833,7 +843,7 @@ inline std::unique_ptr<DBIterator> NewDBIterator(const std::vector<std::shared_p
                                            std::move(prefix_extractor), prefix_same_as_start,
                                            tombstones.empty() ? nullptr
                                                               : std::make_shared<const sstable::FragmentedRangeTombstones>(
-                                                                        tombstones, cmp),
+                                                                        tombstones, key_cmp),
                                            std::move(merge_operator), resolve_blob);
     it->PinVersion(version);
     it->SetTimestampSource(ts_source);

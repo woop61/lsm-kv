@@ -828,3 +828,22 @@ timestamp and older versions are stepped over. Reading the past costs the
 same as reading the present. Databases without timestamps run as before
 (db_bench fillrandom, readrandom, seekrandom and readseq within noise of the
 previous release).
+
+### Timestamped transactions and range deletes
+
+Same kind of release program, 100K keys: an optimistic transaction of two
+`GetForUpdate` and two `Put`, and point reads after 2000 ten-key range
+deletes were flushed; µs per operation, two runs agreed within 1%.
+
+| database | transaction | get over range tombstones |
+|---|---:|---:|
+| no timestamps | 20.4-20.5 | 5.52-5.55 |
+| timestamps | 27.3-27.4 | 8.16-8.23 |
+
+A timestamped transaction pays 34% more: its commit check looks each
+tracked key up twice (the newest version at all, and the newest at or
+before the read timestamp) to find versions written after the read time.
+Reads over range tombstones pay 48% more than without timestamps (18% of
+that is the timestamp cost of any read): each tombstone's timestamp is
+checked against the read time. db_bench without timestamps stays within
+noise of the previous release.

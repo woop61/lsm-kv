@@ -38,6 +38,21 @@
 // memtables or the tables, while other writers wait; keep transactions
 // small (thousands of keys, not millions).
 //
+// With user-defined timestamps (sstable::BytewiseComparatorWithU64Ts),
+// keys are given without timestamps and every write of the transaction is
+// committed at one commit timestamp, which must be set before Commit():
+//
+//   txn->SetReadTimestamp(100);    // reads see the database as of 100
+//   auto v = txn->GetForUpdate({}, "k");
+//   txn->Put("k", Next(v));
+//   txn->SetCommitTimestamp(105);  // >= the read timestamp
+//   txn->Commit();
+//
+// Commit() then also fails if a tracked key has a version with a timestamp
+// after the read timestamp (or, without one, after the commit timestamp:
+// a key's timestamps must not decrease), even one written before the
+// snapshot.
+//
 // Every method has an overload for a column family (engine/column_family.hpp);
 // one transaction may span several, and commits atomically across them.
 //
@@ -125,6 +140,15 @@ public:
     // Discards the buffered writes and takes a fresh snapshot.
     void Rollback();
 
+    // User-defined timestamps (see the top of this file). Both throw
+    // std::invalid_argument if the comparator has none; both are cleared by
+    // Commit() and Rollback(). The read timestamp applies to reads whose
+    // ReadOptions::timestamp is unset.
+    void SetReadTimestamp(uint64_t ts);
+    void SetCommitTimestamp(uint64_t ts);
+    [[nodiscard]] std::optional<uint64_t> read_timestamp() const noexcept { return read_ts_; }
+    [[nodiscard]] std::optional<uint64_t> commit_timestamp() const noexcept { return commit_ts_; }
+
     // The sequence number the transaction reads at and checks against.
     [[nodiscard]] SequenceNumber snapshot_sequence() const noexcept { return snapshot_->sequence(); }
     [[nodiscard]] size_t NumWrites() const noexcept { return batch_.Count(); }
@@ -139,6 +163,8 @@ private:
     DB& db_;
     WriteOptions write_options_;
     std::shared_ptr<const Snapshot> snapshot_;
-    WriteBatchWithIndex batch_{db_.GetOptions().comparator};
+    WriteBatchWithIndex batch_{db_.KeyComparator()};  // keys without timestamps
     std::set<std::pair<uint32_t, std::string>> tracked_;
+    std::optional<uint64_t> read_ts_;
+    std::optional<uint64_t> commit_ts_;
 };

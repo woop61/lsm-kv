@@ -210,7 +210,9 @@ struct Options {
     // MultiGet, GetEntity and GetMergeOperands of keys looked up before skip
     // the table's filter, index and data block. Null: none. May be shared
     // between databases. ReadOptions::fill_cache = false reads it but
-    // doesn't add to it.
+    // doesn't add to it. With timestamps an entry serves one read
+    // timestamp of a key (reads of the present share one; each past time
+    // has its own).
     std::shared_ptr<RowCache> row_cache;
     // One memory budget for the memtables of all column families
     // (engine/write_buffer_manager.hpp); share it to cover several
@@ -784,14 +786,21 @@ public:
     // applies on top of the version below it. For each key, timestamps must
     // not decrease from one write to the next (a later write with an older
     // timestamp may be hidden by an earlier one with a newer timestamp).
-    // With timestamps the writes without one, SingleDelete, DeleteRange,
-    // DeleteFilesInRange, transactions, blob files and the row cache throw
+    // With timestamps the writes without one, SingleDelete and
+    // DeleteFilesInRange throw
     // std::invalid_argument; batches must hold only keys with timestamps
-    // (WriteBatch::Put and friends taking a timestamp).
+    // (WriteBatch::Put and friends taking a timestamp). Transactions take a
+    // read and a commit timestamp (engine/transaction.hpp).
     void Put(const WriteOptions& options, std::string_view key, uint64_t ts, std::string_view value);
     void Put(const WriteOptions& options, ColumnFamilyHandle* column_family, std::string_view key, uint64_t ts,
              std::string_view value);
     void Delete(const WriteOptions& options, std::string_view key, uint64_t ts);
+    // Hides every version with a timestamp <= ts of the keys in [begin, end)
+    // from reads at ts or later; reads at earlier times still see them. Like
+    // any write, ts must not be below a timestamp the keys already have.
+    void DeleteRange(const WriteOptions& options, std::string_view begin, std::string_view end, uint64_t ts);
+    void DeleteRange(const WriteOptions& options, ColumnFamilyHandle* column_family, std::string_view begin,
+                     std::string_view end, uint64_t ts);
     void Delete(const WriteOptions& options, ColumnFamilyHandle* column_family, std::string_view key, uint64_t ts);
     void Merge(const WriteOptions& options, std::string_view key, uint64_t ts, std::string_view operand);
     void Merge(const WriteOptions& options, ColumnFamilyHandle* column_family, std::string_view key, uint64_t ts,
@@ -1291,7 +1300,15 @@ private:
     // Sequence number of the newest write that affects `key` (a point
     // version or a covering range tombstone), 0 if none. Exact as long as a
     // snapshot older than that write is live (compaction keeps it then).
-    [[nodiscard]] SequenceNumber NewestSequenceForKey(const ColumnFamilyData& cfd, std::string_view key) const;
+    // Throws TransactionConflict if `key` has a version newer than
+    // `snapshot`, or (with timestamps) one with a timestamp after `max_ts`.
+    // Defined in transaction.cpp.
+    void CheckTransactionKey(const ColumnFamilyData& cfd, const std::string& key, SequenceNumber snapshot,
+                             std::optional<uint64_t> max_ts) const;
+    // With timestamps `key` has none, and only versions with a timestamp
+    // <= max_ts count.
+    [[nodiscard]] SequenceNumber NewestSequenceForKey(const ColumnFamilyData& cfd, std::string_view key,
+                                                      uint64_t max_ts = UINT64_MAX) const;
     // Leader side of group commit: requires writer_mutex_; `self` is at the
     // head of writers_. Returns the writers committed with it (self first).
     std::vector<PendingWrite*> CommitGroupLocked(PendingWrite* self);
@@ -1365,7 +1382,10 @@ private:
     // table references (created on first use); the value an index points
     // to; what a flush or compaction of `cfd` needs to write blob files.
     [[nodiscard]] std::vector<BlobFileRef> BlobFilesFor(const TableFileInfo& info) const;
-    [[nodiscard]] std::string ResolveBlob(std::string_view user_key, std::string_view index) const;
+    // `ts_size` > 0: only the keys without their timestamps are compared
+    // (user_key may also have none).
+    [[nodiscard]] std::string ResolveBlob(std::string_view user_key, std::string_view index,
+                                          size_t ts_size = 0) const;
     [[nodiscard]] BlobSettings BlobSettingsFor(const ColumnFamilyData& cfd, const Version* gc_base);
     // Runs compactions until every level is within budget (in the calling
     // thread: synchronous mode and recovery). Failures other than a failed
@@ -1415,8 +1435,10 @@ private:
     mutable std::map<uint64_t, std::weak_ptr<const BlobFile>> blob_registry_;
     // Points at this DB until it closes; iterators' Refresh() checks it.
     std::shared_ptr<const DB* const> alive_ = std::make_shared<const DB* const>(this);
+    // With timestamps, readers resolve values under the key with another
+    // timestamp (a lookup's read timestamp) or none (iterators).
     const LookupState::BlobResolver blob_resolver_ = [this](std::string_view key, std::string_view index) {
-        return ResolveBlob(key, index);
+        return ResolveBlob(key, index, sstable::TimestampSize(cmp_));
     };
     std::shared_ptr<Logger> logger_;  // set by Open() before anything else runs
     std::unique_ptr<fileutil::FileLock> dir_lock_;  // LOCK, held while open (Open() only)

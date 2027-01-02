@@ -120,9 +120,7 @@ size_t LockManager::NumLocks() const {
 std::unique_ptr<TransactionDB> TransactionDB::Open(const Options& options, const TransactionDBOptions& txn_options,
                                                    const std::filesystem::path& dir,
                                                    const std::vector<ColumnFamilyDescriptor>& column_families) {
-    if (sstable::TimestampSize(options.comparator) > 0) {
-        throw std::invalid_argument("TransactionDB doesn't support user-defined timestamps");
-    }
+    const size_t ts_size = sstable::TimestampSize(options.comparator);
     auto db = DB::Open(options, dir, column_families);
     std::vector<DB::RecoveredTransaction> recovered = db->TakeRecoveredTransactions();
     std::unique_ptr<TransactionDB> tdb(new TransactionDB(std::move(db), txn_options));
@@ -131,7 +129,7 @@ std::unique_ptr<TransactionDB> TransactionDB::Open(const Options& options, const
     for (DB::RecoveredTransaction& r : recovered) {
         Dormant d{tdb->next_txn_id_++, std::move(r.batch), {}};
         d.batch.ForEach([&](uint32_t cf, ValueType, std::string_view key, std::string_view) {
-            d.locked.insert(TaggedKey(cf, key));
+            d.locked.insert(TaggedKey(cf, sstable::StripTimestamp(key, ts_size)));
         });
         for (const std::string& key : d.locked) tdb->locks_.Lock(d.id, key, std::chrono::milliseconds(0), false);
         tdb->ReserveName(r.name);
@@ -213,16 +211,43 @@ void TransactionDB::PutEntity(const WriteOptions& options, ColumnFamilyHandle* c
     txn.Commit();
 }
 
+void TransactionDB::Put(const WriteOptions& options, ColumnFamilyHandle* column_family, std::string_view key,
+                        uint64_t ts, std::string_view value) {
+    PessimisticTransaction txn(*this, options, {});
+    txn.SetCommitTimestamp(ts);
+    txn.Put(column_family, key, value);
+    txn.Commit();
+}
+
+void TransactionDB::Delete(const WriteOptions& options, ColumnFamilyHandle* column_family, std::string_view key,
+                           uint64_t ts) {
+    PessimisticTransaction txn(*this, options, {});
+    txn.SetCommitTimestamp(ts);
+    txn.Delete(column_family, key);
+    txn.Commit();
+}
+
+void TransactionDB::Merge(const WriteOptions& options, ColumnFamilyHandle* column_family, std::string_view key,
+                          uint64_t ts, std::string_view operand) {
+    PessimisticTransaction txn(*this, options, {});
+    txn.SetCommitTimestamp(ts);
+    txn.Merge(column_family, key, operand);
+    txn.Commit();
+}
+
 void TransactionDB::Write(const WriteOptions& options, const WriteBatch& batch) {
     PessimisticTransaction txn(*this, options, {});
+    const size_t ts_size = sstable::TimestampSize(db_->GetOptions().comparator);
     std::vector<std::pair<uint32_t, std::string>> keys;
     batch.ForEach([&](uint32_t cf, ValueType type, std::string_view key, std::string_view) {
         if (type == ValueType::kTypeRangeDeletion) {
             throw std::invalid_argument("TransactionDB::Write can't lock a DeleteRange");
         }
-        keys.emplace_back(cf, std::string(key));
+        if (key.size() < ts_size) throw std::invalid_argument("a key without a timestamp in a batch");
+        keys.emplace_back(cf, std::string(sstable::StripTimestamp(key, ts_size)));
     });
     std::sort(keys.begin(), keys.end());  // one order for everyone: batches can't deadlock each other
+    keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
     for (const auto& [cf, key] : keys) {
         txn.locked_.insert(TaggedKey(cf, key));  // recorded before locking: released even if a later one fails
         try {
@@ -259,12 +284,17 @@ PessimisticTransaction::PessimisticTransaction(TransactionDB& db, const std::str
       options_(TransactionOptions{}),
       lock_timeout_(db.options_.default_lock_timeout),
       id_(dormant.id),
+      prepared_batch_(dormant.batch),
       locked_(std::move(dormant.locked)),
       name_(name),
       prepared_(true) {
-    // Rebuild the writes (column family ids back to handles).
+    // Rebuild the writes (column family ids back to handles; with
+    // timestamps, the keys without them, and the commit timestamp).
+    const size_t ts_size = sstable::TimestampSize(db_.cmp_);
     std::shared_lock lock(db_.mutex_);
-    dormant.batch.ForEach([&](uint32_t cf, ValueType type, std::string_view key, std::string_view value) {
+    dormant.batch.ForEach([&](uint32_t cf, ValueType type, std::string_view stamped, std::string_view value) {
+        if (ts_size > 0) commit_ts_ = sstable::DecodeTimestamp(stamped.substr(stamped.size() - ts_size));
+        const std::string_view key = sstable::StripTimestamp(stamped, ts_size);
         ColumnFamilyHandle* handle = &db_.cfs_.at(cf)->handle;
         switch (type) {
             case ValueType::kTypeValue: batch_.Put(handle, key, value); break;
@@ -282,7 +312,7 @@ PessimisticTransaction::~PessimisticTransaction() {
         // Still prepared in the WAL: it keeps its locks under its id and
         // waits for ResumePreparedTransaction, as after a crash.
         try {
-            tdb_.AddDormant(name_, TransactionDB::Dormant{id_, batch_.GetWriteBatch(), std::move(locked_)});
+            tdb_.AddDormant(name_, TransactionDB::Dormant{id_, *prepared_batch_, std::move(locked_)});
             return;
         } catch (...) {
             // Out of memory: nothing better than letting the locks go.
@@ -308,8 +338,40 @@ void PessimisticTransaction::SetName(const std::string& name) {
 void PessimisticTransaction::Prepare() {
     ThrowIfPrepared("Prepare");
     if (name_.empty()) throw std::logic_error("Prepare needs a name (SetName)");
-    db_.WriteTwoPhase(write_options_, DB::TwoPhaseOp::kPrepare, name_, batch_.GetWriteBatch());
+    WriteBatch batch = BatchToWrite();
+    db_.WriteTwoPhase(write_options_, DB::TwoPhaseOp::kPrepare, name_, batch);
+    prepared_batch_ = std::move(batch);
     prepared_ = true;
+}
+
+void PessimisticTransaction::SetReadTimestamp(uint64_t ts) {
+    db_.RequireTimestamps(true, "SetReadTimestamp");
+    read_ts_ = ts;
+}
+
+void PessimisticTransaction::SetCommitTimestamp(uint64_t ts) {
+    ThrowIfPrepared("SetCommitTimestamp");
+    db_.RequireTimestamps(true, "SetCommitTimestamp");
+    commit_ts_ = ts;
+}
+
+WriteBatch PessimisticTransaction::BatchToWrite() const {
+    if (sstable::TimestampSize(db_.cmp_) == 0) return batch_.GetWriteBatch();
+    if (!commit_ts_) throw std::invalid_argument("a commit timestamp is needed (SetCommitTimestamp)");
+    if (read_ts_ && *commit_ts_ < *read_ts_) {
+        throw std::invalid_argument("the commit timestamp is before the read timestamp");
+    }
+    // The keys are locked: only writes that bypass the locks could add a
+    // newer version now. A key's timestamps must not decrease.
+    for (const Op& op : ops_) {
+        const ColumnFamilyData& cfd = *db_.Cfd(op.column_family);
+        const SequenceNumber newest = db_.NewestSequenceForKey(cfd, op.key);
+        if (newest != 0 && db_.NewestSequenceForKey(cfd, op.key, *commit_ts_) != newest) {
+            throw std::invalid_argument("key '" + op.key + "' has a version with a timestamp after the commit timestamp " +
+                                        std::to_string(*commit_ts_));
+        }
+    }
+    return batch_.GetWriteBatch().WithTimestamps(*commit_ts_);
 }
 
 void PessimisticTransaction::LockKey(ColumnFamilyHandle* column_family, std::string_view key) {
@@ -323,14 +385,10 @@ void PessimisticTransaction::LockKey(ColumnFamilyHandle* column_family, std::str
     // (or our reads not repeatable): refuse to use the key. The lock stays
     // held (released at Commit or Rollback) like any other, so the check
     // repeats, with the same answer, on every later use of the key.
-    if (snapshot_) {
-        const SequenceNumber newest = db_.NewestSequenceForKey(*db_.Cfd(column_family), key);
-        if (newest > snapshot_->sequence()) {
-            throw TransactionConflict("key " + Printable(tagged) + " was written at sequence " +
-                                              std::to_string(newest) + ", after the transaction's snapshot at " +
-                                              std::to_string(snapshot_->sequence()),
-                                      std::string(key));
-        }
+    // Likewise, with a read timestamp, a version after it.
+    if (snapshot_ || read_ts_) {
+        db_.CheckTransactionKey(*db_.Cfd(column_family), std::string(key),
+                                snapshot_ ? snapshot_->sequence() : kMaxSequenceNumber, read_ts_);
     }
 }
 
@@ -389,6 +447,7 @@ void PessimisticTransaction::PutEntity(ColumnFamilyHandle* column_family, std::s
 ReadOptions PessimisticTransaction::WithSnapshot(const ReadOptions& options) const {
     ReadOptions out = options;
     if (!out.snapshot && snapshot_) out.snapshot = snapshot_->sequence();
+    if (!out.timestamp) out.timestamp = read_ts_;
     return out;
 }
 
@@ -454,6 +513,9 @@ void PessimisticTransaction::Reset() {
     batch_.Clear();
     ops_.clear();
     savepoints_.clear();
+    read_ts_.reset();
+    commit_ts_.reset();
+    prepared_batch_.reset();
     snapshot_.reset();
     if (options_.set_snapshot) SetSnapshot();
 }
@@ -461,14 +523,19 @@ void PessimisticTransaction::Reset() {
 void PessimisticTransaction::Commit() {
     if (prepared_) {
         // A failure leaves it prepared, locks and all (rethrown as is).
-        db_.WriteTwoPhase(write_options_, DB::TwoPhaseOp::kCommit, name_, batch_.GetWriteBatch());
+        db_.WriteTwoPhase(write_options_, DB::TwoPhaseOp::kCommit, name_, *prepared_batch_);
         Reset();
         return;
     }
+    // A missing or too old commit timestamp throws before anything is
+    // written, leaving the transaction as it is (locks and all).
+    std::optional<WriteBatch> stamped;
+    if (sstable::TimestampSize(db_.cmp_) > 0) stamped = BatchToWrite();
+    const WriteBatch& batch = stamped ? *stamped : batch_.GetWriteBatch();
     // Locks are released only after the write: until then nobody else can
     // change what this transaction read and wrote.
     try {
-        if (!batch_.Empty()) db_.Write(write_options_, batch_.GetWriteBatch());
+        if (!batch.Empty()) db_.Write(write_options_, batch);
     } catch (...) {
         Reset();
         throw;
