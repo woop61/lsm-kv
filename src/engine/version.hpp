@@ -141,8 +141,18 @@ using FileRef = std::shared_ptr<const FileMeta>;
 using KeyBound = std::optional<std::string_view>;
 
 // Does [smallest, largest] intersect [begin, end] (all inclusive)?
+// With timestamps, ranges are compared by the keys without them: a range
+// touching one version of a key touches them all. Compactions then always
+// take every table holding versions of the keys they rewrite, so a key's
+// versions never end up split between levels, newer ones below older ones
+// (a lookup stops at the first level with a version at or before its time).
 inline bool RangeOverlaps(std::string_view smallest, std::string_view largest, KeyBound begin, KeyBound end,
                           const sstable::Comparator* cmp) {
+    if (const size_t ts = sstable::TimestampSize(cmp); ts > 0) {
+        if (begin && sstable::StripTimestamp(largest, ts) < sstable::StripTimestamp(*begin, ts)) return false;
+        if (end && sstable::StripTimestamp(smallest, ts) > sstable::StripTimestamp(*end, ts)) return false;
+        return true;
+    }
     if (begin && sstable::CompareUserKeys(cmp, largest, *begin) < 0) return false;
     if (end && sstable::CompareUserKeys(cmp, smallest, *end) > 0) return false;
     return true;
@@ -201,7 +211,12 @@ public:
     // a point version or a range tombstone covering it (0 if none). Stops at
     // the first table with a point version of the key, since everything
     // older lives in older tables. Used to detect write conflicts.
+    // With timestamps, `key` carries the newest timestamp to consider and
+    // `last` the same key with the oldest one (the versions are [key, last]).
     [[nodiscard]] SequenceNumber NewestSequence(std::string_view key, bool fill_cache = true) const {
+        return NewestSequence(key, key, fill_cache);
+    }
+    [[nodiscard]] SequenceNumber NewestSequence(std::string_view key, std::string_view last, bool fill_cache) const {
         SequenceNumber newest = 0;
         auto probe = [&](const FileMeta& f) {
             const std::shared_ptr<const sstable::Table> table = f.table();
@@ -215,12 +230,16 @@ public:
                                          });
         };
         for (const FileRef& f : levels[0]) {
-            if (f->StartsAfter(key) || f->EndsBefore(key)) continue;
+            if (f->StartsAfter(last) || f->EndsBefore(key)) continue;
             if (probe(*f)) return newest;
         }
         for (int level = 1; level < kNumLevels; ++level) {
-            const FileRef* f = FindFile(level, key);
-            if (f != nullptr && probe(**f)) return newest;
+            // With timestamps a key's versions can span neighbouring files.
+            const auto& files = levels[static_cast<size_t>(level)];
+            const FileRef* f = FindFile(level, key, last);
+            for (; f != nullptr && f != files.data() + files.size() && !(*f)->StartsAfter(last); ++f) {
+                if (probe(**f)) return newest;
+            }
         }
         return newest;
     }

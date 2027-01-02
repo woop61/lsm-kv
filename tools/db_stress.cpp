@@ -811,8 +811,10 @@ int RunStress(const Config& c) {
 // family ordered by sstable::BytewiseComparatorWithU64Ts. Every write takes
 // the next value of a shared clock; thread t owns the keys with
 // Owner(k) == t and keeps their whole history, so it can check its own keys
-// as of any past time: Get, MultiGet and scans in both directions (values
-// and timestamp()) while the other threads write, flush and compact, and
+// as of any past time: Get, MultiGet, transactions and scans in both
+// directions (values and timestamp()) while the other threads write (puts,
+// merges, deletes, range deletes, batches, transactions), flush and compact
+// (half the seeds with blob files, a third with the row cache), and
 // thread 0 keeps raising full_history_ts_low to half the clock. Reads below
 // the cutoff must throw. Each round reopens the database and checks every
 // key at the current time, at the cutoff and in between.
@@ -956,6 +958,60 @@ void Worker(DB& db, const Config& c, int t, History& history, std::atomic<uint64
                 for (int n = 0; n < 4; ++n) ops.push_back(write(&batch));
                 db.Write({}, batch);
                 for (auto& [k, op] : ops) history[k].push_back(std::move(op));
+            } else if (dice < 58) {
+                // A range of own keys (inside one ownership block), deleted
+                // as of the next clock value.
+                const int k = pick();
+                const int block = k - k % kBlock;
+                const int a = block + static_cast<int>(rng() % kBlock);
+                const int b = std::min(block + kBlock, a + 1 + static_cast<int>(rng() % 6));
+                const uint64_t ts = ++clock;
+                db.DeleteRange({}, Key(a), Key(b), ts);
+                counters.range_deletes++;
+                for (int d = a; d < b; ++d) {
+                    if (d < c.keys) history[d].push_back(Op{ts, Op::kDelete, {}});
+                }
+            } else if (dice < 61) {
+                // A transaction over own keys: reads as of now, writes at the
+                // next clock value. Nobody else writes them, so it must
+                // commit.
+                auto txn = db.BeginTransaction();
+                const uint64_t read_ts = std::max(clock.load(), low.load());
+                txn->SetReadTimestamp(read_ts);
+                std::vector<std::pair<int, Op>> ops;
+                for (int n = 0; n < 2; ++n) {
+                    const int k = pick();
+                    const auto got = txn->GetForUpdate({}, Key(k));
+                    if (n == 0 && !stale(read_ts)) {
+                        const auto h = history.find(k);
+                        const auto want = h == history.end() ? std::nullopt : ValueAt(h->second, read_ts);
+                        if (got.has_value() != want.has_value() || (got && *got != want->first)) {
+                            failures.Add("transaction GetForUpdate " + Key(k) + Where(read_ts) + ": " + Show(got));
+                        }
+                    }
+                    if (rng() % 2 == 0) {
+                        Op op{0, Op::kPut, "t" + std::to_string(read_ts) + pad};
+                        txn->Put(Key(k), op.value);
+                        ops.emplace_back(k, std::move(op));
+                    } else {
+                        Op op{0, Op::kMerge, "x" + std::to_string(read_ts)};
+                        txn->Merge(Key(k), op.value);
+                        ops.emplace_back(k, std::move(op));
+                    }
+                }
+                const uint64_t commit_ts = ++clock;
+                txn->SetCommitTimestamp(commit_ts);
+                try {
+                    txn->Commit();
+                } catch (const TransactionConflict& e) {
+                    failures.Add(std::string("unexpected transaction conflict: ") + e.what());
+                    continue;
+                }
+                counters.transactions++;
+                for (auto& [k, op] : ops) {
+                    op.ts = commit_ts;
+                    history[k].push_back(std::move(op));
+                }
             } else if (dice < 80) {
                 const int k = pick();
                 const uint64_t ts = read_time();
@@ -1023,7 +1079,7 @@ void Worker(DB& db, const Config& c, int t, History& history, std::atomic<uint64
             }
         } catch (const std::invalid_argument& e) {
             // A read time the cutoff overtook while the read ran.
-            if (dice >= 50 && dice < 92) continue;
+            if (dice >= 61 && dice < 92) continue;
             failures.Add(std::string("thread ") + std::to_string(t) + ": " + e.what());
         } catch (const std::exception& e) {
             failures.Add(std::string("thread ") + std::to_string(t) + ": " + e.what());
@@ -1045,7 +1101,13 @@ int Run(const Config& c) {
     for (int round = 0; round < c.rounds && !failures.failed(); ++round) {
         Options o = MakeOptions(c, sstable::DefaultCompression());
         o.comparator = sstable::BytewiseComparatorWithU64Ts();
-        o.row_cache.reset();  // refused with timestamps
+        // Half the seeds keep values in blob files, with relocation.
+        if (c.seed % 2 == 0) {
+            o.blob.enable = true;
+            o.blob.min_blob_size = static_cast<size_t>(std::max(c.value_size / 2, 1));
+            o.blob.blob_file_size = 64 * 1024;
+            o.blob.gc_age_cutoff = 0.5;
+        }
         o.compaction.full_history_ts_low = low.load();
         auto db = DB::Open(o, dir);
         auto verify = [&] {
@@ -1079,11 +1141,13 @@ int Run(const Config& c) {
         std::fflush(stdout);
     }
     const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-    std::printf("%s (timestamps): %llu puts, %llu merges, %llu deletes, %llu gets, %llu multigets, %llu scans, "
-                "%llu compact ranges in %.1fs\n",
+    std::printf("%s (timestamps): %llu puts, %llu merges, %llu deletes, %llu range deletes, %llu transactions, "
+                "%llu gets, %llu multigets, %llu scans, %llu compact ranges in %.1fs\n",
                 failures.failed() ? "FAILED" : "OK", static_cast<unsigned long long>(counters.puts.load()),
                 static_cast<unsigned long long>(counters.merges.load()),
                 static_cast<unsigned long long>(counters.deletes.load()),
+                static_cast<unsigned long long>(counters.range_deletes.load()),
+                static_cast<unsigned long long>(counters.transactions.load()),
                 static_cast<unsigned long long>(counters.gets.load()),
                 static_cast<unsigned long long>(counters.multi_gets.load()),
                 static_cast<unsigned long long>(counters.scans.load()),

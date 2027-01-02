@@ -238,9 +238,6 @@ void DB::SetColumnFamilyOptions(ColumnFamilyHandle* column_family, const Mutable
         if (options.compaction.full_history_ts_low < cfd->mutable_options.compaction.full_history_ts_low) {
             throw std::invalid_argument("full_history_ts_low can't decrease: older history may be gone");
         }
-        if (options.blob.enable && sstable::TimestampSize(cmp_) > 0) {
-            throw std::invalid_argument("blob files don't support user-defined timestamps");
-        }
         cfd->mutable_options = options;
         if (cfd == default_cf_) {
             mutable_.write_buffer_size = options.write_buffer_size;
@@ -266,9 +263,6 @@ void DB::SetOptions(const MutableOptions& options) {
         std::lock_guard lock(mutable_mutex_);
         if (options.compaction.full_history_ts_low < default_cf_->mutable_options.compaction.full_history_ts_low) {
             throw std::invalid_argument("full_history_ts_low can't decrease: older history may be gone");
-        }
-        if (options.blob.enable && sstable::TimestampSize(cmp_) > 0) {
-            throw std::invalid_argument("blob files don't support user-defined timestamps");
         }
         mutable_ = options;
         default_cf_->mutable_options = ColumnFamilyPart(options);
@@ -439,13 +433,6 @@ void ValidateOpen(const Options& options, const std::vector<ColumnFamilyDescript
     }
     if (options.max_open_files <= 0) {
         throw std::invalid_argument("max_open_files must be > 0");
-    }
-    if (sstable::TimestampSize(options.comparator) > 0) {
-        Require(options.row_cache == nullptr, "the row cache doesn't support user-defined timestamps");
-        Require(!options.blob.enable, "blob files don't support user-defined timestamps");
-        for (const auto& d : column_families) {
-            Require(!d.options.blob.enable, "blob files don't support user-defined timestamps");
-        }
     }
     if (options.comparator != nullptr && !options.comparator->IsBytewise() &&
         (options.prefix_extractor || options.table_options.prefix_extractor)) {
@@ -833,7 +820,7 @@ std::vector<BlobFileRef> DB::BlobFilesFor(const TableFileInfo& info) const {
     return out;
 }
 
-std::string DB::ResolveBlob(std::string_view user_key, std::string_view index) const {
+std::string DB::ResolveBlob(std::string_view user_key, std::string_view index, size_t ts_size) const {
     const blob::BlobIndex b = blob::BlobIndex::Decode(index);
     BlobFileRef file;
     {
@@ -842,7 +829,7 @@ std::string DB::ResolveBlob(std::string_view user_key, std::string_view index) c
     }
     // Every reader holds a Version, whose tables hold their blob files.
     if (!file) throw sstable::CorruptionError("blob file " + std::to_string(b.file_number) + " is not live");
-    return file->Get(b, user_key);
+    return file->Get(b, user_key, ts_size);
 }
 
 BlobSettings DB::BlobSettingsFor(const ColumnFamilyData& cfd, const Version* gc_base) {
@@ -2132,11 +2119,21 @@ void DB::RecordStall(uint64_t WriteStallStats::*counter, std::chrono::steady_clo
 
 void DB::Write(const WriteOptions& options, const WriteBatch& batch) {
     if (const size_t ts_size = sstable::TimestampSize(cmp_); ts_size > 0) {
-        batch.ForEach([&](uint32_t, ValueType type, std::string_view key, std::string_view) {
-            if (type == ValueType::kTypeSingleDeletion || type == ValueType::kTypeRangeDeletion) {
-                throw std::invalid_argument("SingleDelete and DeleteRange don't support user-defined timestamps");
+        batch.ForEach([&](uint32_t, ValueType type, std::string_view key, std::string_view value) {
+            if (type == ValueType::kTypeSingleDeletion) {
+                throw std::invalid_argument("SingleDelete doesn't support user-defined timestamps");
             }
             if (key.size() < ts_size) throw std::invalid_argument("a key without a timestamp in a batch");
+            if (type == ValueType::kTypeRangeDeletion) {
+                // begin|ts -> end|max (WriteBatch::DeleteRange with a timestamp).
+                if (value.size() < ts_size || sstable::DecodeTimestamp(value.substr(value.size() - ts_size)) != UINT64_MAX) {
+                    throw std::invalid_argument("a DeleteRange with timestamps must end at the maximum timestamp "
+                                                "(use WriteBatch::DeleteRange with a timestamp)");
+                }
+                if (sstable::StripTimestamp(key, ts_size) > sstable::StripTimestamp(value, ts_size)) {
+                    throw std::invalid_argument("DeleteRange: begin > end");
+                }
+            }
         });
     }
     WriteImpl(options, batch, nullptr);
@@ -2798,6 +2795,22 @@ void DB::Merge(const WriteOptions& options, ColumnFamilyHandle* column_family, s
     Write(options, batch);
 }
 
+void DB::DeleteRange(const WriteOptions& options, std::string_view begin, std::string_view end, uint64_t ts) {
+    DeleteRange(options, nullptr, begin, end, ts);
+}
+
+void DB::DeleteRange(const WriteOptions& options, ColumnFamilyHandle* column_family, std::string_view begin,
+                     std::string_view end, uint64_t ts) {
+    RequireTimestamps(true, "DeleteRange");
+    const ColumnFamilyData* cfd = Cfd(column_family);
+    CheckSizes(begin, end);
+    if (begin > end) throw std::invalid_argument("DeleteRange: begin > end");  // keys order bytewise
+    if (begin == end) return;
+    WriteBatch batch;
+    batch.DeleteRange(&cfd->handle, begin, end, ts);
+    WriteImpl(options, batch, nullptr);
+}
+
 void DB::DeleteRange(const WriteOptions& options, ColumnFamilyHandle* column_family, std::string_view begin,
                      std::string_view end) {
     RequireTimestamps(false, "DeleteRange");
@@ -2909,18 +2922,23 @@ std::optional<DB::MergeOperands> DB::GetMergeOperands(const ReadOptions& options
     return MergeOperands{state.Result(), state.Operands()};
 }
 
-SequenceNumber DB::NewestSequenceForKey(const ColumnFamilyData& cfd, std::string_view key) const {
+SequenceNumber DB::NewestSequenceForKey(const ColumnFamilyData& cfd, std::string_view key, uint64_t max_ts) const {
     const ReadView view = GetReadView(ReadOptions{}, cfd);
+    // With timestamps: the versions of `key` at or below max_ts, i.e. the
+    // internal keys from key|max_ts down to key|0.
+    const bool ts = sstable::TimestampSize(cmp_) > 0;
+    const std::string first = ts ? WriteBatch::WithTimestamp(key, max_ts) : std::string(key);
+    const std::string last = ts ? WriteBatch::WithTimestamp(key, 0) : std::string(key);
     SequenceNumber newest = 0;
     for (const auto& mem : view.memtables) {
-        newest = std::max(newest, mem->MaxCoveringTombstone(key, view.snapshot));
-        const bool found = mem->ForEachVersion(key, view.snapshot, [&](ValueType, SequenceNumber seq, std::string_view) {
+        newest = std::max(newest, mem->MaxCoveringTombstone(first, view.snapshot));
+        const bool found = mem->ForEachVersion(first, view.snapshot, [&](ValueType, SequenceNumber seq, std::string_view) {
             newest = std::max(newest, seq);
             return true;
         });
         if (found) return newest;  // older sources only hold older entries
     }
-    return std::max(newest, view.version->NewestSequence(key));
+    return std::max(newest, view.version->NewestSequence(first, last, true));
 }
 
 std::optional<std::string> DB::Get(const ReadOptions& options, std::string_view key) const {
@@ -2977,7 +2995,9 @@ std::unique_ptr<DBIterator> DB::NewIterator(const ReadOptions& options, ColumnFa
     ReadView view = GetReadView(options, cfd);
     auto it = NewDBIterator(view.memtables, view.version, view.snapshot, options.lower_bound, options.upper_bound,
                             cmp_, options.fill_cache, options_.table_options.prefix_extractor, options.prefix_same_as_start,
-                            cfd.options.merge_operator, &blob_resolver_, options.readahead_size, options.timestamp);
+                            cfd.options.merge_operator,
+                            &blob_resolver_,
+                            options.readahead_size, options.timestamp);
     if (!options.snapshot) {
         it->SetRefresher([alive = std::weak_ptr<const DB* const>(alive_), options, column_family] {
             const auto db = alive.lock();
@@ -4372,9 +4392,6 @@ std::vector<ColumnFamilyHandle*> DB::GetColumnFamilies() const {
 // A new column family is empty: it needs no WAL older than the current one
 // (its log number), and it is durable once the manifest edit is.
 ColumnFamilyHandle* DB::CreateColumnFamily(const std::string& name, const ColumnFamilyOptions& options) {
-    if (options.blob.enable && sstable::TimestampSize(cmp_) > 0) {
-        throw std::invalid_argument("blob files don't support user-defined timestamps");
-    }
     ColumnFamilyHandle* handle = CreateColumnFamilyLocked(name, options);
     WriteOptionsFile();
     return handle;

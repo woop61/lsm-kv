@@ -2,12 +2,15 @@
 // with timestamps, reads as of a time (Get, MultiGet, GetEntity, iterators
 // in both directions with seeks, bounds and timestamp()), merges across
 // timestamps, a randomized model test with flushes, compactions and reopens
-// over table formats (hash index, partitioned index), the full-history
-// cutoff in compaction, and the features that refuse timestamps.
+// over table formats (hash index, partitioned index, blob files and the
+// row cache) with range deletes, the full-history cutoff in compaction,
+// transactions (optimistic and TransactionDB, two-phase commit) with read
+// and commit timestamps, and the calls that refuse timestamps.
 
 #include <gtest/gtest.h>
 #include "engine/db.hpp"
 #include "engine/merge_operator.hpp"
+#include "engine/transaction.hpp"
 #include "engine/transaction_db.hpp"
 #include "support/temp_dir.hpp"
 #include "table/comparator.hpp"
@@ -139,10 +142,16 @@ void RunModel(Options options, uint32_t seed, bool cutoff = false) {
             } else if (dice < 80) {
                 db->Delete({}, key, now);
                 history[key].push_back({now, Op::kDelete, {}});
-            } else if (dice < 95) {
+            } else if (dice < 92) {
                 const std::string operand = "m" + std::to_string(now);
                 db->Merge({}, key, now, operand);
                 history[key].push_back({now, Op::kMerge, operand});
+            } else if (dice < 95) {
+                // A range of up to 12 keys, deleted as of now.
+                const int a = static_cast<int>(rng() % 150);
+                const int b = a + 1 + static_cast<int>(rng() % 12);
+                db->DeleteRange({}, Key(a), Key(b), now);
+                for (int k = a; k < b; ++k) history[Key(k)].push_back({now, Op::kDelete, {}});
             } else {
                 WriteBatch batch;
                 batch.Put(nullptr, key, now, "b" + std::to_string(now));
@@ -296,6 +305,16 @@ TEST(TimestampTest, ModelPartitionedIndexAndFilters) {
     RunModel(o, 3);
 }
 
+TEST(TimestampTest, ModelBlobFilesAndRowCache) {
+    Options o = TsOptions();
+    o.blob.enable = true;
+    o.blob.min_blob_size = 4;  // most values go to blob files
+    o.blob.blob_file_size = 16 * 1024;
+    o.blob.gc_age_cutoff = 0.5;  // and get relocated
+    o.row_cache = std::make_shared<RowCache>(64 << 10);
+    RunModel(o, 5);
+}
+
 TEST(TimestampTest, ModelWithCutoffAndSubcompactions) {
     Options o = TsOptions();
     o.max_subcompactions = 4;
@@ -441,7 +460,6 @@ TEST(TimestampTest, UnsupportedCallsAreRefused) {
     EXPECT_THROW(db->SingleDelete({}, "k"), std::invalid_argument);
     EXPECT_THROW(db->DeleteRange({}, "a", "b"), std::invalid_argument);
     EXPECT_THROW(db->DeleteFilesInRange("a", "b"), std::invalid_argument);
-    EXPECT_THROW((void)db->BeginTransaction(), std::invalid_argument);
     WriteBatch batch;
     batch.Put("short", "v");  // no room for a timestamp
     EXPECT_THROW(db->Write({}, batch), std::invalid_argument);
@@ -450,13 +468,6 @@ TEST(TimestampTest, UnsupportedCallsAreRefused) {
     EXPECT_THROW(db->Write({}, ranged), std::invalid_argument);
     db.reset();
 
-    Options bad = TsOptions();
-    bad.row_cache = std::make_shared<RowCache>(1 << 20);
-    EXPECT_THROW(DB::Open(bad, dir.path()), std::invalid_argument);
-    bad = TsOptions();
-    bad.blob.enable = true;
-    EXPECT_THROW(DB::Open(bad, dir.path()), std::invalid_argument);
-    EXPECT_THROW(TransactionDB::Open(TsOptions(), {}, dir.path()), std::invalid_argument);
     Options plain = TsOptions();
     plain.comparator = sstable::BytewiseComparator();
     EXPECT_THROW(DB::Open(plain, dir.path()), std::invalid_argument);  // the order is recorded
@@ -465,6 +476,213 @@ TEST(TimestampTest, UnsupportedCallsAreRefused) {
     auto no_ts = DB::Open(plain, other.path());
     EXPECT_THROW(no_ts->Put({}, "k", 1, "v"), std::invalid_argument);
     EXPECT_THROW((void)no_ts->Get(At(1), "k"), std::invalid_argument);
+}
+
+TEST(TimestampTest, OptimisticTransactionsReadAndCommitAtTimestamps) {
+    ScopedTempDir dir;
+    auto db = DB::Open(TsOptions(), dir.path());
+    db->Put({}, "k", 10, "a");
+    db->Put({}, "k", 20, "b");
+    db->Put({}, "m", 10, "x");
+
+    auto txn = db->BeginTransaction();
+    txn->SetReadTimestamp(25);
+    EXPECT_EQ(txn->Get({}, "k"), "b");
+    EXPECT_EQ(txn->Get(At(15), "k"), "a");  // an explicit timestamp wins
+    txn->Merge("m", "y");
+    EXPECT_EQ(txn->GetForUpdate({}, "m"), "x,y");
+    txn->Put("k", "c");
+    {
+        auto it = txn->NewIterator({});
+        std::vector<std::pair<std::string, std::string>> seen;
+        for (it->SeekToFirst(); it->Valid(); it->Next()) seen.emplace_back(it->key(), it->value());
+        EXPECT_EQ(seen, (std::vector<std::pair<std::string, std::string>>{{"k", "c"}, {"m", "x,y"}}));
+    }
+    EXPECT_THROW(txn->Commit(), std::invalid_argument);  // no commit timestamp
+    txn->SetCommitTimestamp(24);
+    EXPECT_THROW(txn->Commit(), std::invalid_argument);  // before the read timestamp
+    txn->SetCommitTimestamp(30);
+    txn->Commit();
+    EXPECT_FALSE(txn->commit_timestamp());  // cleared for the next use
+    EXPECT_EQ(db->Get(At(30), "k"), "c");
+    EXPECT_EQ(db->Get(At(29), "k"), "b");
+    EXPECT_EQ(db->Get(At(30), "m"), "x,y");
+    EXPECT_EQ(db->Get(At(29), "m"), "x");
+
+    // A version after the read timestamp conflicts, even though it was
+    // written before the transaction's snapshot.
+    txn->SetReadTimestamp(15);
+    EXPECT_EQ(txn->GetForUpdate({}, "k"), "a");
+    txn->Put("k", "d");
+    txn->SetCommitTimestamp(40);
+    EXPECT_THROW(txn->Commit(), TransactionConflict);
+    EXPECT_EQ(db->Get({}, "k"), "c");
+
+    // A write after the snapshot conflicts whatever its timestamp.
+    txn->SetReadTimestamp(50);
+    txn->Put("k", "e");
+    db->Put({}, "k", 45, "other");
+    txn->SetCommitTimestamp(50);
+    EXPECT_THROW(txn->Commit(), TransactionConflict);
+
+    // Without a read timestamp, a version after the commit timestamp
+    // conflicts (timestamps of a key must not decrease).
+    txn->Put("k", "f");
+    txn->SetCommitTimestamp(44);
+    EXPECT_THROW(txn->Commit(), TransactionConflict);
+    txn->Put("k", "f");
+    txn->SetCommitTimestamp(46);
+    txn->Commit();
+    EXPECT_EQ(db->Get({}, "k"), "f");
+
+    // The checks also find versions in tables.
+    db->Flush();
+    db->CompactRange(std::nullopt, std::nullopt);
+    txn->SetReadTimestamp(44);
+    (void)txn->GetForUpdate({}, "k");
+    txn->SetCommitTimestamp(60);
+    txn->Put("k", "g");
+    EXPECT_THROW(txn->Commit(), TransactionConflict);
+    txn->SetReadTimestamp(46);
+    (void)txn->GetForUpdate({}, "k");
+    txn->SetCommitTimestamp(60);
+    txn->Put("k", "g");
+    txn->Commit();
+    EXPECT_EQ(db->Get(At(60), "k"), "g");
+
+    ScopedTempDir other;
+    Options plain = TsOptions();
+    plain.comparator = sstable::BytewiseComparator();
+    auto no_ts = DB::Open(plain, other.path());
+    auto t = no_ts->BeginTransaction();
+    EXPECT_THROW(t->SetReadTimestamp(1), std::invalid_argument);
+    EXPECT_THROW(t->SetCommitTimestamp(1), std::invalid_argument);
+}
+
+TEST(TimestampTest, PessimisticTransactionsWithTimestamps) {
+    ScopedTempDir dir;
+    auto tdb = TransactionDB::Open(TsOptions(), {}, dir.path());
+    tdb->Put({}, "k", 10, "a");
+    tdb->Put({}, "k", 20, "b");
+    EXPECT_THROW(tdb->Put({}, "k", "v"), std::invalid_argument);  // needs a timestamp
+    EXPECT_EQ(tdb->Get(At(15), "k"), "a");
+
+    auto txn = tdb->BeginTransaction();
+    txn->SetReadTimestamp(15);
+    EXPECT_EQ(txn->Get({}, "k"), "a");
+    EXPECT_THROW((void)txn->GetForUpdate({}, "k"), TransactionConflict);  // version 20 > 15
+    txn->Rollback();
+
+    txn->SetReadTimestamp(20);
+    EXPECT_EQ(txn->GetForUpdate({}, "k"), "b");
+    txn->Put("k", "c");
+    txn->Merge("n", "1");
+    // Another writer waits for the lock.
+    auto other = tdb->BeginTransaction({}, TransactionOptions{.lock_timeout = std::chrono::milliseconds(0)});
+    EXPECT_THROW(other->Put("k", "x"), TransactionLockTimeout);
+    EXPECT_THROW(txn->Commit(), std::invalid_argument);  // no commit timestamp: still usable
+    txn->SetCommitTimestamp(19);
+    EXPECT_THROW(txn->Commit(), std::invalid_argument);  // before the read timestamp
+    txn->SetReadTimestamp(15);
+    EXPECT_THROW(txn->Commit(), std::invalid_argument);  // below version 20 of "k"
+    txn->SetCommitTimestamp(25);
+    txn->Commit();
+    EXPECT_EQ(tdb->Get(At(25), "k"), "c");
+    EXPECT_EQ(tdb->Get(At(24), "k"), "b");
+    EXPECT_EQ(tdb->Get(At(25), "n"), "1");
+
+    WriteBatch batch;
+    batch.Put(nullptr, "k", 30, "d");
+    batch.Put(nullptr, "k", 31, "e");
+    tdb->Write({}, batch);
+    EXPECT_EQ(tdb->Get(At(30), "k"), "d");
+    EXPECT_EQ(tdb->Get({}, "k"), "e");
+
+    // Two-phase commit: the prepared writes carry the commit timestamp,
+    // also after a reopen.
+    auto prepared = tdb->BeginTransaction();
+    prepared->SetName("xid");
+    prepared->Put("p", "v");
+    EXPECT_THROW(prepared->Prepare(), std::invalid_argument);
+    prepared->SetCommitTimestamp(40);
+    prepared->Prepare();
+    EXPECT_THROW(prepared->SetCommitTimestamp(41), std::logic_error);
+    prepared.reset();
+    other.reset();
+    txn.reset();
+    tdb.reset();
+    tdb = TransactionDB::Open(TsOptions(), {}, dir.path());
+    ASSERT_EQ(tdb->GetPreparedTransactionNames(), std::vector<std::string>{"xid"});
+    auto resumed = tdb->ResumePreparedTransaction("xid");
+    EXPECT_EQ(resumed->commit_timestamp(), 40u);
+    auto blocked = tdb->BeginTransaction({}, TransactionOptions{.lock_timeout = std::chrono::milliseconds(0)});
+    EXPECT_THROW(blocked->Put("p", "x"), TransactionLockTimeout);  // locked under the key without timestamp
+    resumed->Commit();
+    EXPECT_EQ(tdb->Get(At(40), "p"), "v");
+    EXPECT_EQ(tdb->Get(At(39), "p"), std::nullopt);
+}
+
+TEST(TimestampTest, DeleteRangeHidesOlderVersionsFromLaterReads) {
+    ScopedTempDir dir;
+    auto db = DB::Open(TsOptions(), dir.path());
+    db->Put({}, "a", 5, "a5");
+    db->Put({}, "b", 5, "b5");
+    db->Put({}, "c", 5, "c5");
+    db->Put({}, "b", 8, "b8");
+    db->Merge({}, "bb", 6, "m6");
+    db->DeleteRange({}, "a", "c", 10);  // a, b and bb, not c
+    db->Put({}, "a", 12, "a12");
+    db->Merge({}, "bb", 12, "m12");
+    EXPECT_THROW(db->DeleteRange({}, "c", "a", 13), std::invalid_argument);
+
+    auto check = [&](const char* when) {
+        SCOPED_TRACE(when);
+        EXPECT_EQ(Scan(*db, At(9)), (std::vector<Row>{{"a", "a5", 5}, {"b", "b8", 8}, {"bb", "m6", 6}, {"c", "c5", 5}}));
+        EXPECT_EQ(Scan(*db, At(10)), (std::vector<Row>{{"c", "c5", 5}}));
+        EXPECT_EQ(Scan(*db, At(12)), (std::vector<Row>{{"a", "a12", 12}, {"bb", "m12", 12}, {"c", "c5", 5}}));
+        EXPECT_EQ(ScanBackward(*db, At(9)),
+                  (std::vector<Row>{{"c", "c5", 5}, {"bb", "m6", 6}, {"b", "b8", 8}, {"a", "a5", 5}}));
+        EXPECT_EQ(db->Get(At(9), "b"), "b8");
+        EXPECT_EQ(db->Get(At(10), "b"), std::nullopt);
+        EXPECT_EQ(db->Get(At(11), "a"), std::nullopt);
+        EXPECT_EQ(db->Get(At(12), "a"), "a12");
+        EXPECT_EQ(db->Get(At(12), "bb"), "m12");  // the merge starts over after the delete
+        EXPECT_EQ(db->Get(At(9), "bb"), "m6");
+        const auto multi = db->MultiGet(At(10), std::vector<std::string_view>{"a", "b", "c"});
+        EXPECT_EQ(multi, (std::vector<std::optional<std::string>>{std::nullopt, std::nullopt, "c5"}));
+    };
+    check("memtable");
+    db->Flush();
+    check("table");
+    db->CompactRange(std::nullopt, std::nullopt);
+    check("compacted");
+    db.reset();
+    db = DB::Open(TsOptions(), dir.path());
+    check("reopened");
+
+    // The cutoff lets compaction drop what the tombstone hid, and the
+    // tombstone itself; reads at or after it don't change.
+    MutableColumnFamilyOptions m = db->GetColumnFamilyOptions(nullptr);
+    m.compaction.full_history_ts_low = 11;
+    db->SetColumnFamilyOptions(nullptr, m);
+    db->CompactRange(std::nullopt, std::nullopt);
+    EXPECT_EQ(Scan(*db, At(11)), (std::vector<Row>{{"c", "c5", 5}}));
+    EXPECT_EQ(Scan(*db, At(12)), (std::vector<Row>{{"a", "a12", 12}, {"bb", "m12", 12}, {"c", "c5", 5}}));
+    uint64_t entries = 0;
+    for (const auto& t : db->GetLiveTables()) entries += t.num_entries;
+    EXPECT_EQ(entries, 3u);  // a@12, bb@12, c@5
+
+    // In a batch, and a transaction's conflict check sees it.
+    WriteBatch batch;
+    batch.DeleteRange(nullptr, "a", "z", 20);
+    db->Write({}, batch);
+    EXPECT_EQ(Scan(*db, At(20)), std::vector<Row>{});
+    auto txn = db->BeginTransaction();
+    txn->SetReadTimestamp(19);
+    EXPECT_EQ(txn->GetForUpdate({}, "c"), "c5");
+    txn->Put("c", "c21");
+    txn->SetCommitTimestamp(21);
+    EXPECT_THROW(txn->Commit(), TransactionConflict);  // deleted at 20, after the read
 }
 
 TEST(TimestampTest, EncodingSortsNewestFirst) {

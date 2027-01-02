@@ -1,7 +1,6 @@
 #include "engine/transaction.hpp"
 
 std::unique_ptr<Transaction> DB::BeginTransaction(const WriteOptions& options) {
-    RequireTimestamps(false, "BeginTransaction");
     return std::make_unique<Transaction>(*this, options);
 }
 
@@ -38,7 +37,36 @@ void Transaction::PutEntity(ColumnFamilyHandle* column_family, std::string_view 
 ReadOptions Transaction::WithSnapshot(const ReadOptions& options) const {
     ReadOptions out = options;
     if (!out.snapshot) out.snapshot = snapshot_->sequence();
+    if (!out.timestamp) out.timestamp = read_ts_;
     return out;
+}
+
+void Transaction::SetReadTimestamp(uint64_t ts) {
+    db_.RequireTimestamps(true, "SetReadTimestamp");
+    read_ts_ = ts;
+}
+
+void Transaction::SetCommitTimestamp(uint64_t ts) {
+    db_.RequireTimestamps(true, "SetCommitTimestamp");
+    commit_ts_ = ts;
+}
+
+// Throws TransactionConflict if `key` has a version newer than the
+// snapshot, or (with timestamps) one with a timestamp after `max_ts`.
+void DB::CheckTransactionKey(const ColumnFamilyData& cfd, const std::string& key, SequenceNumber snapshot,
+                             std::optional<uint64_t> max_ts) const {
+    const SequenceNumber newest = NewestSequenceForKey(cfd, key);
+    if (newest > snapshot) {
+        throw TransactionConflict("transaction conflict on key '" + key + "' (written at sequence " +
+                                          std::to_string(newest) + ", after the snapshot at " +
+                                          std::to_string(snapshot) + ")",
+                                  key);
+    }
+    if (max_ts && newest != 0 && NewestSequenceForKey(cfd, key, *max_ts) != newest) {
+        throw TransactionConflict("transaction conflict on key '" + key + "' (it has a version with a timestamp after " +
+                                          std::to_string(*max_ts) + ")",
+                                  key);
+    }
 }
 
 std::optional<std::string> Transaction::Get(const ReadOptions& options, ColumnFamilyHandle* column_family,
@@ -70,6 +98,8 @@ std::unique_ptr<WriteBatchWithIndex::Iterator> Transaction::NewIterator(const Re
 void Transaction::Reset() {
     batch_.Clear();
     tracked_.clear();
+    read_ts_.reset();
+    commit_ts_.reset();
     snapshot_ = db_.GetSnapshot();
 }
 
@@ -83,6 +113,17 @@ void Transaction::Commit() {
         return;
     }
     const SequenceNumber snapshot = snapshot_->sequence();
+    const bool timestamps = sstable::TimestampSize(db_.cmp_) > 0;
+    WriteBatch stamped;
+    std::optional<uint64_t> max_ts;
+    if (timestamps) {
+        if (!commit_ts_) throw std::invalid_argument("Commit needs a commit timestamp (SetCommitTimestamp)");
+        if (read_ts_ && *commit_ts_ < *read_ts_) {
+            throw std::invalid_argument("the commit timestamp is before the read timestamp");
+        }
+        stamped = batch_.GetWriteBatch().WithTimestamps(*commit_ts_);
+        max_ts = read_ts_ ? read_ts_ : commit_ts_;
+    }
     // Runs with the writer lock held, right before the batch is logged.
     const std::function<void()> validate = [&] {
         for (const auto& [cf, key] : tracked_) {
@@ -91,17 +132,11 @@ void Transaction::Commit() {
             if (it == db_.cfs_.end()) {
                 throw std::invalid_argument("transaction writes to a dropped column family");
             }
-            const SequenceNumber newest = db_.NewestSequenceForKey(*it->second, key);
-            if (newest > snapshot) {
-                throw TransactionConflict("transaction conflict on key '" + key + "' (written at sequence " +
-                                                  std::to_string(newest) + ", after the snapshot at " +
-                                                  std::to_string(snapshot) + ")",
-                                          key);
-            }
+            db_.CheckTransactionKey(*it->second, key, snapshot, max_ts);
         }
     };
     try {
-        db_.WriteImpl(write_options_, batch_.GetWriteBatch(), &validate);
+        db_.WriteImpl(write_options_, timestamps ? stamped : batch_.GetWriteBatch(), &validate);
     } catch (const TransactionConflict&) {
         Reset();
         throw;

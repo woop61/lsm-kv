@@ -148,8 +148,25 @@ public:
     // Newest range tombstone seq <= `snapshot` that covers `key`, or 0.
     // Lock-free; linear in the tombstones whose begin <= key (memtables
     // hold few of them; tables store theirs fragmented).
+    // With timestamps, a tombstone is stored as begin|ts -> end|max, `key`
+    // ends with the read timestamp, and tombstones after it don't count.
     [[nodiscard]] SequenceNumber MaxCoveringTombstone(std::string_view key, SequenceNumber snapshot) const {
         SequenceNumber best = 0;
+        if (ts_size_ > 0) {
+            const std::string_view key_part = sstable::StripTimestamp(key, ts_size_);
+            const uint64_t read_ts = sstable::DecodeTimestamp(key.substr(key_part.size()));
+            for (auto it = range_dels_.begin(); it.Valid(); ++it) {
+                const std::string_view begin = it.key().user_key();
+                const std::string_view begin_part = sstable::StripTimestamp(begin, ts_size_);
+                if (begin_part > key_part) break;
+                const SequenceNumber seq = it.key().sequence_number();
+                if (seq <= snapshot && seq > best && sstable::DecodeTimestamp(begin.substr(begin_part.size())) <= read_ts &&
+                    key_part < sstable::StripTimestamp(it.value(), ts_size_)) {
+                    best = seq;
+                }
+            }
+            return best;
+        }
         for (auto it = range_dels_.begin(); it.Valid(); ++it) {
             const InternalKey& begin = it.key();
             if (sstable::CompareUserKeys(cmp_, begin.user_key(), key) > 0) break;
@@ -165,6 +182,12 @@ public:
         for (auto it = range_dels_.begin(); it.Valid(); ++it) {
             out.push_back(sstable::RangeTombstone{std::string(it.key().user_key()), it.value(),
                                                   it.key().sequence_number()});
+            if (ts_size_ > 0) {
+                // begin|ts -> begin|max, with ts kept beside the tombstone.
+                std::string& begin = out.back().begin;
+                out.back().ts = sstable::DecodeTimestamp(std::string_view(begin).substr(begin.size() - ts_size_));
+                begin.replace(begin.size() - ts_size_, ts_size_, ts_size_, '\xff');
+            }
         }
         return out;
     }
