@@ -1,6 +1,7 @@
 #include "engine/transaction.hpp"
 
 std::unique_ptr<Transaction> DB::BeginTransaction(const WriteOptions& options) {
+    RequireTimestamps(false, "BeginTransaction");
     return std::make_unique<Transaction>(*this, options);
 }
 

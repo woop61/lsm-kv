@@ -235,6 +235,12 @@ void DB::SetColumnFamilyOptions(ColumnFamilyHandle* column_family, const Mutable
     ColumnFamilyData* cfd = Cfd(column_family);
     {
         std::lock_guard lock(mutable_mutex_);
+        if (options.compaction.full_history_ts_low < cfd->mutable_options.compaction.full_history_ts_low) {
+            throw std::invalid_argument("full_history_ts_low can't decrease: older history may be gone");
+        }
+        if (options.blob.enable && sstable::TimestampSize(cmp_) > 0) {
+            throw std::invalid_argument("blob files don't support user-defined timestamps");
+        }
         cfd->mutable_options = options;
         if (cfd == default_cf_) {
             mutable_.write_buffer_size = options.write_buffer_size;
@@ -258,6 +264,12 @@ void DB::SetOptions(const MutableOptions& options) {
     ValidateMutable(options);
     {
         std::lock_guard lock(mutable_mutex_);
+        if (options.compaction.full_history_ts_low < default_cf_->mutable_options.compaction.full_history_ts_low) {
+            throw std::invalid_argument("full_history_ts_low can't decrease: older history may be gone");
+        }
+        if (options.blob.enable && sstable::TimestampSize(cmp_) > 0) {
+            throw std::invalid_argument("blob files don't support user-defined timestamps");
+        }
         mutable_ = options;
         default_cf_->mutable_options = ColumnFamilyPart(options);
         // More compaction slots need more threads (one stays for flushes).
@@ -427,6 +439,13 @@ void ValidateOpen(const Options& options, const std::vector<ColumnFamilyDescript
     }
     if (options.max_open_files <= 0) {
         throw std::invalid_argument("max_open_files must be > 0");
+    }
+    if (sstable::TimestampSize(options.comparator) > 0) {
+        Require(options.row_cache == nullptr, "the row cache doesn't support user-defined timestamps");
+        Require(!options.blob.enable, "blob files don't support user-defined timestamps");
+        for (const auto& d : column_families) {
+            Require(!d.options.blob.enable, "blob files don't support user-defined timestamps");
+        }
     }
     if (options.comparator != nullptr && !options.comparator->IsBytewise() &&
         (options.prefix_extractor || options.table_options.prefix_extractor)) {
@@ -2112,6 +2131,64 @@ void DB::RecordStall(uint64_t WriteStallStats::*counter, std::chrono::steady_clo
 }
 
 void DB::Write(const WriteOptions& options, const WriteBatch& batch) {
+    if (const size_t ts_size = sstable::TimestampSize(cmp_); ts_size > 0) {
+        batch.ForEach([&](uint32_t, ValueType type, std::string_view key, std::string_view) {
+            if (type == ValueType::kTypeSingleDeletion || type == ValueType::kTypeRangeDeletion) {
+                throw std::invalid_argument("SingleDelete and DeleteRange don't support user-defined timestamps");
+            }
+            if (key.size() < ts_size) throw std::invalid_argument("a key without a timestamp in a batch");
+        });
+    }
+    WriteImpl(options, batch, nullptr);
+}
+
+void DB::RequireTimestamps(bool with, const char* what) const {
+    const bool has = sstable::TimestampSize(cmp_) > 0;
+    if (with && !has) throw std::invalid_argument(std::string(what) + " with a timestamp needs a comparator with timestamps");
+    if (!with && has) throw std::invalid_argument(std::string(what) + " needs a timestamp: the comparator has them");
+}
+
+void DB::Put(const WriteOptions& options, std::string_view key, uint64_t ts, std::string_view value) {
+    Put(options, nullptr, key, ts, value);
+}
+
+void DB::Put(const WriteOptions& options, ColumnFamilyHandle* column_family, std::string_view key, uint64_t ts,
+             std::string_view value) {
+    RequireTimestamps(true, "Put");
+    const ColumnFamilyData* cfd = Cfd(column_family);
+    CheckSizes(key, value);
+    WriteBatch batch;
+    batch.Put(&cfd->handle, key, ts, value);
+    WriteImpl(options, batch, nullptr);
+}
+
+void DB::Delete(const WriteOptions& options, std::string_view key, uint64_t ts) {
+    Delete(options, nullptr, key, ts);
+}
+
+void DB::Delete(const WriteOptions& options, ColumnFamilyHandle* column_family, std::string_view key, uint64_t ts) {
+    RequireTimestamps(true, "Delete");
+    const ColumnFamilyData* cfd = Cfd(column_family);
+    CheckSizes(key, {});
+    WriteBatch batch;
+    batch.Delete(&cfd->handle, key, ts);
+    WriteImpl(options, batch, nullptr);
+}
+
+void DB::Merge(const WriteOptions& options, std::string_view key, uint64_t ts, std::string_view operand) {
+    Merge(options, nullptr, key, ts, operand);
+}
+
+void DB::Merge(const WriteOptions& options, ColumnFamilyHandle* column_family, std::string_view key, uint64_t ts,
+               std::string_view operand) {
+    RequireTimestamps(true, "Merge");
+    const ColumnFamilyData* cfd = Cfd(column_family);
+    if (!cfd->options.merge_operator) {
+        throw std::logic_error("DB::Merge needs a merge operator (column family '" + cfd->name + "')");
+    }
+    CheckSizes(key, operand);
+    WriteBatch batch;
+    batch.Merge(&cfd->handle, key, ts, operand);
     WriteImpl(options, batch, nullptr);
 }
 
@@ -2673,6 +2750,7 @@ void DB::SingleDelete(const WriteOptions& options, std::string_view key) {
 }
 
 void DB::SingleDelete(const WriteOptions& options, ColumnFamilyHandle* column_family, std::string_view key) {
+    RequireTimestamps(false, "SingleDelete");
     const ColumnFamilyData* cfd = Cfd(column_family);
     CheckSizes(key, {});
     WriteBatch batch;
@@ -2690,6 +2768,7 @@ void DB::DeleteRange(const WriteOptions& options, std::string_view begin, std::s
 
 void DB::Put(const WriteOptions& options, ColumnFamilyHandle* column_family, std::string_view key,
              std::string_view value) {
+    RequireTimestamps(false, "Put");
     const ColumnFamilyData* cfd = Cfd(column_family);
     CheckSizes(key, value);
     WriteBatch batch;
@@ -2698,6 +2777,7 @@ void DB::Put(const WriteOptions& options, ColumnFamilyHandle* column_family, std
 }
 
 void DB::Delete(const WriteOptions& options, ColumnFamilyHandle* column_family, std::string_view key) {
+    RequireTimestamps(false, "Delete");
     const ColumnFamilyData* cfd = Cfd(column_family);
     CheckSizes(key, {});
     WriteBatch batch;
@@ -2707,6 +2787,7 @@ void DB::Delete(const WriteOptions& options, ColumnFamilyHandle* column_family, 
 
 void DB::Merge(const WriteOptions& options, ColumnFamilyHandle* column_family, std::string_view key,
                std::string_view operand) {
+    RequireTimestamps(false, "Merge");
     const ColumnFamilyData* cfd = Cfd(column_family);
     if (!cfd->options.merge_operator) {
         throw std::logic_error("DB::Merge needs a merge operator (column family '" + cfd->name + "')");
@@ -2719,6 +2800,7 @@ void DB::Merge(const WriteOptions& options, ColumnFamilyHandle* column_family, s
 
 void DB::DeleteRange(const WriteOptions& options, ColumnFamilyHandle* column_family, std::string_view begin,
                      std::string_view end) {
+    RequireTimestamps(false, "DeleteRange");
     const ColumnFamilyData* cfd = Cfd(column_family);
     CheckSizes(begin, end);
     if (sstable::CompareUserKeys(cmp_, begin, end) > 0) throw std::invalid_argument("DeleteRange: begin > end");
@@ -2733,6 +2815,21 @@ void DB::DeleteRange(const WriteOptions& options, ColumnFamilyHandle* column_fam
 // read never holds up a writer.
 DB::ReadView DB::GetReadView(const ReadOptions& options, const ColumnFamilyData& cfd) const {
     ReadView view;
+    if (const size_t ts_size = sstable::TimestampSize(cmp_); ts_size > 0) {
+        const uint64_t ts = options.timestamp.value_or(UINT64_MAX);
+        uint64_t low = 0;
+        {
+            std::lock_guard lock(mutable_mutex_);
+            low = cfd.mutable_options.compaction.full_history_ts_low;
+        }
+        if (ts < low) {
+            throw std::invalid_argument("read timestamp " + std::to_string(ts) + " is below full_history_ts_low " +
+                                        std::to_string(low) + ": that history may be gone");
+        }
+        view.ts_suffix = sstable::EncodeTimestamp(ts);
+    } else if (options.timestamp) {
+        throw std::invalid_argument("ReadOptions::timestamp needs a comparator with timestamps");
+    }
     std::shared_lock lock(mutex_);
     view.snapshot = options.snapshot.value_or(last_sequence_);
     view.memtables.reserve(1 + cfd.imm.size());
@@ -2744,7 +2841,9 @@ DB::ReadView DB::GetReadView(const ReadOptions& options, const ColumnFamilyData&
 
 std::optional<std::string> DB::LookupKey(const ColumnFamilyData& cfd, const ReadView& view, std::string_view key,
                                          bool fill_cache, LookupMemo* memo) const {
-    LookupState state(key, view.snapshot, cfd.options.merge_operator.get(), &blob_resolver_);
+    const std::string lookup_key = view.ts_suffix.empty() ? std::string() : view.LookupKeyFor(key);
+    LookupState state(view.ts_suffix.empty() ? key : std::string_view(lookup_key), view.snapshot,
+                      cfd.options.merge_operator.get(), &blob_resolver_);
     RunLookup(view, state, fill_cache, memo);
     return state.Result();
 }
@@ -2768,6 +2867,7 @@ void DB::PutEntity(const WriteOptions& options, std::string_view key, const Wide
 
 void DB::PutEntity(const WriteOptions& options, ColumnFamilyHandle* column_family, std::string_view key,
                    const WideColumns& columns) {
+    RequireTimestamps(false, "PutEntity");
     const ColumnFamilyData* cfd = Cfd(column_family);
     WriteBatch batch;
     batch.PutEntity(&cfd->handle, key, columns);
@@ -2785,7 +2885,8 @@ std::optional<WideColumns> DB::GetEntity(const ReadOptions& options, ColumnFamil
     const auto start = std::chrono::steady_clock::now();
     ScopeExit record{[&] { RecordLatency(LatencyType::kGet, start); }};
     const ReadView view = GetReadView(options, cfd);
-    LookupState state(key, view.snapshot, cfd.options.merge_operator.get(), &blob_resolver_);
+    const std::string lookup_key = view.LookupKeyFor(key);
+    LookupState state(lookup_key, view.snapshot, cfd.options.merge_operator.get(), &blob_resolver_);
     RunLookup(view, state, options.fill_cache);
     if (state.Entity()) return DecodeWideColumns(*state.Entity());
     if (auto value = state.Result()) return WideColumns{{kDefaultWideColumnName, std::move(*value)}};
@@ -2800,7 +2901,8 @@ std::optional<DB::MergeOperands> DB::GetMergeOperands(const ReadOptions& options
                                                       std::string_view key) const {
     const ColumnFamilyData& cfd = *Cfd(column_family);
     const ReadView view = GetReadView(options, cfd);
-    LookupState state(key, view.snapshot, nullptr, &blob_resolver_);
+    const std::string lookup_key = view.LookupKeyFor(key);
+    LookupState state(lookup_key, view.snapshot, nullptr, &blob_resolver_);
     state.KeepOperands();
     RunLookup(view, state, options.fill_cache);
     if (!state.Found()) return std::nullopt;
@@ -2853,7 +2955,7 @@ std::vector<std::optional<std::string>> DB::MultiGet(const ReadOptions& options,
     std::vector<size_t> order(keys.size());
     for (size_t i = 0; i < order.size(); ++i) order[i] = i;
     std::sort(order.begin(), order.end(),
-              [&](size_t a, size_t b) { return sstable::CompareUserKeys(cmp_, keys[a], keys[b]) < 0; });
+              [&](size_t a, size_t b) { return sstable::CompareUserKeys(KeyComparator(), keys[a], keys[b]) < 0; });
     LookupMemo memo;  // in key order, neighbours often share a data block
     for (size_t n = 0; n < order.size(); ++n) {
         const size_t i = order[n];
@@ -2875,7 +2977,7 @@ std::unique_ptr<DBIterator> DB::NewIterator(const ReadOptions& options, ColumnFa
     ReadView view = GetReadView(options, cfd);
     auto it = NewDBIterator(view.memtables, view.version, view.snapshot, options.lower_bound, options.upper_bound,
                             cmp_, options.fill_cache, options_.table_options.prefix_extractor, options.prefix_same_as_start,
-                            cfd.options.merge_operator, &blob_resolver_, options.readahead_size);
+                            cfd.options.merge_operator, &blob_resolver_, options.readahead_size, options.timestamp);
     if (!options.snapshot) {
         it->SetRefresher([alive = std::weak_ptr<const DB* const>(alive_), options, column_family] {
             const auto db = alive.lock();
@@ -3116,8 +3218,12 @@ void DB::RunCompactionLocked(std::unique_lock<std::mutex>& work, ColumnFamilyDat
         uint64_t max_grandparent_overlap = 0;
         int max_subcompactions = 1;
         bool record_write_time = false;
+        std::optional<uint64_t> full_history_ts_low;
         {
             std::lock_guard lock(mutable_mutex_);
+            if (const uint64_t low = cfd.mutable_options.compaction.full_history_ts_low; low > 0) {
+                full_history_ts_low = low;
+            }
             target_file_size = cfd.mutable_options.compaction.target_file_size;
             const uint64_t limit = cfd.mutable_options.compaction.max_grandparent_overlap_bytes;
             max_grandparent_overlap = limit == UINT64_MAX ? 0 : limit != 0 ? limit : 10 * target_file_size;
@@ -3137,7 +3243,7 @@ void DB::RunCompactionLocked(std::unique_lock<std::mutex>& work, ColumnFamilyDat
                                    CompactionHooks{cfd.options.merge_operator.get(),
                                                    cfd.options.compaction_filter.get(), options_.rate_limiter,
                                                    &blob_settings, options_.compaction_readahead_size,
-                                                   max_grandparent_overlap},
+                                                   max_grandparent_overlap, full_history_ts_low},
                                    subcompactions);
         FaultPoint("compaction:after_tables_written");
         try {
@@ -3585,6 +3691,7 @@ DeleteFilesInfo DB::DeleteFilesInRange(std::string_view begin, std::string_view 
 
 DeleteFilesInfo DB::DeleteFilesInRange(ColumnFamilyHandle* column_family, std::string_view begin,
                                        std::string_view end, bool delete_range) {
+    RequireTimestamps(false, "DeleteFilesInRange");
     ThrowIfNotWritable();
     ColumnFamilyData& cfd = *Cfd(column_family);
     CheckSizes(begin, end);
@@ -3664,8 +3771,17 @@ std::vector<uint64_t> DB::GetApproximateSizes(
 
 std::vector<uint64_t> DB::GetApproximateSizes(
         ColumnFamilyHandle* column_family,
-        const std::vector<std::pair<std::optional<std::string>, std::optional<std::string>>>& ranges) const {
+        const std::vector<std::pair<std::optional<std::string>, std::optional<std::string>>>& given) const {
     const ColumnFamilyData& cfd = *Cfd(column_family);
+    // With timestamps a bound key stands for all its versions: the range
+    // runs from the newest version of begin to the newest version of end.
+    std::vector<std::pair<std::optional<std::string>, std::optional<std::string>>> ranges = given;
+    if (const size_t ts_size = sstable::TimestampSize(cmp_); ts_size > 0) {
+        for (auto& [begin, end] : ranges) {
+            if (begin) begin->append(ts_size, '\xff');
+            if (end) end->append(ts_size, '\xff');
+        }
+    }
     std::shared_ptr<const Version> version;
     {
         std::shared_lock lock(mutex_);
@@ -3871,6 +3987,13 @@ void DB::CompactRange(std::optional<std::string_view> begin, std::optional<std::
 void DB::CompactRange(ColumnFamilyHandle* column_family, std::optional<std::string_view> begin,
                       std::optional<std::string_view> end) {
     ColumnFamilyData& cfd = *Cfd(column_family);
+    // With timestamps a bound key stands for all its versions.
+    std::string begin_versions;
+    std::string end_versions;
+    if (const size_t ts_size = sstable::TimestampSize(cmp_); ts_size > 0) {
+        if (begin) begin = begin_versions = std::string(*begin) + std::string(ts_size, '\xff');
+        if (end) end = end_versions = std::string(*end) + std::string(ts_size, '\0');
+    }
     // Switch and flush before pausing automatic compactions: the writer lock
     // may be held by a writer stopped on too many L0 tables, which only an
     // automatic compaction can unblock at that point.
@@ -4249,6 +4372,9 @@ std::vector<ColumnFamilyHandle*> DB::GetColumnFamilies() const {
 // A new column family is empty: it needs no WAL older than the current one
 // (its log number), and it is durable once the manifest edit is.
 ColumnFamilyHandle* DB::CreateColumnFamily(const std::string& name, const ColumnFamilyOptions& options) {
+    if (options.blob.enable && sstable::TimestampSize(cmp_) > 0) {
+        throw std::invalid_argument("blob files don't support user-defined timestamps");
+    }
     ColumnFamilyHandle* handle = CreateColumnFamilyLocked(name, options);
     WriteOptionsFile();
     return handle;

@@ -90,6 +90,7 @@ public:
     // (null: bytewise).
     explicit MemTable(size_t bloom_bytes, const sstable::Comparator* cmp = nullptr)
         : cmp_(cmp),
+          ts_size_(sstable::TimestampSize(cmp)),
           bloom_(bloom_bytes > 0 ? std::make_unique<MemTableBloom>(bloom_bytes) : nullptr),
           table_(InternalKeyLess{cmp}),
           range_dels_(InternalKeyLess{cmp}) {}
@@ -116,7 +117,7 @@ public:
         // Sequence numbers are unique, so Put() always inserts. If a caller
         // ever re-adds the same (key, seq, type) we still count the new value
         // so the estimate errs on the high side.
-        if (bloom_) bloom_->Add(key);  // before the entry is visible
+        if (bloom_) bloom_->Add(sstable::StripTimestamp(key, ts_size_));  // before the entry is visible
         table_.Put(InternalKey(key, seq, type), std::string(value));
         payload_memory_ += key_heap + value_heap;
 
@@ -181,8 +182,14 @@ public:
             return false;
         }
         PerfCount(&PerfContext::memtables_searched);
+        // With timestamps, `key` ends with the read timestamp: the versions
+        // are every entry of the same key at or below it.
+        const std::string_view match = sstable::StripTimestamp(key, ts_size_);
         for (auto it = table_.lower_bound(InternalKey(key, snapshot, ValueType::kTypeRangeDeletion));
-             it.Valid() && it.key().user_key() == key; ++it) {
+             it.Valid() && sstable::StripTimestamp(it.key().user_key(), ts_size_) == match; ++it) {
+            // With timestamps, versions of other timestamps may be newer
+            // than the snapshot.
+            if (it.key().sequence_number() > snapshot) continue;
             if (fn(it.key().type(), it.key().sequence_number(), std::string_view(it.value()))) return true;
         }
         return false;
@@ -201,7 +208,7 @@ public:
         const InternalKey lookup_key(key, snapshot, kValueTypeForSeek);
 
         auto it = table_.lower_bound(lookup_key);
-        if (it.Valid() && it.key().user_key() == key) {
+        if (it.Valid() && sstable::StripTimestamp(it.key().user_key(), ts_size_) == sstable::StripTimestamp(key, ts_size_)) {
             if (IsPointDeletion(it.key().type())) {
                 return GetResult{.found = true, .is_deleted = true, .value = {}};
             }
@@ -238,7 +245,7 @@ public:
 
     // False if the memtable surely has no point entry for `key`.
     [[nodiscard]] bool MayContain(std::string_view key) const noexcept {
-        return bloom_ == nullptr || bloom_->MayContain(key);
+        return bloom_ == nullptr || bloom_->MayContain(sstable::StripTimestamp(key, ts_size_));
     }
     [[nodiscard]] bool HasBloom() const noexcept { return bloom_ != nullptr; }
 
@@ -250,6 +257,7 @@ private:
     }
 
     const sstable::Comparator* cmp_ = nullptr;
+    size_t ts_size_ = 0;  // cmp_'s timestamp size
     std::unique_ptr<MemTableBloom> bloom_;
     Table table_;
     // Range tombstones: (begin, seq) -> end. Same concurrency rules as table_.

@@ -78,6 +78,23 @@ public:
         Add(Id(cf), ValueType::kTypeRangeDeletion, begin, end);
     }
 
+    // User-defined timestamps (see DB::Put with a timestamp): `key` as of
+    // timestamp `ts`.
+    void Put(const ColumnFamilyHandle* cf, std::string_view key, uint64_t ts, std::string_view value) {
+        Put(cf, WithTimestamp(key, ts), value);
+    }
+    void Delete(const ColumnFamilyHandle* cf, std::string_view key, uint64_t ts) {
+        Delete(cf, WithTimestamp(key, ts));
+    }
+    void Merge(const ColumnFamilyHandle* cf, std::string_view key, uint64_t ts, std::string_view operand) {
+        Merge(cf, WithTimestamp(key, ts), operand);
+    }
+    static std::string WithTimestamp(std::string_view key, uint64_t ts) {
+        std::string out(key);
+        out += sstable::EncodeTimestamp(ts);
+        return out;
+    }
+
     // Adds one update by column family id (for replaying and rebuilding
     // batches; prefer the methods above).
     void Add(uint32_t column_family, ValueType type, std::string_view key, std::string_view value) {

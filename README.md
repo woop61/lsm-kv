@@ -85,6 +85,16 @@ An embedded key-value store for C++20, built as a log-structured merge tree
   own. The order's name is stored in the manifest and in each table, so
   opening the database with another order fails instead of returning wrong
   answers.
+- **User-defined timestamps.** With `sstable::BytewiseComparatorWithU64Ts()`
+  every write carries a 64-bit timestamp (`Put(key, ts, value)`, `Delete`,
+  `Merge`, batches) and `ReadOptions::timestamp` reads the database as it
+  was at that time: `Get`, `MultiGet` and iterators (which report each
+  entry's `timestamp()`). Compaction keeps all history until
+  `compaction.full_history_ts_low` says which of it may go.
+  Timestamps of one key must not decrease from write to write. Not yet
+  supported with timestamps: DeleteRange, SingleDelete, transactions, blob
+  files, the row cache and DeleteFilesInRange (each refuses with
+  `std::invalid_argument`).
 - **Tiered storage.** `db_paths` keeps the upper levels in the database
   directory and the deeper ones on other disks; every table is written where
   its level belongs.
@@ -229,6 +239,7 @@ every option and method.
 | Option | Default | Notes |
 |---|---|---|
 | `comparator` | bytewise | The key order: `sstable::ReverseBytewiseComparator()`, or your own subclass of [`sstable::Comparator`](src/table/comparator.hpp) (it must return 0 only for identical keys, and outlive the DB). Fixed for the life of the database: opening it with another comparator, or ingesting a table written with another one, throws `std::invalid_argument`. Not combinable with `prefix_extractor`. Older builds can't read a manifest that names a non-bytewise order. |
+| `compaction.full_history_ts_low` | 0 (keep all) | With timestamps: for each key, compaction keeps the versions at or above this timestamp plus the newest one below it (once every snapshot can see that one), and reads below it throw. Only ever raise it. |
 | `write_buffer_size` | 4 MiB | Memtable size. Larger means fewer, bigger flushes. |
 | `memtable_bloom_size_ratio` | 0 (off) | Gives each memtable a Bloom filter of this share of `write_buffer_size` (0.02 is about 16 bits per key at 100-byte entries), so point lookups skip memtables that don't hold the key: 8x faster lookups of missing keys in a full memtable, 22% faster random reads over tables. Per column family. |
 | `block_cache_size` | 8 MiB | Cache of uncompressed data blocks. Several DBs can share one through `table_options.block_cache`. |
@@ -412,7 +423,9 @@ What the suite covers:
   families (one of them universal, one storing values in blob files with
   relocation GC), writes atomic batches across them, and
   creates and drops scratch column families while the other threads write.
-  One seed in seven keeps its keys in reverse order.
+  One seed in seven keeps its keys in reverse order. `--mode=timestamps` (and one
+  seed in nine) writes with timestamps from a shared clock and checks
+  reads at random past times, with the history cutoff rising under them.
 - **Concurrency.** Parallel compactions are checked with gated background
   threads (a flush completes while a compaction is stuck; three
   compactions run at once), and with concurrent writers against a model.
@@ -421,7 +434,9 @@ What the suite covers:
 - **Model tests.** Randomized operation sequences (including merges, range
   deletes, snapshots, flushes, compactions and reopens) are checked against
   an in-memory model in `test_delete_range.cpp` and `test_merge.cpp`, and
-  under reverse and custom key orders in `test_comparator.cpp`.
+  under reverse and custom key orders in `test_comparator.cpp`, and with
+  timestamps (reads at random past times, with the history cutoff and
+  concurrent writers) in `test_timestamps.cpp`.
 - **Fuzzing.** [`fuzz/fuzz_targets.hpp`](fuzz/fuzz_targets.hpp) fuzzes the
   WAL, SSTable, block and manifest parsers.
   - Every build runs them on thousands of deterministic mutations

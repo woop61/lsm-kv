@@ -389,6 +389,14 @@ struct ReadOptions {
     // merged away (older versions dropped).
     std::optional<SequenceNumber> snapshot;
 
+    // User-defined timestamps (a comparator with a timestamp size, see
+    // sstable::BytewiseComparatorWithU64Ts): read each key as it was at this
+    // timestamp, i.e. its version with the largest timestamp <= this one.
+    // Unset: the newest version. Throws std::invalid_argument on a database
+    // without timestamps, and below the column family's
+    // compaction.full_history_ts_low.
+    std::optional<uint64_t> timestamp;
+
     // Iterators only: key range [lower_bound, upper_bound). Keys outside are
     // never returned, scans stop at the bounds, and tables entirely outside
     // the range are not read.
@@ -768,6 +776,26 @@ public:
 
     void Put(const WriteOptions& options, std::string_view key, std::string_view value);
     void Delete(const WriteOptions& options, std::string_view key);
+
+    // User-defined timestamps (Options::comparator with a timestamp size,
+    // e.g. sstable::BytewiseComparatorWithU64Ts()): writes of `key` as of
+    // timestamp `ts`; ReadOptions::timestamp reads as of a time. A Delete
+    // hides the key from reads at or after its timestamp; a Merge operand
+    // applies on top of the version below it. For each key, timestamps must
+    // not decrease from one write to the next (a later write with an older
+    // timestamp may be hidden by an earlier one with a newer timestamp).
+    // With timestamps the writes without one, SingleDelete, DeleteRange,
+    // DeleteFilesInRange, transactions, blob files and the row cache throw
+    // std::invalid_argument; batches must hold only keys with timestamps
+    // (WriteBatch::Put and friends taking a timestamp).
+    void Put(const WriteOptions& options, std::string_view key, uint64_t ts, std::string_view value);
+    void Put(const WriteOptions& options, ColumnFamilyHandle* column_family, std::string_view key, uint64_t ts,
+             std::string_view value);
+    void Delete(const WriteOptions& options, std::string_view key, uint64_t ts);
+    void Delete(const WriteOptions& options, ColumnFamilyHandle* column_family, std::string_view key, uint64_t ts);
+    void Merge(const WriteOptions& options, std::string_view key, uint64_t ts, std::string_view operand);
+    void Merge(const WriteOptions& options, ColumnFamilyHandle* column_family, std::string_view key, uint64_t ts,
+               std::string_view operand);
     void Put(const WriteOptions& options, ColumnFamilyHandle* column_family, std::string_view key,
              std::string_view value);
     void Delete(const WriteOptions& options, ColumnFamilyHandle* column_family, std::string_view key);
@@ -1194,8 +1222,25 @@ private:
         SequenceNumber snapshot = 0;
         std::vector<std::shared_ptr<const MemTable>> memtables;
         std::shared_ptr<const Version> version;
+        // User-defined timestamps: the read timestamp, encoded; a lookup
+        // key is the user's key plus this. Empty without timestamps.
+        std::string ts_suffix;
+        [[nodiscard]] std::string LookupKeyFor(std::string_view key) const {
+            std::string out(key);
+            out += ts_suffix;
+            return out;
+        }
     };
     ReadView GetReadView(const ReadOptions& options, const ColumnFamilyData& cfd) const;
+    // The order of the keys applications pass in: cmp_, or with timestamps
+    // the order of keys without them (bytewise, see
+    // sstable::BytewiseComparatorWithU64Ts).
+    // Throws std::invalid_argument for a write with (`with`) or without a
+    // timestamp that doesn't match the comparator.
+    void RequireTimestamps(bool with, const char* what) const;
+    [[nodiscard]] const sstable::Comparator* KeyComparator() const noexcept {
+        return sstable::TimestampSize(cmp_) > 0 ? sstable::BytewiseComparator() : cmp_;
+    }
     std::optional<std::string> LookupKey(const ColumnFamilyData& cfd, const ReadView& view, std::string_view key,
                                          bool fill_cache, LookupMemo* memo = nullptr) const;
     // Feeds `state` from every source of `view` and finalizes it.

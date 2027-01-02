@@ -71,8 +71,11 @@ public:
         }
         const size_t non_shared = key.size() - shared;
         if (hash_util_ratio_ > 0 && restarts_.size() <= kHashMaxRestarts) {
-            const std::string_view user_key = ExtractUserKey(key);
-            if (buffer_.empty() || user_key != ExtractUserKey(last_key_)) {
+            // Without its timestamp: a lookup doesn't know it (see
+            // Comparator::timestamp_size).
+            const size_t ts = TimestampSize(cmp_);
+            const std::string_view user_key = StripTimestamp(ExtractUserKey(key), ts);
+            if (buffer_.empty() || user_key != StripTimestamp(ExtractUserKey(last_key_), ts)) {
                 hashes_.emplace_back(bloom::Hash(user_key), static_cast<uint8_t>(restarts_.size() - 1));
             }
         }
@@ -231,7 +234,8 @@ public:
                 return true;
             }
             const uint8_t run = static_cast<uint8_t>(
-                    block_->buckets_[bloom::Hash(ExtractUserKey(target)) % block_->num_buckets_]);
+                    block_->buckets_[bloom::Hash(StripTimestamp(ExtractUserKey(target), TimestampSize(cmp_))) %
+                                     block_->num_buckets_]);
             if (run == kHashNoEntry) {
                 current_ = next_ = block_->restart_offset_;
                 return false;
